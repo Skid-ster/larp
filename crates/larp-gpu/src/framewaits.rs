@@ -275,25 +275,33 @@ const WORK_GAP: Duration = Duration::from_micros(10);
 struct Spin0 {
     streak: u32,
     returned: Option<Instant>,
+    /// The place (`at + 1`, as for [`LAST_SLEEP`]) of the run's calls: a
+    /// run is one place's poll, so a different place's `Sleep(0)` within
+    /// [`WORK_GAP`] starts over rather than inheriting the streak (and an
+    /// early park) of the poll before it. 0 matches no place.
+    place: usize,
 }
 
 impl Spin0 {
-    /// Whether the `Sleep(0)` entered at `entry` parks.
-    fn park(&mut self, entry: Instant) -> bool {
-        let worked = self.returned.map_or(true, |returned| {
-            entry.saturating_duration_since(returned) >= WORK_GAP
-        });
+    /// Whether the `Sleep(0)` from `place` entered at `entry` parks.
+    fn park(&mut self, place: usize, entry: Instant) -> bool {
+        let worked = place != self.place
+            || self.returned.map_or(true, |returned| {
+                entry.saturating_duration_since(returned) >= WORK_GAP
+            });
         if worked {
             self.streak = 0;
+            self.place = place;
         }
-        self.streak += 1;
+        self.streak = self.streak.saturating_add(1);
         self.streak > SPIN0_FREE
     }
 }
 
 thread_local! {
     /// This thread's run of `Sleep(0)` polls ([`Spin0`]).
-    static SPIN0: Cell<Spin0> = const { Cell::new(Spin0 { streak: 0, returned: None }) };
+    static SPIN0: Cell<Spin0> =
+        const { Cell::new(Spin0 { streak: 0, returned: None, place: 0 }) };
 }
 
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
@@ -302,11 +310,12 @@ thread_local! {
 /// instead after [`SPIN0_FREE`] yields ([`Spin0`]); every other call is
 /// made as asked.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce(u32)) {
+    let key = at + 1;
     let asked = if ms == 0 {
         let entry = Instant::now();
         let park = SPIN0.with(|cell| {
             let mut spin = cell.get();
-            let park = spin.park(entry);
+            let park = spin.park(key, entry);
             cell.set(spin);
             park
         });
@@ -328,7 +337,6 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce(u32)) {
         noted(Instant::now());
         return;
     }
-    let key = at + 1;
     let sums = place(key);
     let began = Instant::now();
     if let Some((last, returned)) = LAST_SLEEP.get()
@@ -454,17 +462,18 @@ mod tests {
         let mut spin = Spin0 {
             streak: 0,
             returned: None,
+            place: 0,
         };
         let mut entry = Instant::now();
         for _ in 0..SPIN0_FREE {
-            assert!(!spin.park(entry));
+            assert!(!spin.park(1, entry));
             spin.returned = Some(entry);
             entry += Duration::from_micros(1);
         }
         // The poll is still unmet: it parks, and keeps parking while it
         // recalls at once after each return.
         for _ in 0..4 {
-            assert!(spin.park(entry));
+            assert!(spin.park(1, entry));
             spin.returned = Some(entry);
             entry += Duration::from_micros(1);
         }
@@ -475,10 +484,27 @@ mod tests {
         let mut spin = Spin0 {
             streak: SPIN0_FREE,
             returned: None,
+            place: 1,
         };
         let returned = Instant::now();
         spin.returned = Some(returned);
-        assert!(!spin.park(returned + WORK_GAP));
+        assert!(!spin.park(1, returned + WORK_GAP));
         assert_eq!(spin.streak, 1);
+    }
+
+    #[test]
+    fn spin0_starts_over_at_a_new_place_within_the_gap() {
+        // A different poll's place, recalled at once after the last
+        // poll's return, does not inherit its (parking) streak.
+        let mut spin = Spin0 {
+            streak: SPIN0_FREE + 1,
+            returned: None,
+            place: 1,
+        };
+        let returned = Instant::now();
+        spin.returned = Some(returned);
+        assert!(!spin.park(2, returned + Duration::from_micros(1)));
+        assert_eq!(spin.streak, 1);
+        assert_eq!(spin.place, 2);
     }
 }
