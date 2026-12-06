@@ -30,7 +30,7 @@ developer or publisher.
 **What it adds on top of the release's upstream base `0ef11a7` (v1.1.11-equivalent code):**
 - Auto stream-budget lowering on cards with under 10 GiB of physical adapter memory when no budget is requested (`#1122`)
 - Host RAM floor gate for new card-side shadow copies (`LARP_HOST_RAM_FLOOR_MB`, default 768 MiB; `#1162`)
-- A tuned `launch.ps1` plus a copy-ready [`options.ini`](docs/options-16gb-8gb.example.ini) (30 fps cap, 2000 MB stream budget) / [`settings.ini`](docs/settings-16gb-8gb.example.ini) profile
+- **Release zip only:** a tuned `launch.ps1`; **in this branch:** copy-ready [`options.ini`](docs/options-16gb-8gb.example.ini) (30 fps cap, 2000 MB stream budget) / [`settings.ini`](docs/settings-16gb-8gb.example.ini) profile
 
 **Measured base:** the `[picture]` rows plus the `options.ini` values above, on RTX 5060 Ti 8 GB / 16 GB RAM / driver 621.47. The `[untested]` rows are experimental and not validated as a set.
 
