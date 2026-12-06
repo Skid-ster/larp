@@ -20,6 +20,33 @@ developer or publisher.
 
 ---
 
+<!-- fork:about:start -->
+## About this fork
+
+> **Unofficial fork.** `Skid-ster/larp` is a personal fork of [CNF/larp](https://github.com/gamingwithhomie/larp). It is **not affiliated with or endorsed by** CNF, the larp maintainers, or the game's developer or publisher.
+
+**Who it's for:** 16 GB RAM + 8 GB VRAM machines. Tested on an **RTX 5060 Ti 8 GB** (i5-13400, NVIDIA driver 621.47), Series S mode, aiming at **30 fps with no frame generation**. With more VRAM, upstream's own presets fit better.
+
+**What it adds on top of the release's upstream base `0ef11a7` (v1.1.11-equivalent code):**
+- Auto stream-budget lowering on cards with under 10 GiB of physical adapter memory when no budget is requested (`#1122`)
+- Host RAM floor gate for new card-side shadow copies (`LARP_HOST_RAM_FLOOR_MB`, default 768 MiB; `#1162`)
+- A tuned `launch.ps1` plus a copy-ready [`options.ini`](docs/options-16gb-8gb.example.ini) (30 fps cap, 2000 MB stream budget) / [`settings.ini`](docs/settings-16gb-8gb.example.ini) profile
+
+**Measured base:** the `[picture]` rows plus the `options.ini` values above, on RTX 5060 Ti 8 GB / 16 GB RAM / driver 621.47. The `[untested]` rows are experimental and not validated as a set.
+
+**Download:** [v1.1.9-16gb8gb30fps release](https://github.com/Skid-ster/larp/releases/tag/v1.1.9-16gb8gb30fps) ([direct zip](https://github.com/Skid-ster/larp/releases/download/v1.1.9-16gb8gb30fps/larp-v1.1.9-skidster-16gb8gb30fps-windows-nvidia.zip), Windows/NVIDIA). The package is the stock v1.1.9 FULL layout with `bin\larp.exe` rebuilt from the `0ef11a7` base plus the fixes above. **No game files are included; bring your own copy of the game.**
+
+**Honest limit:** the profile is a starting point, not a validated preset. The heaviest scenes can still dip below 30 fps on this CPU; change one setting at a time and watch the F9 VRAM row.
+
+**Branches:** `recommended/16gb-8gb-30fps` = this build and release source. `main` = upstream mirror (stale); `stock-original` = stock upstream source.
+
+**Support:** Issues and Discussions are disabled on this fork; use the upstream [Issues](https://github.com/gamingwithhomie/larp/issues) / [Discussions](https://github.com/gamingwithhomie/larp/discussions).
+
+Licensed under [GPL-3.0-or-later](LICENSE), same as upstream. The full upstream documentation follows.
+<!-- fork:about:end -->
+
+---
+
 ## Documentation Hub
 
 | Guide | What It Covers |
