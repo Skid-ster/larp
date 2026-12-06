@@ -37,7 +37,7 @@
 //! with the title's callers of the event that made the range final.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// The classes of final ranges.
@@ -80,6 +80,18 @@ pub(crate) struct Final {
 static FINALS: RwLock<BTreeMap<usize, Arc<Final>>> = RwLock::new(BTreeMap::new());
 /// The lowest start and highest end any final range had (never narrowed):
 /// most ranges asked about lie outside, and are answered without a lock.
+///
+/// Published under a conservative seqlock (`SPAN_SEQ`):
+/// - Writers always hold `FINALS.write()`, serializing all `SPAN` updates.
+/// - Before `make()` inserts into `FINALS`, [`widen_span`] bumps `SPAN_SEQ` to
+///   odd, writes the widened `SPAN[0]`/`SPAN[1]` bounds (`Release`), and bumps
+///   `SPAN_SEQ` to even (`Release`).
+/// - [`touches`] reads `s1 = SPAN_SEQ.load(Acquire)`; if odd, it conservatively
+///   returns `true` without spinning. Otherwise it loads `SPAN[0]` and `SPAN[1]`
+///   (`Acquire`) and re-checks `s2 = SPAN_SEQ.load(Acquire)`; if `s1 != s2`, it
+///   conservatively returns `true`. Thus a reader can never observe a torn
+///   `(new_min, old_max)` pair and produce a false negative in `end()`/`in_class()`.
+static SPAN_SEQ: AtomicU64 = AtomicU64::new(0);
 static SPAN: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -91,10 +103,56 @@ fn finals_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Fina
     FINALS.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Widens the monotone enclosing [`SPAN`] bounds to cover `[start, end)`.
+/// Caller must hold `FINALS.write()` so all writers are serialized.
+#[inline]
+fn widen_span(start: usize, end: usize) {
+    let cur_lo = SPAN[0].load(Relaxed);
+    let cur_hi = SPAN[1].load(Relaxed);
+    if start >= cur_lo && end <= cur_hi {
+        return;
+    }
+    let seq = SPAN_SEQ.load(Relaxed);
+    debug_assert_eq!(seq & 1, 0, "SPAN_SEQ must be even when FINALS.write() is held");
+    // Odd version signals a widening in progress; concurrent `touches()` returns
+    // `true` conservatively and synchronizes on `FINALS.read()`.
+    SPAN_SEQ.store(seq.wrapping_add(1), Release);
+    if start < cur_lo {
+        SPAN[0].store(start, Release);
+    }
+    if end > cur_hi {
+        SPAN[1].store(end, Release);
+    }
+    // Even version publishes both bounds atomically as a coherent snapshot.
+    SPAN_SEQ.store(seq.wrapping_add(2), Release);
+}
+
 /// Whether `[from, to)` may share a byte with a final range. No lock.
+/// Never produces a false negative: returns `true` conservatively if a writer
+/// is concurrently widening [`SPAN`].
 #[inline]
 pub(crate) fn touches(from: usize, to: usize) -> bool {
-    from < to && from < SPAN[1].load(Relaxed) && to > SPAN[0].load(Relaxed)
+    if from >= to {
+        return false;
+    }
+    let s1 = SPAN_SEQ.load(Acquire);
+    if s1 & 1 != 0 {
+        return true;
+    }
+    let lo = SPAN[0].load(Acquire);
+    let hi = SPAN[1].load(Acquire);
+    if SPAN_SEQ.load(Acquire) != s1 {
+        return true;
+    }
+    from < hi && to > lo
+}
+
+/// Whether any final range in `map` shares a byte with `[from, to)`.
+/// Because ranges never overlap, their ends rise strictly with their starts,
+/// so checking the last entry starting before `to` suffices in O(log N).
+#[inline]
+fn any_overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> bool {
+    from < to && map.range(..to).next_back().is_some_and(|(_, f)| f.end > from)
 }
 
 /// The final ranges sharing a byte with `[from, to)`, in address order.
@@ -108,7 +166,14 @@ fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec
 
 /// Whether the byte at `at` lies in a final range of `class`.
 pub(crate) fn in_class(class: Class, at: usize) -> bool {
-    touches(at, at + 1) && overlapping(&finals(), at, at + 1).iter().any(|f| f.class == class)
+    let end = at.saturating_add(1);
+    if !touches(at, end) {
+        return false;
+    }
+    finals()
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(_, f)| f.end > at && f.class == class)
 }
 
 /// The final ranges sharing a byte with `[from, to)`, in address order
@@ -181,19 +246,18 @@ pub(crate) fn end(from: usize, to: usize, why: Ended) {
     if !touches(from, to) {
         return;
     }
-    let over = overlapping(&finals(), from, to);
-    if over.is_empty() {
+    if !any_overlapping(&finals(), from, to) {
         return;
     }
     // A lock of the title's is open and its pointer not yet back with the
     // title: the last moment the range's bytes are as its event left them.
     #[cfg(feature = "diagnostics")]
     if matches!(why, Ended::LockOpened) {
+        let over = overlapping(&finals(), from, to);
         for f in &over {
             check::again(f, "the next lock");
         }
     }
-    drop(over);
     end_in(&mut finals_mut(), from, to, why);
 }
 
@@ -228,6 +292,10 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
     #[cfg(feature = "diagnostics")]
     let chain = if check::on(class) { crate::writers::title_chain() } else { Default::default() };
     let mut map = finals_mut();
+    // Publish widened enclosing bounds under `SPAN_SEQ` before the range is
+    // visible in `FINALS`, so no concurrent `end()`/`in_class()` can take a
+    // false-negative fast-path exit.
+    widen_span(start, end);
     end_in(&mut map, start, end, Ended::Replaced);
     #[cfg(feature = "diagnostics")]
     counts::made(class, end - start);
@@ -249,8 +317,6 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
             check: Default::default(),
         }),
     );
-    SPAN[0].fetch_min(start, Relaxed);
-    SPAN[1].fetch_max(end, Relaxed);
     generation
 }
 
