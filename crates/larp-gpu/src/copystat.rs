@@ -138,8 +138,19 @@ pub(crate) enum C {
     /// count (the average is sum/count).
     HeldLenSum,
     HeldLenSamples,
+    /// Submit segments the frame line's preparing figure does not count:
+    /// holding the submission lock to the blocked stage's end, and from
+    /// there to the preparing's start; settles inside the preparing;
+    /// from the preparing's end to a flown submission's return;
+    /// `execute_late` whole; the swap-chain Present call. Microseconds.
+    SubmitBlockedUs,
+    SubmitAfterBlockedUs,
+    SubmitSettledUs,
+    SubmitTailUs,
+    JoinUs,
+    PresentCallUs,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 88;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -1231,6 +1242,25 @@ pub(crate) fn log(frames: f64) {
         c[C::HostListsOver as usize],
         c[C::PartsTogether as usize],
         held_avg,
+    );
+    // The submit segments around the frame line's preparing figure, per
+    // frame. Overlaps to not double-count: SubmitBlockedUs and
+    // SubmitSettledUs include waits relay_wait already credits to the
+    // frame line's on-the-GPU figure, and the per-thread lines below
+    // recount SubmitBlockedUs + SubmitAfterBlockedUs as their "before".
+    tracing::debug!(
+        "submit segments the frame line does not count, per frame: {:.1} ms from holding the \
+         submission lock to the blocked stage's end (plan, settles for flights), {:.1} ms from \
+         there to the preparing (sweep, make_waiting), {:.1} ms of settles inside the preparing, \
+         {:.1} ms from the preparing's end to a flown submission's return (sends, declared \
+         writes), {:.1} ms in execute_late around its submission (joining the line, the wait \
+         under the most flights), {:.1} ms in the swap-chain Present call",
+        ms(c[C::SubmitBlockedUs as usize]),
+        ms(c[C::SubmitAfterBlockedUs as usize]),
+        ms(c[C::SubmitSettledUs as usize]),
+        ms(c[C::SubmitTailUs as usize]),
+        ms(c[C::JoinUs as usize]),
+        ms(c[C::PresentCallUs as usize]),
     );
     // What is copied whole, largest first: memory nobody tells us about.
     let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).take();

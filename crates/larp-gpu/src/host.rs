@@ -9483,6 +9483,8 @@ impl Host {
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
+        #[cfg(feature = "diagnostics")]
+        let joined = std::time::Instant::now();
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
@@ -9546,6 +9548,8 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::JoinUs, joined.elapsed().as_micros() as u64);
         drop(submitted);
     }
 
@@ -9697,6 +9701,8 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let blocked_done = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
         let behind = late && flying();
@@ -9761,6 +9767,12 @@ impl Host {
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::C;
+            crate::copystat::add(C::SubmitBlockedUs, (blocked_done - locked).as_micros() as u64);
+            crate::copystat::add(C::SubmitAfterBlockedUs, (started - blocked_done).as_micros() as u64);
+        }
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
@@ -10131,6 +10143,12 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::C;
+                crate::copystat::add(C::SubmitSettledUs, settled.as_micros() as u64);
+                crate::copystat::add(C::SubmitTailUs, prepared.elapsed().as_micros() as u64);
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -10258,6 +10276,8 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::SubmitSettledUs, settled.as_micros() as u64);
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -14253,6 +14273,8 @@ impl Host {
                 if streamline {
                     crate::slfg::after_present();
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::PresentCallUs, called.elapsed().as_micros() as u64);
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
