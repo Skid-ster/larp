@@ -134,6 +134,10 @@ pub(crate) enum C {
     TimedOutsideFirstUs,
     /// Timing run: commands past a list's timestamps (not timed).
     UntimedCommands,
+    /// Held-queue lengths sampled in `queue::drain_held`: their sum and
+    /// count (the average is sum/count).
+    HeldLenSum,
+    HeldLenSamples,
 }
 const COUNTERS: usize = 80;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -145,6 +149,16 @@ pub(crate) fn add(c: C, n: u64) {
 /// Counter `c` since the last [`log`] took it (for the profiler's plots).
 pub(crate) fn count(c: C) -> u64 {
     COUNT[c as usize].load(Relaxed)
+}
+
+/// The longest held-queue length sampled since the last [`log`].
+static HELD_LEN_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// A queue held `len` entries when `queue::drain_held` looked at it.
+pub(crate) fn held_len(len: u64) {
+    add(C::HeldLenSum, len);
+    add(C::HeldLenSamples, 1);
+    HELD_LEN_MAX.fetch_max(len, Relaxed);
 }
 
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
@@ -1183,6 +1197,13 @@ pub(crate) fn log(frames: f64) {
         *last = (user, kernel);
         (spent.0 as f64 / 1e3 / frames, spent.1 as f64 / 1e3 / frames)
     };
+    let held_samples = c[C::HeldLenSamples as usize];
+    let held_avg = if held_samples > 0.0 {
+        c[C::HeldLenSum as usize] / held_samples
+    } else {
+        0.0
+    };
+    let held_max = HELD_LEN_MAX.swap(0, Relaxed);
     tracing::debug!(
         "frame account per frame: after a present {:.1} ms until the first list call and {:.1} ms \
          until the first submission; {:.1} ms from the last submission to the present call; \
@@ -1192,7 +1213,8 @@ pub(crate) fn log(frames: f64) {
          submissions run at the present with their waits not met; waits for memory values: \
          {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms, {:.0} dropped at their landing as not run by their \
          submission and {:.0} as over the idle pool's bounds; {:.0} parts of held submissions \
-         ran alone that the next part could have run with",
+         ran alone that the next part could have run with; held queues averaged {:.1} entries \
+         when looked at in drain_held (max {held_max} since the last line)",
         ms(c[C::UntilRecordUs as usize]),
         ms(c[C::UntilSubmitUs as usize]),
         ms(c[C::TailUs as usize]),
@@ -1208,6 +1230,7 @@ pub(crate) fn log(frames: f64) {
         c[C::HostListsNotRun as usize],
         c[C::HostListsOver as usize],
         c[C::PartsTogether as usize],
+        held_avg,
     );
     // What is copied whole, largest first: memory nobody tells us about.
     let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).take();

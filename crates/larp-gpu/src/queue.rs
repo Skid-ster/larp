@@ -336,6 +336,8 @@ fn drain_held(all: bool) {
             // ([`release`]).
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::held_len(held.len() as u64);
             loop {
                 let met = match held.front() {
                     None => break,
