@@ -489,7 +489,11 @@ pub(crate) struct State {
 /// nothing set, and after the list's refreshes were emptied each copy is
 /// asked again), the count of changes and the frame the host copies were
 /// found at (as [`Memo`] keeps its answers), and the pipeline's vertex slots
-/// (0 for the index buffer).
+/// (0 for the index buffer). The change count is a stamp, not an equality:
+/// the recording stands while no change told since it met the ranges it
+/// recorded (`descriptor::stage::met_since`, as a staged view's does), and
+/// the stamp is then brought up to the count so the next check scans only
+/// changes since this draw.
 type InputKey = ((u64, u64), u64, u64, u32);
 
 /// The host resource of a view made at a single slot of a list's own
@@ -2834,6 +2838,24 @@ impl State {
         true
     }
 
+    /// Whether a change told since `stamp` met a range recorded for the
+    /// vertex (`index` false) or index buffers: the copies in
+    /// [`State::input_copies`] are what the recording named, at the
+    /// addresses and lengths it asked for. Every change of what
+    /// `shadow::find` answers for an address is told with its range
+    /// (`descriptor::stage::changed`, as a staged view rests on), so a count
+    /// that moved without meeting any of these ranges left each answer
+    /// the recording used as it was; one that met a range, or whose log
+    /// no longer reaches back to `stamp`, is told here (conservatively,
+    /// as `met_since` is for a staged view).
+    fn recorded_met(&self, stamp: u64, index: bool) -> bool {
+        self.input_copies.iter().filter(|c| c.0 == index).any(|c| {
+            // A length of 0 is an ask without a length in `find`: it
+            // reads on from the address, so the byte there is watched.
+            crate::descriptor::stage::met_since(stamp, (c.2, c.2.saturating_add(c.3.max(1))))
+        })
+    }
+
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
     /// for an indexed draw, the index buffer, on the host list, each brought
     /// up to date when the list is submitted. Recorded where the title set
@@ -2847,8 +2869,38 @@ impl State {
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
-        let vertex_stands = self.input_vertex == Some(vertex_key);
-        let index_stands = !indexed || self.input_index == Some(index_key);
+        // The list, its refreshes, the frame and the slots must match as
+        // before. The change count need not: a recording stands while no
+        // change since its stamp met the ranges it recorded, and its
+        // stamp is then brought up to `at.1` (a change after that count
+        // is past the new stamp and met at the next draw).
+        let vertex_stands = match self.input_vertex {
+            Some((refresh, stamp, frame, wanted)) if refresh == at.0 && frame == at.2 && wanted == slots => {
+                if stamp == at.1 {
+                    true
+                } else if self.recorded_met(stamp, false) {
+                    false
+                } else {
+                    self.input_vertex = Some(vertex_key);
+                    true
+                }
+            }
+            _ => false,
+        };
+        let index_stands = !indexed
+            || match self.input_index {
+                Some((refresh, stamp, frame, wanted)) if refresh == at.0 && frame == at.2 && wanted == 0 => {
+                    if stamp == at.1 {
+                        true
+                    } else if self.recorded_met(stamp, true) {
+                        false
+                    } else {
+                        self.input_index = Some(index_key);
+                        true
+                    }
+                }
+                _ => false,
+            };
         // What stands: its copies' use noted.
         for (index, shadow, address, len) in &self.input_copies {
             let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (vertex_stands, Who::Vertex) };
