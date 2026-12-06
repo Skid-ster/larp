@@ -78,9 +78,10 @@ pub(crate) struct HostHeap {
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
-    /// The record (view index and generation) each slot was last made from
-    /// ([`HostHeap::make_from`]). Protected per-slot by `made_locks[index & 63]`
-    /// so all 8 recording threads do not serialize on one global mutex.
+    /// The record each slot was last made from ([`HostHeap::make_from`]).
+    /// Published (release) only once the slot's descriptor is written, and
+    /// withdrawn (0) before it is rewritten, so a draw can take a settled
+    /// key lock-free; every other reader takes `made_locks[index & 63]`.
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
@@ -1241,7 +1242,7 @@ impl HostHeap {
         let Some(slot) = self.made.get(index as usize) else {
             return;
         };
-        let key = slot.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let key = slot.swap(0, std::sync::atomic::Ordering::AcqRel);
         if key == 0 {
             return;
         }
@@ -1655,10 +1656,23 @@ impl HostHeap {
     /// whether it is or not ([`HostHeap::remake`]).
     ///
     /// The record is read under the lock over `made` and judged under it
-    /// to the end: a making that read it before the lock could make the
-    /// slot from a record older than the one a making on another thread
-    /// made it from meanwhile, and the layer's writes of a record the
-    /// slot's own (`super::event_record`) are made under it.
+    /// to the end by every making: a making that read it before the lock
+    /// could make the slot from a record older than the one a making on
+    /// another thread made it from meanwhile, and the layer's writes of a
+    /// record the slot's own (`super::event_record`) are made under it.
+    ///
+    /// The one exception is a draw's hit (`for_draw`, not `again`) whose
+    /// record the slot already shows: it is taken without the lock, and
+    /// judged exactly as the locked hit at the same snapshot is (no hold
+    /// or freed-hold is asked: the key it shows is the record's own).
+    /// That is sound only because `made` is withdrawn before a slot's
+    /// descriptor is rewritten under the lock and published (release)
+    /// after the rewrite, so the key read before and after the record
+    /// read names a settled slot, never one mid-making; a draw that
+    /// finds no such key falls through to the locked making, which
+    /// re-reads the record and rechecks. Non-draw hits keep the lock:
+    /// their `record_as_made` judgement must not race a hold begun by a
+    /// concurrent making.
     ///
     /// `made` keeps the key of the record each slot was last made from: 0
     /// for a slot null or left for later, [`REMADE_AWAY`] for one that
@@ -1692,6 +1706,34 @@ impl HostHeap {
                 );
             }
             return None;
+        }
+        // A draw's hit, without the stripe: the slot settled on the
+        // record's key (see the fn's note). The key is read before and
+        // after the record and the view, and the record again after the
+        // view, so a maker begun meanwhile (it withdraws the key before
+        // rewriting the slot) or a record written meanwhile is a miss
+        // here and the locked making below re-reads and rechecks.
+        if for_draw && !again {
+            use std::sync::atomic::Ordering::Acquire;
+            let seen = self.made[index as usize].load(Acquire);
+            if seen != 0 && seen != REMADE_AWAY {
+                let [tag, i, generation] = super::read_record::<3>(handle);
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if tag == VIEW_TAG && key == seen {
+                    if let Some(view) = view_at(i, generation) {
+                        let [tag, i, generation] = super::read_record::<3>(handle);
+                        let named = u64::from(generation) << 32 | u64::from(i);
+                        if tag == VIEW_TAG
+                            && named == key
+                            && self.made[index as usize].load(Acquire) == key
+                        {
+                            #[cfg(feature = "diagnostics")]
+                            drawstat::add(drawstat::LOOKED, 1);
+                            return Some(view);
+                        }
+                    }
+                }
+            }
         }
         let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
         #[cfg(not(feature = "diagnostics"))]
@@ -1803,7 +1845,7 @@ impl HostHeap {
                         });
                     }
                 }
-                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
@@ -1845,7 +1887,7 @@ impl HostHeap {
                         // texture now; the making that ends the hold makes
                         // it ([`REMADE_AWAY`]).
                         if again && prev_made == key {
-                            self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Relaxed);
+                            self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Release);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -1905,7 +1947,12 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            // Withdraw the key before the slot's descriptor is rewritten
+            // below, and publish it (release) only after the rewrite, at
+            // the branch's end: a draw's lock-free hit reads a key only
+            // of a settled slot (the fn's note).
+            self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
+            let mut publish = if later { 0 } else { key };
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -1938,7 +1985,7 @@ impl HostHeap {
                     // the same words, makes it. (Or the texture could not
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
-                        self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                        publish = 0;
                         crate::texevents::unshown(handle);
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
@@ -1982,6 +2029,11 @@ impl HostHeap {
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
+            }
+            // The slot is written: publish its key (see the withdrawal
+            // above), unless it was left for later or could not be shown.
+            if publish != 0 {
+                self.made[index as usize].store(publish, std::sync::atomic::Ordering::Release);
             }
         }
         Some(view)
