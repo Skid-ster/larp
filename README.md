@@ -38,7 +38,9 @@ developer or publisher.
 
 **Honest limit:** the profile is a starting point, not a validated preset. The heaviest scenes can still dip below 30 fps on this CPU; change one setting at a time and watch the F9 VRAM row.
 
-**Branches:** `recommended/16gb-8gb-30fps` = this build and release source. `main` = upstream mirror (stale); `stock-original` = stock upstream source.
+**Branches:**
+- `recommended/16gb-8gb-30fps` = this build and release source.
+- `main` = upstream mirror (stale); `stock-original` = stock upstream source.
 
 **Support:** Issues and Discussions are disabled on this fork; use the upstream [Issues](https://github.com/gamingwithhomie/larp/issues) / [Discussions](https://github.com/gamingwithhomie/larp/discussions).
 
