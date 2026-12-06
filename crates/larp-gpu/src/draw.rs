@@ -5418,10 +5418,14 @@ impl State {
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
+            let mut is_bytes = Bits::default();
+            for &b in &built.bytes {
+                is_bytes.set(b as usize);
+            }
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&(k as TableSlot)) {
+                if is_bytes.test(k as usize) {
                     continue;
                 }
                 let word = &mut built.words[k as usize];
