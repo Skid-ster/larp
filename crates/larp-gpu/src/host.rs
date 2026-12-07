@@ -4237,16 +4237,22 @@ fn joined_closed(closed: &mut [Closed]) {
 
 /// Adds ranges not already present, retaining a borrowed slice when no
 /// new range is needed. The callback receives each duplicate in input order.
+///
+/// `into` is sorted: its first ranges are a copy's declared ones
+/// ([`joined_ranges`]) or a [`Closed`] group's ([`joined_closed`]), and each
+/// added range is inserted where it sorts. So a range is found (or not) in
+/// log compares, not a scan, and the merged list stays sorted for the next
+/// one. Readers do not read the order: [`crate::shadow::Shadow::copy_back_done`]
+/// releases each range once, and the diagnostics below name each range.
 fn merge_release_ranges(
     into: &mut std::borrow::Cow<'_, [(usize, usize)]>,
     ranges: &[(usize, usize)],
     mut duplicate: impl FnMut((usize, usize)),
 ) {
     for &range in ranges {
-        if into.contains(&range) {
-            duplicate(range);
-        } else {
-            into.to_mut().push(range);
+        match into.binary_search(&range) {
+            Ok(_) => duplicate(range),
+            Err(at) => into.to_mut().insert(at, range),
         }
     }
 }
@@ -4282,6 +4288,24 @@ mod release_range_tests {
         assert!(matches!(merged, Cow::Owned(_)));
         assert_eq!(&*merged, &[(4, 8), (12, 16), (20, 24)]);
         assert_eq!(duplicates, [(4, 8)]);
+    }
+
+    #[test]
+    fn ranges_merge_in_sorted_order_with_the_same_duplicates() {
+        // `back` as `joined_ranges` leaves it, a closed group as
+        // `joined_closed` leaves it, then one more closed group: the list
+        // stays sorted and each range is released once.
+        let back = [(4, 8), (12, 16)];
+        let closed = [(6, 10), (12, 16), (20, 24)];
+        let again = [(4, 8), (20, 24), (24, 32)];
+        let mut merged = Cow::Borrowed(&back[..]);
+        let mut duplicates = Vec::new();
+
+        merge_release_ranges(&mut merged, &closed, |range| duplicates.push(range));
+        merge_release_ranges(&mut merged, &again, |range| duplicates.push(range));
+
+        assert_eq!(&*merged, &[(4, 8), (6, 10), (12, 16), (20, 24), (24, 32)]);
+        assert_eq!(duplicates, [(12, 16), (4, 8), (20, 24)]);
     }
 }
 
@@ -4350,17 +4374,29 @@ fn release(flight: &Flight) {
             (shadow, std::borrow::Cow::Borrowed(ranges.as_slice()))
         })
         .collect();
+    // The copy of each entry, by its pointer: one hash lookup per group
+    // instead of a scan of all (the C1/C4 pattern). A copy is in `all`
+    // once, and the first entry wins if ever not (`or_insert`), as the
+    // scan did. The entries' Arcs live in `flight` for the whole call, so
+    // a pointer never names a dropped copy.
+    let mut at: FastMap<usize, usize> = FastMap::default();
+    for (i, (shadow, _)) in all.iter().enumerate() {
+        at.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert(i);
+    }
     for (shadow, ranges, _) in &flight.closed {
-        match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, list)) => {
+        match at.get(&(std::sync::Arc::as_ptr(shadow) as usize)).copied() {
+            Some(i) => {
                 let number = flight.number;
-                merge_release_ranges(list, ranges, |range| {
+                merge_release_ranges(&mut all[i].1, ranges, |range| {
                     crate::shadow::race(1, || {
                         format!("flight {number}: {range:x?} both written and closed, or closed twice")
                     });
                 });
             }
-            None => all.push((shadow, std::borrow::Cow::Borrowed(ranges.as_slice()))),
+            None => {
+                at.insert(std::sync::Arc::as_ptr(shadow) as usize, all.len());
+                all.push((shadow, std::borrow::Cow::Borrowed(ranges.as_slice())));
+            }
         }
     }
     for (shadow, ranges) in &all {
