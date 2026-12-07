@@ -4165,6 +4165,40 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
         .flat_map(|(_, ranges, from)| ranges.iter().map(move |&(a, b)| (std::sync::Arc::as_ptr(from) as usize, a, b)))
 }
 
+/// Adds `range` to the ranges of `shadow` in `declared`: the copy is found
+/// by its pointer (`at`, its index in `declared`), not by comparing every
+/// entry's `Arc`, and a range already there is added again:
+/// [`joined_ranges`] makes each one once at the end. Every reader of
+/// `declared` uses a copy's ranges as a set (it sorts them before joining or
+/// comparing, or releases each range once), so their order is not part of
+/// what it computes.
+fn declare_range(
+    declared: &mut Vec<Declared>,
+    at: &mut FastMap<usize, usize>,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    range: (usize, usize),
+) {
+    let key = std::sync::Arc::as_ptr(shadow) as usize;
+    match at.get(&key) {
+        Some(&i) => declared[i].1.push(range),
+        None => {
+            at.insert(key, declared.len());
+            declared.push((shadow.clone(), vec![range]));
+        }
+    }
+}
+
+/// [`declare_range`]'s ranges, each one once: sorted, then the repeats
+/// dropped. The sort is what the readers do first anyway; the drop is what
+/// the per-range `contains` kept (a range in `back` twice would be released
+/// twice, `crate::shadow::Shadow::copy_back_done`).
+fn joined_ranges(declared: &mut [Declared]) {
+    for (_, ranges) in declared {
+        ranges.sort_unstable();
+        ranges.dedup();
+    }
+}
+
 /// Adds ranges not already present, retaining a borrowed slice when no
 /// new range is needed. The callback receives each duplicate in input order.
 fn merge_release_ranges(
@@ -4485,6 +4519,7 @@ impl Touch {
         use std::sync::Arc;
         let mut t = Touch { from, ..Touch::default() };
         let mut back: Vec<Declared> = Vec::new();
+        let mut back_at: FastMap<usize, usize> = FastMap::default();
         let mut closed: Vec<Closed> = Vec::new();
         let mut backs: Vec<(usize, usize)> = Vec::new();
         let mut grouped_writes: Vec<(usize, crate::queue::Written, usize, usize)> = Vec::new();
@@ -4505,15 +4540,7 @@ impl Touch {
                         Step::GpuWrite(shadow, address, len) => {
                             add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
                             // As [`declared_writes`] collected it after the send.
-                            let range = (*address, *address + *len);
-                            match back.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                                Some((_, ranges)) => {
-                                    if !ranges.contains(&range) {
-                                        ranges.push(range);
-                                    }
-                                }
-                                None => back.push((shadow.clone(), vec![range])),
-                            }
+                            declare_range(&mut back, &mut back_at, shadow, (*address, *address + *len));
                         }
                         _ => {}
                     }
@@ -4535,15 +4562,7 @@ impl Touch {
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
-                let range = (*address, *address + *len);
-                match back.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    Some((_, ranges)) => {
-                        if !ranges.contains(&range) {
-                            ranges.push(range);
-                        }
-                    }
-                    None => back.push((shadow.clone(), vec![range])),
-                }
+                declare_range(&mut back, &mut back_at, shadow, (*address, *address + *len));
             }
             for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
@@ -4574,6 +4593,7 @@ impl Touch {
         for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
             joined_in_place(ranges);
         }
+        joined_ranges(&mut back);
         (t, back, closed, backs, grouped_writes)
     }
 
@@ -6433,28 +6453,19 @@ fn late_line(frames: f64) {
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
-    let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
-        let range = (address, address + len);
-        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, ranges)) => {
-                if !ranges.contains(&range) {
-                    ranges.push(range);
-                }
-            }
-            None => back.push((shadow.clone(), vec![range])),
-        }
-    };
+    let mut at: FastMap<usize, usize> = FastMap::default();
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::GpuWrite(shadow, address, len) = step {
-                add(shadow, *address, *len);
+                declare_range(&mut back, &mut at, shadow, (*address, *address + *len));
             }
         }
         // What the list's card copies write ([`copy_late`]).
         for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            add(shadow, *address, *len);
+            declare_range(&mut back, &mut at, shadow, (*address, *address + *len));
         }
     }
+    joined_ranges(&mut back);
     back
 }
 
@@ -7941,21 +7952,14 @@ impl Host {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
-        let mut declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
+        let mut declared: Vec<Declared> = Vec::new();
+        let mut declared_at: FastMap<usize, usize> = FastMap::default();
         for list in runs {
             for step in &list.deferred().copies {
                 if let Step::GpuWrite(shadow, address, len) = step
                     && shadow.carded()
                 {
-                    let range = (*address, *address + *len);
-                    match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                        Some((_, ranges)) => {
-                            if !ranges.contains(&range) {
-                                ranges.push(range);
-                            }
-                        }
-                        None => declared.push((shadow.clone(), vec![range])),
-                    }
+                    declare_range(&mut declared, &mut declared_at, shadow, (*address, *address + *len));
                 }
             }
             // What the list's card copies write ([`copy_late`]).
@@ -7963,17 +7967,10 @@ impl Host {
                 if !shadow.carded() {
                     continue;
                 }
-                let range = (*address, *address + *len);
-                match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    Some((_, ranges)) => {
-                        if !ranges.contains(&range) {
-                            ranges.push(range);
-                        }
-                    }
-                    None => declared.push((shadow.clone(), vec![range])),
-                }
+                declare_range(&mut declared, &mut declared_at, shadow, (*address, *address + *len));
             }
         }
+        joined_ranges(&mut declared);
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
