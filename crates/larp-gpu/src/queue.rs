@@ -338,9 +338,25 @@ fn drain_held(all: bool) {
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        // The snapshot of [`WAITING`]: the same queues in the same order a
+        // clone would give, taken and dropped the same way (the lock is not
+        // held over the pass), but copied into stack room while few queues
+        // wait — the title has a handful — so a pass that moves nothing
+        // allocates nothing. Past the room it clones, as before.
+        let mut room = [0usize; 16];
+        let owned: Vec<usize>;
+        let queues: &[usize] = {
+            let waiting = lock(&WAITING);
+            if waiting.len() <= room.len() {
+                room[..waiting.len()].copy_from_slice(&waiting);
+                &room[..waiting.len()]
+            } else {
+                owned = waiting.clone();
+                &owned
+            }
+        };
         let mut moved = false;
-        for q in queues {
+        for &q in queues {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
