@@ -88,6 +88,30 @@ struct SlotQueue {
 
 static QUEUE: Mutex<SlotQueue> = Mutex::new(SlotQueue { waiting: VecDeque::new(), stamped: 0 });
 
+// Recycled `ready` buffers of [`send`]: in steady state most `defer`/`send`
+// batches are non-empty, so `Vec::new` allocated (and grew) on nearly every
+// free (up to some 2,800 a frame, module comment). Thread local because a
+// taken buffer is consumed by `send` on the taking thread, outside `QUEUE`'s
+// lock; the pool holds at most a few buffers (for re-entrancy depth), each
+// bounded by one drained batch.
+thread_local! {
+    static READY_POOL: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_ready_scratch() -> Vec<u64> {
+    READY_POOL.with(|pool| pool.borrow_mut().pop()).unwrap_or_default()
+}
+
+fn recycle_ready_scratch(mut ready: Vec<u64>) {
+    ready.clear();
+    READY_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < 4 {
+            pool.push(ready);
+        }
+    });
+}
+
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
 static PUSH: AtomicUsize = AtomicUsize::new(0);
@@ -160,7 +184,7 @@ pub(crate) fn send() {
     }
     let frame = crate::frame::current();
     let (started, finished) = (crate::host::started(), crate::host::finished());
-    let mut ready = Vec::new();
+    let mut ready;
     let mut early = 0u64;
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,6 +205,9 @@ pub(crate) fn send() {
             at += 1;
         }
         q.stamped = at;
+        // Recycled scratch (above); taken only here, once the queue is known
+        // non-empty, so the empty-queue return above never touches the pool.
+        ready = take_ready_scratch();
         while let Some(w) = q.waiting.front() {
             let over = q.waiting.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {
@@ -205,6 +232,7 @@ pub(crate) fn send() {
         }
     }
     if ready.is_empty() {
+        recycle_ready_scratch(ready);
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
@@ -212,7 +240,7 @@ pub(crate) fn send() {
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
-    for slot in ready {
+    for &slot in &ready {
         #[cfg(feature = "diagnostics")]
         if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             w.remove(&slot);
@@ -223,6 +251,7 @@ pub(crate) fn send() {
         crate::descriptor::view_slot_returning(slot);
         push(slot);
     }
+    recycle_ready_scratch(ready);
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;
@@ -316,4 +345,20 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_scratch_is_recycled_with_capacity() {
+        let mut v = Vec::with_capacity(16);
+        v.push(1);
+        recycle_ready_scratch(v);
+        let got = take_ready_scratch();
+        assert!(got.is_empty());
+        assert!(got.capacity() >= 16);
+        recycle_ready_scratch(got);
+    }
 }
