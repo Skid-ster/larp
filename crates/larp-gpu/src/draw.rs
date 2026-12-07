@@ -3104,13 +3104,26 @@ impl State {
         }
     }
 
+    /// One root slot's part of a [`BindCache`] key: the table bound there,
+    /// what describes it, a persistent table's writes (else 0), and
+    /// whether its list is made.
+    fn bind_slot_key(s: &SlotTable) -> (u64, Described, u64, bool) {
+        let writes = match s.described {
+            crate::tablefill::Described::Persistent(i) => crate::tablefill::writes(i),
+            _ => 0,
+        };
+        (s.table, s.described, writes, s.built.made)
+    }
+
     /// The key a bind of `p` rests on ([`BindCache`]), read as the stage
     /// loop would read it: before any of it runs (a count a bind itself
     /// moves is then a miss at the next bind, never a hit under a list
     /// built before it moved), with the live/seen state brought to where
-    /// `stage_lists` brings it (idempotent there). `roots` is filled in
-    /// only when the key is stored.
-    fn bind_capture(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> BindCache {
+    /// `stage_lists` brings it (idempotent there). `roots` and `slots`
+    /// are filled in only when the key is stored: a hit compares the
+    /// slots as they stand, so a capturing bind allocates and copies
+    /// none of them.
+    fn bind_capture(&mut self, list: &HostList, p: &HostPipeline) -> BindCache {
         let live = if p.stages.iter().any(|s| s.plan.lists) {
             let live = self.live.begin();
             self.seen.begin(list, live);
@@ -3121,16 +3134,6 @@ impl State {
         } else {
             self.live.serial()
         };
-        let slots = self.table_slots[usize::from(compute)]
-            .iter()
-            .map(|s| {
-                let writes = match s.described {
-                    crate::tablefill::Described::Persistent(i) => crate::tablefill::writes(i),
-                    _ => 0,
-                };
-                (s.table, s.described, writes, s.built.made)
-            })
-            .collect();
         BindCache {
             ptr: std::ptr::from_ref(p) as usize,
             pso: p.pso.as_raw() as usize,
@@ -3149,7 +3152,7 @@ impl State {
             upload_blocks: self.upload_blocks.len(),
             live,
             roots: Vec::new(),
-            slots,
+            slots: Vec::new(),
         }
     }
 
@@ -3174,7 +3177,12 @@ impl State {
             && got.sent_epoch == key.sent_epoch
             && got.upload_blocks == key.upload_blocks
             && got.live == key.live
-            && got.slots == key.slots
+            && self.table_slots[usize::from(compute)].len() == key.slots.len()
+            && self
+                .table_slots[usize::from(compute)]
+                .iter()
+                .zip(&key.slots)
+                .all(|(s, &k)| Self::bind_slot_key(s) == k)
             && key.roots.as_slice() == *self.roots_ref(compute)
             && self.bind_builts_settled(compute)
     }
@@ -3319,7 +3327,7 @@ impl State {
         // bind rests on is what the last successful bind of this bind
         // point rested on: the stage loop would send nothing and do no
         // work the list still needs. Diagnostics builds always run it.
-        let captured = self.bind_capture(list, p, compute);
+        let mut captured = self.bind_capture(list, p);
         #[cfg(not(feature = "diagnostics"))]
         if _pre == (p.pso.as_raw() as usize, p.root.as_raw() as usize, self.heaps)
             && self.bind_cache[ci]
@@ -3332,6 +3340,10 @@ impl State {
         // bind succeeds and stores its own, so no later bind can hit a
         // key a failed or partial bind left behind.
         self.bind_cache[ci] = None;
+        // The key's per-slot snapshot, taken only on a miss and still
+        // before the stage loop (nothing between the capture and here
+        // sets a table slot), for the key stored if this bind succeeds.
+        captured.slots = self.table_slots[ci].iter().map(Self::bind_slot_key).collect();
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
