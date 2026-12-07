@@ -337,17 +337,32 @@ fn spin_park() -> bool {
 /// for 1 ms after [`SPIN0_FREE`] yields ([`Spin0`]) — made after the
 /// asked-for yield, so the call is still made as asked; with it off
 /// (the default) every call is made exactly as asked and no [`Spin0`]
-/// state is touched.
+/// state is touched. The entry stamp of a parked `Sleep(0)`, taken for
+/// the park check below, is reused as the counted call's start when
+/// times are summed: one clock read then serves both, instead of a
+/// second read after `place` has looked the call's place up. The park
+/// decision is made from the same stamp at the same point, and the
+/// sleep made is the same, so no wait or deadline moves; only the
+/// summed asleep time widens, by that lookup (and a loop gap at
+/// [`LOOP_GAP`] by the same, in the timing report only). When parking
+/// is off no stamp is taken and the counted start is read fresh below,
+/// exactly as before.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
     let key = at + 1;
-    let park = ms == 0
-        && spin_park()
-        && SPIN0.with(|cell| {
+    let park_on = ms == 0 && spin_park();
+    let mut began = None;
+    let park = if park_on {
+        let entry = Instant::now();
+        began = Some(entry);
+        SPIN0.with(|cell| {
             let mut spin = cell.get();
-            let park = spin.park(key, Instant::now());
+            let park = spin.park(key, entry);
             cell.set(spin);
             park
-        });
+        })
+    } else {
+        false
+    };
     // Stamp this call's return for the next poll's gap test, only when
     // parking is on (the only reader): taken after any park, so a parked
     // poll that re-tests and re-sleeps at once keeps its streak.
@@ -372,7 +387,7 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
         return;
     }
     let sums = place(key);
-    let began = Instant::now();
+    let began = began.unwrap_or_else(Instant::now);
     if let Some((last, returned)) = LAST_SLEEP.get()
         && last == key
     {
@@ -488,7 +503,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{SPIN0_FREE, Spin0, WORK_GAP, spin_park_on};
+    use super::{SPIN0_FREE, Spin0, WORK_GAP, spin_park_on, title_sleep};
     use std::ffi::OsStr;
     use std::time::{Duration, Instant};
 
@@ -570,5 +585,22 @@ mod tests {
         for v in ["1", "on", "ON", "true", "True", " 1 ", "\ton\r\n"] {
             assert!(spin_park_on(Some(OsStr::new(v))), "{v:?} should opt in");
         }
+    }
+
+    #[test]
+    fn title_sleep_asks_for_exactly_the_ms_given() {
+        let mut calls = 0;
+        title_sleep(0, 5, || calls += 1);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn title_sleep_zero_yields_before_any_park() {
+        // A fresh thread's first `Sleep(0)`: the poll has yielded nothing
+        // yet, so the call is made as asked (this also holds if a stall
+        // between calls reset the streak — that only delays a park).
+        let mut calls = 0;
+        title_sleep(0, 0, || calls += 1);
+        assert_eq!(calls, 1);
     }
 }
