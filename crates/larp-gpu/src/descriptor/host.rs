@@ -732,8 +732,8 @@ pub(crate) mod drawstat {
     pub(crate) const RESOLVED_MEMO: usize = 39;
     /// The check: those answers compared with a find,
     /// and those different: with no change told since the answer's stamp
-    /// that could account for it (a staged view's: none met its range; a
-    /// memo's: none at all), and after one.
+    /// that could account for it (a staged view's or a memo's: none met
+    /// its range), and after one.
     pub(crate) const CHECK_COMPARED: usize = 40;
     pub(crate) const CHECK_DIFFERENT: usize = 41;
     pub(crate) const CHECK_DIFFERENT_TOLD: usize = 42;

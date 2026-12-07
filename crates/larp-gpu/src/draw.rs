@@ -640,22 +640,29 @@ const MEMO_SLOTS: usize = 64;
 
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
-/// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
+/// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands, in the frame it was given in, while no change told
+/// since the count at its finding
 /// (`crate::descriptor::stage::seq`: every change of what `find` answers
-/// for an address is told, `crate::shadow`), in the frame it was given in.
-/// Emptied when the count moves or the frame changes (at the next ask), and
-/// when the list's tables are done or its state cleared: it holds copies no
+/// for an address is told with its range, `crate::shadow`) met the range
+/// it was asked for, as a staged view's answer stands
+/// (`crate::descriptor::stage::met_since`) and as an input recording
+/// stands ([`State::recorded_met`], over the same asks): a change elsewhere
+/// empties nothing, and an answer a change met is found again at its next
+/// ask. Emptied when the frame changes (at the next ask), and when the
+/// list's tables are done or its state cleared: it holds copies no
 /// longer than the list's own refreshes do, and never keeps a window of
 /// memory outside buffers from being let go once its list has run
 /// (`crate::shadow::let_go_idle` lets one go only when nothing else holds
 /// it).
 #[derive(Default)]
 struct Memo {
-    slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
+    /// Per slot: the address and length asked, the copy found, and the
+    /// count of changes read before that find (brought up to the count at
+    /// each ask it stands at).
+    slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>, u64)>>,
     /// Slots that hold an answer.
     filled: usize,
-    /// The count of changes and the frame the answers were given at.
-    seq: u64,
+    /// The frame the answers were given in.
     frame: u64,
 }
 
@@ -700,9 +707,8 @@ impl Memo {
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
         let frame = crate::frame::current();
-        if seq != self.seq || frame != self.frame {
+        if frame != self.frame {
             self.clear();
-            self.seq = seq;
             self.frame = frame;
         }
         if self.slots.is_empty() {
@@ -710,10 +716,21 @@ impl Memo {
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let i = (h >> 58) as usize % MEMO_SLOTS;
-        if let Some((a, l, shadow)) = &self.slots[i]
+        // The slot's answer for this ask, dropped if a change told since
+        // its stamp met the range asked (a length of 0 is an ask without a
+        // length: the byte there is watched), as a staged view's is. One
+        // no change met stands, its stamp brought up below.
+        let range = (address, address.saturating_add(len.max(1)));
+        let met = matches!(&self.slots[i], Some((a, l, _, stamp)) if *a == address && *l == len && *stamp != seq && crate::descriptor::stage::met_since(*stamp, range));
+        if met {
+            self.slots[i] = None;
+            self.filled -= 1;
+        }
+        if let Some((a, l, shadow, stamp)) = &mut self.slots[i]
             && *a == address
             && *l == len
         {
+            let _at = *stamp;
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_MEMO, 1);
@@ -723,12 +740,13 @@ impl Memo {
                     "the draw state's memo",
                     address,
                     len,
-                    self.seq,
-                    None,
+                    _at,
+                    Some(range),
                     Some((shadow, address, len)),
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
+            *stamp = seq;
             shadow.used_again();
             return Some(shadow.clone());
         }
@@ -745,7 +763,7 @@ impl Memo {
             if self.slots[i].is_none() {
                 self.filled += 1;
             }
-            self.slots[i] = Some((address, len, shadow.clone()));
+            self.slots[i] = Some((address, len, shadow.clone(), seq));
         }
         found
     }
@@ -764,9 +782,10 @@ mod resolved_check {
 
     /// A kept answer (`kept`: copy, address, bytes) against the one found
     /// now (`fresh`), for `asker`, kept by `cache` with the count of
-    /// changes at `stamp`: a memo's (`range` none: any change since empties
-    /// it), or a staged view's, the count up to which no change told met
-    /// its `range`.
+    /// changes at `stamp`: a staged view's or a memo's, the count up to
+    /// which no change told met its `range` (a memo's range is the range
+    /// it was asked for; the fed heap's answer, which no change replaces,
+    /// keeps `range` none).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compare(
         asker: &str,
