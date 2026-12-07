@@ -3982,10 +3982,15 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// retires the upload buffers of their own once they are on the queue. The
 /// arenas they were cut from are used again once that submission has
 /// finished.
+///
+/// The table's vector is drained, not taken: it keeps its capacity for the
+/// next submission's uploads, where a take would hand the capacity to this
+/// batch and the pushes would grow the vector again from nothing. The batch
+/// itself is allocated at its exact length, once per submission.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
+    let sends: Vec<OwnedSend> = s.sends.drain(..).collect();
     for send in &sends {
         s.staging.taken(send.arena, number);
     }
