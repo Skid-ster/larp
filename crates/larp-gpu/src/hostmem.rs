@@ -424,25 +424,6 @@ fn pool_list(a: &Account, place: Place, kept: u64) -> String {
     out
 }
 
-/// One place's pools as the line lists them: largest first, joined by
-/// ", ". Written into one string instead of a formatted string per pool
-/// (and a Vec of them to join): the line's bytes are unchanged.
-fn pool_list(a: &Account, place: Place, kept: u64) -> String {
-    use std::fmt::Write as _;
-    let mb = |b: u64| b >> 20;
-    let mut out = String::new();
-    for (i, &(p, b)) in a.largest(place).iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        if p == Pool::Streamed {
-            let _ = write!(out, "{} {} (kept mip textures {})", p.name(), mb(b), mb(kept));
-        } else {
-            let _ = write!(out, "{} {}", p.name(), mb(b));
-        }
-    }
-    out
-}
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
@@ -505,44 +486,6 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Account, N, Place, Pool, pool_list};
-
-    fn account(card: &[(Pool, u64)]) -> Account {
-        let mut pools = [[0u64; 2]; N];
-        for &(p, b) in card {
-            pools[p as usize][Place::Card as usize] = b;
-        }
-        Account { pools, free: [0, 0], streamed_free: 0 }
-    }
-
-    /// The line's list, byte for byte: largest first, zero pools omitted,
-    /// equal pools in `POOLS` order, the streamed pool with its kept mip
-    /// textures, MB by truncation.
-    #[test]
-    fn pool_list_is_the_lines_list() {
-        let mb = 1u64 << 20;
-        let a = account(&[
-            (Pool::Copies, 2 * mb + 5),
-            (Pool::Streamed, 3 * mb),
-            (Pool::Textures, 3 * mb),
-            (Pool::Bind, 0),
-        ]);
-        assert_eq!(
-            pool_list(&a, Place::Card, 1 * mb + 9),
-            format!(
-                "{} 3 (kept mip textures 1), {} 3, {} 2",
-                Pool::Streamed.name(),
-                Pool::Textures.name(),
-                Pool::Copies.name()
-            )
-        );
-        assert_eq!(pool_list(&a, Place::Pc, 0), "");
-        assert_eq!(a.largest(Place::Card).len(), 3);
-    }
 }
 
 #[cfg(test)]
