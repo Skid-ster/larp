@@ -875,10 +875,21 @@ impl Views {
         let Some((view, current)) = self.list.get(i as usize).cloned() else {
             return;
         };
-        if current != generation || self.index.get(&view) != Some(&i) {
+        if current != generation {
             return;
         }
-        self.index.remove(&view);
+        // One search of the index, not two: `remove` handing back this
+        // entry is the check that it still holds `view` (a `get` before
+        // it searched the same tree again). Another entry holding the
+        // view is put back, and nothing is freed.
+        match self.index.remove(&view) {
+            Some(kept) if kept == i => {}
+            Some(kept) => {
+                self.index.insert(view, kept);
+                return;
+            }
+            None => return,
+        }
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         // For [`view_at`]'s thread-local cache ([`VIEWS_EPOCH`]).
         VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1401,11 +1412,23 @@ pub(crate) fn forget(resource: usize) {
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+        // view by now, or still hold this one's fields while the view
+        // lives at another entry: the resource check is this entry's
+        // own words, and one search of the index (`remove` below, whose
+        // answer is the check that entry `i` still holds the view) puts
+        // such a view back under the entry that holds it, for that
+        // entry to free below.
+        if !view.resources().contains(&resource) {
             continue;
         }
-        views.index.remove(&view);
+        match views.index.remove(&view) {
+            Some(kept) if kept == i => {}
+            Some(kept) => {
+                views.index.insert(view, kept);
+                continue;
+            }
+            None => continue,
+        }
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         // For [`view_at`]'s thread-local cache ([`VIEWS_EPOCH`]).
@@ -2046,5 +2069,57 @@ mod tests {
             views.entry_kept(View::Constant(0x5EED_2000, 16), 1);
         }
         assert_eq!(view_at(evicted[0], evicted[1]), None);
+    }
+
+    #[test]
+    fn free_paths_remove_a_freed_entry_once() {
+        // Resource ids no other test releases.
+        const A: usize = 0x7E57_0001_0000;
+        const B: usize = 0x7E57_0002_0000;
+        const C: usize = 0x7E57_0003_0000;
+        const D: usize = 0x7E57_0004_0000;
+
+        // A view of two resources, ended by its counter's release, then
+        // made again: the first release left this entry for it in `A`'s
+        // list, at a slot whose fields still name `A` while the view
+        // lives at whatever entry the remake took (maybe the same slot
+        // at its next generation). `A`'s release must end the live
+        // entry once, and the counter's release after it must not end
+        // it again.
+        let view = View::Unordered(A, B, None);
+        let [i, generation] = words_for(view.clone());
+        assert_eq!(view_at(i, generation), Some(view.clone()));
+        forget(B);
+        assert_eq!(view_at(i, generation), None);
+        let [i, generation] = words_for(view.clone());
+        assert_eq!(view_at(i, generation), Some(view.clone()));
+        forget(A);
+        assert_eq!(view_at(i, generation), None);
+        forget(B);
+
+        // Freed once: the next two entries made are not the same slot
+        // (a slot freed twice would be handed to both).
+        let [c, c_generation] = words_for(View::Shader(C, None));
+        let [d, d_generation] = words_for(View::Shader(D, None));
+        assert_ne!(c, d);
+        assert_eq!(view_at(c, c_generation), Some(View::Shader(C, None)));
+        assert_eq!(view_at(d, d_generation), Some(View::Shader(D, None)));
+        forget(C);
+        forget(D);
+
+        // The ownerless eviction frees its entry the same way.
+        let evicted = {
+            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            views.entry_kept(View::Constant(0x7E57_1000, 16), 1)
+        };
+        assert_eq!(view_at(evicted[0], evicted[1]), Some(View::Constant(0x7E57_1000, 16)));
+        let kept = {
+            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = views.entry_kept(View::Constant(0x7E57_2000, 16), 1);
+            views.free_ownerless(kept[0], kept[1]);
+            kept
+        };
+        assert_eq!(view_at(evicted[0], evicted[1]), None);
+        assert_eq!(view_at(kept[0], kept[1]), None);
     }
 }
