@@ -4199,6 +4199,42 @@ fn joined_ranges(declared: &mut [Declared]) {
     }
 }
 
+/// Adds `range` to the ranges of the pair of copies `shadow` (written) and
+/// `from` (the copy the bytes came from) in `closed`: the pair is found by
+/// their pointers (`at`, its index in `closed`), not by comparing every
+/// entry's `Arc`s, and a range already there is added again:
+/// [`joined_closed`] makes each one once at the end. Every reader of
+/// `closed` uses a pair's ranges as a set (it sorts them before joining, or
+/// releases each range once), so their order is not part of what it
+/// computes.
+fn close_range(
+    closed: &mut Vec<Closed>,
+    at: &mut FastMap<(usize, usize), usize>,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    from: &std::sync::Arc<crate::shadow::Shadow>,
+    range: (usize, usize),
+) {
+    let key = (std::sync::Arc::as_ptr(shadow) as usize, std::sync::Arc::as_ptr(from) as usize);
+    match at.get(&key) {
+        Some(&i) => closed[i].1.push(range),
+        None => {
+            at.insert(key, closed.len());
+            closed.push((shadow.clone(), vec![range], from.clone()));
+        }
+    }
+}
+
+/// [`close_range`]'s ranges, each one once: sorted, then the repeats
+/// dropped. The sort is what the readers do first anyway; the drop is what
+/// the per-range `contains` kept (a range in a group twice would be released
+/// twice, `crate::shadow::Shadow::copy_back_done`).
+fn joined_closed(closed: &mut [Closed]) {
+    for (_, ranges, _) in closed {
+        ranges.sort_unstable();
+        ranges.dedup();
+    }
+}
+
 /// Adds ranges not already present, retaining a borrowed slice when no
 /// new range is needed. The callback receives each duplicate in input order.
 fn merge_release_ranges(
@@ -4521,6 +4557,7 @@ impl Touch {
         let mut back: Vec<Declared> = Vec::new();
         let mut back_at: FastMap<usize, usize> = FastMap::default();
         let mut closed: Vec<Closed> = Vec::new();
+        let mut closed_at: FastMap<(usize, usize), usize> = FastMap::default();
         let mut backs: Vec<(usize, usize)> = Vec::new();
         let mut grouped_writes: Vec<(usize, crate::queue::Written, usize, usize)> = Vec::new();
         let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
@@ -4568,15 +4605,7 @@ impl Touch {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
                 add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
                 // As the closed ranges were collected after the send.
-                let range = (*address, *address + *len);
-                match closed.iter_mut().find(|(c, _, f)| Arc::ptr_eq(c, shadow) && Arc::ptr_eq(f, from)) {
-                    Some((_, ranges, _)) => {
-                        if !ranges.contains(&range) {
-                            ranges.push(range);
-                        }
-                    }
-                    None => closed.push((shadow.clone(), vec![range], from.clone())),
-                }
+                close_range(&mut closed, &mut closed_at, shadow, from, (*address, *address + *len));
             }
             for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.steps, shadow, from, end);
@@ -4594,6 +4623,7 @@ impl Touch {
             joined_in_place(ranges);
         }
         joined_ranges(&mut back);
+        joined_closed(&mut closed);
         (t, back, closed, backs, grouped_writes)
     }
 
