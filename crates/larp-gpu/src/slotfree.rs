@@ -186,6 +186,11 @@ pub(crate) fn send() {
     let (started, finished) = (crate::host::started(), crate::host::finished());
     let mut ready;
     let mut early = 0u64;
+    // WAITED_FRAMES summed locally and published once after the lock, like
+    // EARLY below: one relaxed add per drained batch instead of one atomic
+    // RMW per slot inside the queue's critical section. The sum is the same
+    // (relaxed adds commute; wrapping matches the atomic's wrap).
+    let mut waited = 0u64;
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if q.waiting.is_empty() {
@@ -214,13 +219,16 @@ pub(crate) fn send() {
                 break;
             }
             early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
+            waited = waited.wrapping_add(frame.saturating_sub(w.frame));
             ready.push(w.slot);
             q.waiting.pop_front();
             if q.stamped > 0 {
                 q.stamped -= 1;
             }
         }
+    }
+    if waited > 0 {
+        FRAME[WAITED_FRAMES].fetch_add(waited, Relaxed);
     }
     if early > 0 {
         FRAME[EARLY].fetch_add(early, Relaxed);
