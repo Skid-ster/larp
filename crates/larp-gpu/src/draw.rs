@@ -2140,6 +2140,45 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// One vertex buffer slot's input elements for the rectangle expansion:
+/// inline for the common few, a vector only past [`Elements::INLINE`].
+/// The elements are read at every rectangle draw, so the common case
+/// allocates none.
+enum Elements {
+    Inline { items: [(u32, u32); Elements::INLINE], len: u8 },
+    Heap(Vec<(u32, u32)>),
+}
+
+impl Elements {
+    const INLINE: usize = 8;
+
+    fn of<'a>(elements: impl Iterator<Item = &'a crate::pipeline::host::Input>) -> Self {
+        let mut items = [(0u32, 0u32); Self::INLINE];
+        let mut len = 0usize;
+        let mut rest: Vec<(u32, u32)> = Vec::new();
+        for e in elements {
+            if len < Self::INLINE {
+                items[len] = (e.offset, e.format);
+                len += 1;
+            } else {
+                rest.push((e.offset, e.format));
+            }
+        }
+        if rest.is_empty() {
+            Self::Inline { items, len: len as u8 }
+        } else {
+            Self::Heap(rest)
+        }
+    }
+
+    fn as_slice(&self) -> &[(u32, u32)] {
+        match self {
+            Self::Inline { items, len } => &items[..usize::from(*len)],
+            Self::Heap(rest) => rest,
+        }
+    }
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
@@ -6708,16 +6747,22 @@ impl State {
             return false;
         };
         let rects = u64::from(count / 3);
+        // The slots the pipeline reads vertices of, found in one pass: the
+        // loop below then walks only those, not all 32.
+        let mut used = 0u32;
+        for e in &p.inputs {
+            if !e.per_instance && e.slot < 32 {
+                used |= 1 << e.slot;
+            }
+        }
         for slot in 0..32 {
-            let elements: Vec<(u32, u32)> = p
-                .inputs
-                .iter()
-                .filter(|e| e.slot == slot && !e.per_instance)
-                .map(|e| (e.offset, e.format))
-                .collect();
-            if elements.is_empty() {
+            if used & (1 << slot) == 0 {
                 continue;
             }
+            // A slot's elements, inline for the common few: this runs at
+            // every rectangle draw, and a heap vector per slot per draw was
+            // a cost of its own.
+            let elements = Elements::of(p.inputs.iter().filter(|e| e.slot == slot && !e.per_instance));
             let v = self.vertex[slot as usize];
             let stride = u64::from(v.stride);
             let from = v.address + u64::from(first) * stride;
@@ -6769,7 +6814,7 @@ impl State {
                     // that places vertices by `SV_VertexID`).
                     let mut src = vec![0u8; n * 3 * stride];
                     if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
-                        crate::primitive::expand_rects(&src, dst, stride, &elements);
+                        crate::primitive::expand_rects(&src, dst, stride, elements.as_slice());
                     } else {
                         dst.fill(0);
                         crate::pieces::rects_gone();
@@ -6779,7 +6824,7 @@ impl State {
                 // SAFETY: the vertices lie in a title buffer (checked when
                 // recorded).
                 let src = unsafe { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) };
-                crate::primitive::expand_rects(src, dst, stride, &elements);
+                crate::primitive::expand_rects(src, dst, stride, elements.as_slice());
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
