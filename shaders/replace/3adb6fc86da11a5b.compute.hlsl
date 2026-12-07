@@ -733,7 +733,7 @@ void comp_main()
                                 {
                                     // Site 1 (console E 0x8b0, X 0x17c8): structure view 0 (scene0), the ray at E: origin
                                     // P + 1e-4 dir (v21 v22 v23, 0x87c-0x88c), direction v7 v8 v9, t min 0, t max v27.
-                                    uint _1204 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                    uint _1204 = WaveGetLaneIndex();
                                     float _1194 = mad(9.9999997473787516355514526367188e-05f, _479, _666);
                                     float _1196 = mad(9.9999997473787516355514526367188e-05f, _474, _663);
                                     float _1197 = mad(9.9999997473787516355514526367188e-05f, _463, _660);
@@ -2788,7 +2788,7 @@ void comp_main()
             {
                 bool _12068 = _12036 && _12065;
                 uint _12070 = WaveActiveSum(uint(_12068));
-                if (firstbitlow(WaveActiveBallot(_12068).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                if (firstbitlow(WaveActiveBallot(_12068).x) == WaveGetLaneIndex())
                 {
                     uint _12082 = _12064 * 4u;
                     uint _12087 = asuint(asfloat(table_lists.Load<uint>((_12058 >> 2u) * 4 + 0)));

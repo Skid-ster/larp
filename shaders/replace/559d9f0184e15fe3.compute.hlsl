@@ -1961,7 +1961,7 @@ void comp_main()
                 uint4 _5640 = WaveActiveBallot(true);
                 uint _5641 = _5640.x;
                 uint _5656;
-                if (firstbitlow(_5641) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                if (firstbitlow(_5641) == WaveGetLaneIndex())
                 {
                     uint _5655;
                     heap_uav_raw(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (_372 >> 2u) * 4 + 0), countbits(_5641), _5655);
@@ -1999,7 +1999,7 @@ void comp_main()
                 uint4 _5407 = WaveActiveBallot(true);
                 uint _5408 = _5407.x;
                 uint _5423;
-                if (firstbitlow(_5408) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                if (firstbitlow(_5408) == WaveGetLaneIndex())
                 {
                     uint _5422;
                     heap_uav_raw(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_5408), _5422);
@@ -2023,7 +2023,7 @@ void comp_main()
                         uint4 _5467 = WaveActiveBallot(true);
                         uint _5468 = _5467.x;
                         uint _5482;
-                        if (firstbitlow(_5468) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                        if (firstbitlow(_5468) == WaveGetLaneIndex())
                         {
                             uint _5481;
                             heap_uav_raw(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (_372 >> 2u) * 4 + 0), countbits(_5468), _5481);

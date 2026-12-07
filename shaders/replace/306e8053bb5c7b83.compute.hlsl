@@ -1423,7 +1423,7 @@ void comp_main()
                                     }
                                     else
                                     {
-                                        uint _4854 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                        uint _4854 = WaveGetLaneIndex();
                                         float _4855 = mad(9.9999997473787516355514526367188e-05f, _468, _666);
                                         float _4856 = mad(9.9999997473787516355514526367188e-05f, _479, _669);
                                         float _4857 = mad(9.9999997473787516355514526367188e-05f, _484, _672);
@@ -3984,7 +3984,7 @@ void comp_main()
             {
                 bool _18926 = _18894 && _18923;
                 uint _18928 = WaveActiveSum(uint(_18926));
-                if (firstbitlow(WaveActiveBallot(_18926).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                if (firstbitlow(WaveActiveBallot(_18926).x) == WaveGetLaneIndex())
                 {
                     uint _18940 = _18922 * 4u;
                     uint _18945 = asuint(asfloat(table_lists.Load<uint>((_18916 >> 2u) * 4 + 0)));

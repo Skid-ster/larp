@@ -760,7 +760,7 @@ void comp_main()
                     }
                     else
                     {
-                        uint _2280 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
+                        uint _2280 = WaveGetLaneIndex() << 2u;
                         _67[_2280 >> 2u] = 4294967295u;
                         float _2283 = asfloat(_929);
                         bool _2315 = ((((((0.0f <= _2283) && (!(isnan(_408) || isnan(_408)))) && (!(isnan(_406) || isnan(_406)))) && (!(isnan(_410) || isnan(_410)))) && (!(isnan(_689) || isnan(_689)))) && (!(isnan(_699) || isnan(_699)))) && (!(isnan(_656) || isnan(_656)));
@@ -1885,7 +1885,7 @@ void comp_main()
                         }
                         else
                         {
-                            uint _1841 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
+                            uint _1841 = WaveGetLaneIndex() << 2u;
                             _67[_1841 >> 2u] = 4294967295u;
                             float _1844 = asfloat(_929);
                             bool _1876 = ((((((0.0f <= _1844) && (!(isnan(_408) || isnan(_408)))) && (!(isnan(_406) || isnan(_406)))) && (!(isnan(_410) || isnan(_410)))) && (!(isnan(_689) || isnan(_689)))) && (!(isnan(_699) || isnan(_699)))) && (!(isnan(_656) || isnan(_656)));
@@ -2847,7 +2847,7 @@ void comp_main()
                             uint64_t _1046 = (uint64_t(_162) | (uint64_t(_167 & 65535u) << 32ull)) >> 8ull;
                             uint _1048 = uint(_1046);
                             uint _1050 = uint(_1046 >> 32ull);
-                            uint _1052 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
+                            uint _1052 = (WaveGetLaneIndex() << 2u) >> 2u;
                             _67[_1052] = 4294967295u;
                             float _1055 = asfloat(_929);
                             bool _1078 = !(isnan(_689) || isnan(_689));
@@ -4487,7 +4487,7 @@ void comp_main()
                             }
                             else
                             {
-                                _67[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
+                                _67[(WaveGetLaneIndex() << 2u) >> 2u] = 4294967295u;
                                 float _2911 = asfloat(_2730);
                                 bool _2943 = ((((((0.0f <= _2911) && (!(isnan(_2726) || isnan(_2726)))) && (!(isnan(_2724) || isnan(_2724)))) && (!(isnan(_2728) || isnan(_2728)))) && (!(isnan(_689) || isnan(_689)))) && (!(isnan(_699) || isnan(_699)))) && (!(isnan(_656) || isnan(_656)));
                                 if (_2943)
@@ -5311,7 +5311,7 @@ void comp_main()
                                     uint64_t _3423 = (uint64_t(_162) | (uint64_t(_167 & 65535u) << 32ull)) >> 8ull;
                                     uint _3424 = uint(_3423);
                                     uint _3426 = uint(_3423 >> 32ull);
-                                    uint _3427 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
+                                    uint _3427 = WaveGetLaneIndex() << 2u;
                                     uint _3428 = _3427 >> 2u;
                                     _67[_3428] = 4294967295u;
                                     float _3430 = asfloat(_3240);
@@ -7404,7 +7404,7 @@ void comp_main()
                     bool _7930;
                     if (0u == _4096)
                     {
-                        _67[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
+                        _67[(WaveGetLaneIndex() << 2u) >> 2u] = 4294967295u;
                         float _5701 = asfloat(_5627);
                         float _5702 = asfloat(_5626);
                         float _5703 = asfloat(_5628);
@@ -8111,7 +8111,7 @@ void comp_main()
                 if (_7928)
                 {
                     uint _6891 = WaveActiveSum(_6887);
-                    if (!((_6891 != 0u) ? (!(firstbitlow(WaveActiveBallot(true).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))) : true))
+                    if (!((_6891 != 0u) ? (!(firstbitlow(WaveActiveBallot(true).x) == WaveGetLaneIndex())) : true))
                     {
                         uint _6926 = _262 * 4u;
                         uint slot_5_288 = asuint(asfloat(table_lists.Load<uint>(((_97 + 288u) >> 5u) << 2u)));
