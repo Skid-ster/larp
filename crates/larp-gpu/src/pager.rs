@@ -523,19 +523,27 @@ impl State {
     }
 
     /// The resting blocks whose reads are done go back to the free ones.
+    /// The ones a read still writes are compacted in place, in their order,
+    /// so the buffer keeps its capacity from one call to the next instead of
+    /// being rebuilt from zero by every `give` that rests a block.
     fn settle(&mut self) {
         if self.resting.is_empty() {
             return;
         }
-        let resting = std::mem::take(&mut self.resting);
-        for (page, order, committed) in resting {
+        let mut resting = std::mem::take(&mut self.resting);
+        let mut kept = 0;
+        for i in 0..resting.len() {
+            let (page, order, committed) = resting[i];
             if self.written(page, order) {
-                self.resting.push((page, order, committed));
+                resting[kept] = (page, order, committed);
+                kept += 1;
             } else {
                 self.decommit(page, committed);
                 self.buddy.give(page, order);
             }
         }
+        resting.truncate(kept);
+        self.resting = resting;
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
@@ -1112,6 +1120,20 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settling_keeps_the_resting_buffer() {
+        // No storage read is in flight here, so both entries settle; the
+        // buffer that held them is kept, with its capacity, for the blocks
+        // that rest next (their pushes take it without allocating).
+        let mut st = State::new(0, 4);
+        st.resting = Vec::with_capacity(8);
+        st.resting.push((0, 0, 1));
+        st.resting.push((1, 0, 1));
+        st.settle();
+        assert!(st.resting.is_empty());
+        assert_eq!(st.resting.capacity(), 8);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
