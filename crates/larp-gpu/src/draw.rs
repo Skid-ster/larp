@@ -486,6 +486,10 @@ pub(crate) struct State {
     /// skipped whole.
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     bind_cache: [Option<BindCache>; 2],
+    /// Diagnostics: the last draw recorded and the run it is in, for the
+    /// count of draws that could have been one batch ([`Fuse`]).
+    #[cfg(feature = "diagnostics")]
+    fuse: Fuse,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -895,6 +899,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.fuse_broke();
         self.bind_cache = [None, None];
         self.memo.clear();
         self.input_vertex = None;
@@ -1716,6 +1721,171 @@ pub(crate) fn input_report(frames: f64) {
         n(1)
     );
 }
+
+/// The draw kinds a [`FuseKey`] tells apart: a batched signature holds one
+/// argument type.
+#[cfg(feature = "diagnostics")]
+const FUSE_DRAW: u8 = 0;
+#[cfg(feature = "diagnostics")]
+const FUSE_INDEXED: u8 = 1;
+
+/// Diagnostics: what a draw's batched form would have to share with the
+/// draw before it ([`Fuse`]): the list and its part, the draw kind, the
+/// host pipeline and root signature, the heaps, the topology, the targets,
+/// the tables bound, and a 128-bit fingerprint of the rest (the roots, the
+/// vertex and index buffers, the viewports, the scissors, the blend factor,
+/// the stencil reference, the depth bounds and the quad sample mask).
+///
+/// Two consecutive draws are *fusible* when their keys are equal and the
+/// list's counts are unchanged between them ([`FuseCounts`]): the second
+/// could then have been one more record of an `ExecuteIndirect` of the
+/// first's signature, or one more argument of the same draw call.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FuseKey {
+    /// The title list's number ([`HostList::id`]) and its part
+    /// ([`State::part`]: a cut opens another host list).
+    list: u64,
+    part: u64,
+    kind: u8,
+    /// The host pipeline's object, PSO and root signature.
+    pipeline: usize,
+    pso: usize,
+    root: usize,
+    heaps: [usize; 2],
+    topology: u32,
+    /// The targets and depth as [`State::targets_key`], and the depth
+    /// view's state.
+    targets: u64,
+    depth: usize,
+    depth_state: u32,
+    quad_mask: Option<u64>,
+    /// The rest ([`FuseHash`]).
+    h: [u64; 2],
+}
+
+/// Diagnostics: the list's counts after a draw, which a later draw must
+/// find unchanged to be fusible with it: its copies (a refresh), texture
+/// uses and writes, barrier calls (and those ordering execute-indirect),
+/// staged views moved, buffer objects opened, descriptor changes, the
+/// frame, the hudless copy and the upload blocks.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FuseCounts {
+    refresh: u64,
+    uses: u64,
+    writes: u64,
+    barriers: u64,
+    ordering: u64,
+    moved: u64,
+    opened: u64,
+    seq: u64,
+    frame: u64,
+    hudless: u64,
+    upload_blocks: usize,
+}
+
+#[cfg(feature = "diagnostics")]
+impl FuseCounts {
+    fn of(list: &HostList, upload_blocks: usize) -> FuseCounts {
+        let (barriers, ordering) = crate::barriers::epochs(list);
+        FuseCounts {
+            refresh: list.refresh_key().1,
+            uses: list.uses_key().1,
+            writes: list.texture_writes(),
+            barriers,
+            ordering,
+            moved: crate::descriptor::stage::moved(),
+            opened: crate::bufobj::opened(),
+            seq: crate::descriptor::stage::seq(),
+            frame: crate::frame::current(),
+            hudless: list.hudless(),
+            upload_blocks,
+        }
+    }
+}
+
+/// Diagnostics: the 128-bit fingerprint of a draw's variable state
+/// ([`FuseKey`]): two independently mixed words, so that one word
+/// colliding is not a false fusible pair.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct FuseHash([u64; 2]);
+
+#[cfg(feature = "diagnostics")]
+impl FuseHash {
+    fn word(&mut self, v: u64) {
+        self.0[0] = (self.0[0] ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        self.0[1] = (self.0[1].rotate_left(31) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn root(&mut self, root: &Root) {
+        match root {
+            Root::None => self.word(0),
+            Root::Table(table) => {
+                self.word(1);
+                self.word(*table);
+            }
+            Root::Constants(values) => {
+                self.word(2);
+                self.word(values.len() as u64);
+                for &v in values {
+                    self.word(u64::from(v));
+                }
+            }
+            Root::View(address, size) => {
+                self.word(3);
+                self.word(*address);
+                self.word(*size);
+            }
+        }
+    }
+}
+
+/// Diagnostics: the draws that could have been one batch, as runs of
+/// consecutive recorded draws of a list whose state and counts did not
+/// change between them ([`FuseKey`], [`FuseCounts`]), counted in
+/// `crate::copystat` for the report.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct Fuse {
+    /// The last draw recorded, with the counts after it, while nothing
+    /// that breaks a run was recorded since.
+    last: Option<(FuseKey, FuseCounts)>,
+    /// The length of the run the last draw is in.
+    run: u32,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Fuse {
+    /// A draw was recorded: counted, and whether it extends the run of the
+    /// draw before it (`extends`: nothing of it, or between them, breaks a
+    /// batch).
+    fn recorded(&mut self, key: &FuseKey, before: FuseCounts, after: FuseCounts, extends: bool) {
+        use crate::copystat::{C, add};
+        add(C::FuseDraws, 1);
+        if extends && self.last.is_some_and(|(k, c)| k == *key && c == before) {
+            self.run += 1;
+            add(C::FusePairs, 1);
+        } else {
+            self.run = 1;
+            add(C::FuseRuns, 1);
+        }
+        for (at, c) in [(2, C::FuseRun2), (4, C::FuseRun4), (8, C::FuseRun8), (16, C::FuseRun16), (32, C::FuseRun32)] {
+            if self.run == at {
+                add(c, 1);
+            }
+        }
+        self.last = extends.then_some((*key, after));
+    }
+
+    /// A command or state change that breaks a run was recorded.
+    fn broke(&mut self) {
+        self.last = None;
+        self.run = 0;
+    }
+}
+
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -2250,6 +2420,8 @@ impl State {
             input_index,
             input_copies,
             bind_cache,
+            #[cfg(feature = "diagnostics")]
+            fuse,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2320,6 +2492,115 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *bind_cache = [None, None];
+        #[cfg(feature = "diagnostics")]
+        fuse.broke();
+    }
+
+    /// Diagnostics: a command or state change of ours that breaks a run of
+    /// draws that could have been one batch ([`Fuse`]); nothing in a build
+    /// without them.
+    fn fuse_broke(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.fuse.broke();
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = self;
+    }
+
+    /// Diagnostics: the key of the draw about to be recorded and the
+    /// list's counts before it ([`Fuse`]).
+    #[cfg(feature = "diagnostics")]
+    fn fuse_before(&self, list: &HostList, kind: u8) -> (FuseKey, FuseCounts) {
+        let mut h = FuseHash::default();
+        for root in &self.graphics {
+            h.root(root);
+        }
+        for v in &self.vertex {
+            h.word(v.address);
+            h.word(u64::from(v.size) << 32 | u64::from(v.stride));
+        }
+        h.word(self.index.address);
+        h.word(u64::from(self.index.size) << 32 | u64::from(self.index.format));
+        h.word(self.targets.len() as u64);
+        h.word(self.viewports.len() as u64);
+        for v in &self.viewports {
+            for f in [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth] {
+                h.word(u64::from(f.to_bits()));
+            }
+        }
+        h.word(self.scissors.len() as u64);
+        for r in &self.scissors {
+            for v in [r.left, r.top, r.right, r.bottom] {
+                h.word(v as u32 as u64);
+            }
+        }
+        match self.blend {
+            Some(b) => {
+                h.word(1);
+                for f in b {
+                    h.word(u64::from(f.to_bits()));
+                }
+            }
+            None => h.word(0),
+        }
+        h.word(self.stencil.map_or(u64::MAX, u64::from));
+        match self.depth_bounds {
+            Some([a, b]) => {
+                h.word(1);
+                h.word(u64::from(a.to_bits()));
+                h.word(u64::from(b.to_bits()));
+            }
+            None => h.word(0),
+        }
+        h.word(self.quad_mask.map_or(u64::MAX, |m| m));
+        for s in &self.table_slots[0] {
+            let (table, described, writes, made) = Self::bind_slot_key(s);
+            h.word(table);
+            match described {
+                crate::tablefill::Described::None => h.word(0),
+                crate::tablefill::Described::Transient(layout) => {
+                    h.word(1);
+                    h.word(layout);
+                }
+                crate::tablefill::Described::Persistent(i) => {
+                    h.word(2);
+                    h.word(u64::from(i));
+                }
+            }
+            h.word(writes);
+            h.word(made as u64);
+        }
+        let (pipeline, pso, root) = crate::pipeline::host_pipeline(self.pipeline as This).map_or((0, 0, 0), |p| {
+            (std::ptr::from_ref(p) as usize, p.pso.as_raw() as usize, p.root.as_raw() as usize)
+        });
+        (
+            FuseKey {
+                list: list.id(),
+                part: self.part,
+                kind,
+                pipeline,
+                pso,
+                root,
+                heaps: self.heaps,
+                topology: self.topology,
+                targets: self.targets_key,
+                depth: self.depth,
+                depth_state: self.depth_state,
+                quad_mask: self.quad_mask,
+                h: h.0,
+            },
+            FuseCounts::of(list, self.upload_blocks.len()),
+        )
+    }
+
+    /// Diagnostics: the draw was recorded on `list`: counted ([`Fuse`]),
+    /// and kept for the next draw to compare against if nothing of it
+    /// breaks a batch (`clean`) and no title query is open around it.
+    #[cfg(feature = "diagnostics")]
+    fn fuse_after(&mut self, list: &HostList, (key, before): (FuseKey, FuseCounts), clean: bool) {
+        let after = FuseCounts::of(list, self.upload_blocks.len());
+        self.fuse.recorded(&key, before, after, clean && !list.queries().open());
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2734,6 +3015,7 @@ impl State {
     /// given back when the title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
+        self.fuse_broke();
         self.part += 1;
         for block in &mut self.upload_blocks {
             block.copy = None;
@@ -2746,6 +3028,7 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        self.fuse_broke();
         self.set_again(list);
     }
 
@@ -4285,6 +4568,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        self.fuse_broke();
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5147,6 +5431,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        self.fuse_broke();
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
         let x = if x > 65_535 {
@@ -6548,6 +6833,8 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
+        let fuse = self.fuse_before(list, FUSE_DRAW);
+        #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::hudless::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
@@ -6601,6 +6888,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            self.fuse_after(list, fuse, !rects && hud.is_none() && frontend.is_none() && !crate::hudless::wanted());
         }
         self.queried(list, ran);
         if !ran {
@@ -6850,6 +7139,8 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
+        let fuse = self.fuse_before(list, FUSE_INDEXED);
+        #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
@@ -6895,6 +7186,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            self.fuse_after(list, fuse, hud.is_none() && !crate::hudless::wanted());
         }
         self.queried(list, ran);
         if !ran {
@@ -6919,6 +7212,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        self.fuse_broke();
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]

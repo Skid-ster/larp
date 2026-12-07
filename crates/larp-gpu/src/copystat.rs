@@ -140,8 +140,19 @@ pub(crate) enum C {
     /// in them: what a present's rescans cost.
     DrainRounds,
     DrainAsks,
+    /// Draws recorded, of them fusible with the draw before, runs of such
+    /// draws, and runs reaching 2, 4, 8, 16 and 32 draws (`crate::draw`
+    /// `Fuse`).
+    FuseDraws,
+    FusePairs,
+    FuseRuns,
+    FuseRun2,
+    FuseRun4,
+    FuseRun8,
+    FuseRun16,
+    FuseRun32,
 }
-const COUNTERS: usize = 83;
+const COUNTERS: usize = 91;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -1218,6 +1229,22 @@ pub(crate) fn log(frames: f64) {
         c[C::HostListsNotRun as usize],
         c[C::HostListsOver as usize],
         c[C::PartsTogether as usize],
+    );
+    // Draws that could have been one batch: consecutive draws of a list
+    // with the same signature, root state, heaps and resources, and nothing
+    // between them that a batch cannot hold (`crate::draw` `Fuse`).
+    tracing::debug!(
+        "draws that could have been one batch, per frame: {:.0} recorded draws; {:.0} fusible with the draw before \
+         ({:.0}%); {:.0} runs, of them reaching 2 draws: {:.0}, 4: {:.0}, 8: {:.0}, 16: {:.0}, 32: {:.0}",
+        c[C::FuseDraws as usize],
+        c[C::FusePairs as usize],
+        if c[C::FuseDraws as usize] > 0.0 { 100.0 * c[C::FusePairs as usize] / c[C::FuseDraws as usize] } else { 0.0 },
+        c[C::FuseRuns as usize],
+        c[C::FuseRun2 as usize],
+        c[C::FuseRun4 as usize],
+        c[C::FuseRun8 as usize],
+        c[C::FuseRun16 as usize],
+        c[C::FuseRun32 as usize],
     );
     // What is copied whole, largest first: memory nobody tells us about.
     let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).take();
