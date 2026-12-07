@@ -10276,7 +10276,7 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            wait_long(self.event, "a host submission");
                         }
                         stood(started);
                         working(true);
@@ -12798,12 +12798,13 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
-/// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
-/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
-/// removed device's fences stay where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
+/// The rest of a wait for the card that already took long, in 1 s slices;
+/// a removed host device ends the run here. With vkd3d-proton's fault
+/// report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a removed
+/// device's fences stay where they were (its `command.c`,
+/// `d3d12_device_removed_unblocks_fences`), so an unbounded wait would
+/// never end. In every build, not only diagnostics ones: the sliced wait
+/// is the same wait, re-asked each second, with the removal checked.
 fn wait_long(event: HANDLE, what: &str) {
     loop {
         // SAFETY: an event of ours.
@@ -12824,7 +12825,8 @@ fn wait_long(event: HANDLE, what: &str) {
 /// again when it ends): a title that stops making frames with no other
 /// line then shows whether the card is what it waits for (a shader that
 /// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
+/// in the sliced rest of the wait ends the run ([`wait_long`], in every
+/// build).
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
@@ -12841,9 +12843,10 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        // SAFETY: an event of ours. Sliced ([`wait_long`]) so a removed
+        // device, whose fences may never complete, ends the run instead
+        // of hanging this wait for good.
+        wait_long(event, what);
     }
 }
 
