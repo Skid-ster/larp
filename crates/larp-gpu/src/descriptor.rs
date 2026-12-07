@@ -1830,32 +1830,35 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    // The range at `i`: (start, count), a null size array meaning one
+    // descriptor per range. Walked where the title passes them, in the order
+    // the copy takes them, rather than gathered into two vectors first: this
+    // reads the arrays and writes only the slots they name, so a read made
+    // later sees what an earlier one would (a title that put its arrays
+    // inside the copied slots would be writing its own inputs).
+    let range = |i: usize, starts: *const u64, sizes: *const u32| -> (u64, u32) {
+        // SAFETY: the title passes `n` starts and sizes (or null sizes).
+        unsafe {
+            (
+                *starts.add(i),
+                if sizes.is_null() { 1 } else { *sizes.add(i) },
+            )
+        }
+    };
+    let mut dst_at = 0usize;
+    let (mut to, mut room) = (0u64, 0u32);
+    for i in 0..src_ranges as usize {
+        let (mut from, mut left) = range(i, src_starts, src_sizes);
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                if dst_at == dst_ranges as usize {
+                    return;
+                }
+                (to, room) = range(dst_at, dst_starts, dst_sizes);
+                dst_at += 1;
             }
             let n = left.min(room);
             copy_simple(std::ptr::null(), n, to, from, kind);
@@ -2121,5 +2124,48 @@ mod tests {
         };
         assert_eq!(view_at(evicted[0], evicted[1]), None);
         assert_eq!(view_at(kept[0], kept[1]), None);
+    }
+
+    #[test]
+    fn copy_scatters_each_source_range_across_destination_ranges_in_order() {
+        use super::copy;
+
+        // Samplers: 16 bytes a slot, and no table fill after the copy.
+        const STEP: usize = 16;
+        let mut src = [0u64; 2 * 5];
+        for k in 0..5 {
+            src[2 * k] = k as u64;
+            src[2 * k + 1] = k as u64;
+        }
+        let mut dst = [u64::MAX; 2 * 12];
+        let from = src.as_ptr() as u64;
+        let to = dst.as_mut_ptr() as u64;
+        // Two source ranges of three and two slots; three destination
+        // ranges, the first empty (it is skipped), then two slots and a long
+        // one that takes the rest.
+        let src_starts = [from, from + 3 * STEP as u64];
+        let src_sizes = [3u32, 2];
+        let dst_starts = [to, to + 4 * STEP as u64, to + 8 * STEP as u64];
+        let dst_sizes = [0u32, 2, 100];
+        copy(
+            std::ptr::null(),
+            3,
+            dst_starts.as_ptr(),
+            dst_sizes.as_ptr(),
+            2,
+            src_starts.as_ptr(),
+            src_sizes.as_ptr(),
+            1,
+        );
+        let words = |dst: &[u64], slot: usize| (dst[2 * slot], dst[2 * slot + 1]);
+        assert_eq!(words(&dst, 4), (0, 0));
+        assert_eq!(words(&dst, 5), (1, 1));
+        assert_eq!(words(&dst, 8), (2, 2));
+        assert_eq!(words(&dst, 9), (3, 3));
+        assert_eq!(words(&dst, 10), (4, 4));
+        for slot in [0, 1, 2, 3, 6, 7, 11] {
+            assert_eq!(words(&dst, slot), (u64::MAX, u64::MAX), "slot {slot} untouched");
+        }
+        assert_eq!(src, [0, 0, 1, 1, 2, 2, 3, 3, 4, 4], "the source is only read");
     }
 }
