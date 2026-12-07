@@ -106,6 +106,16 @@ static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`RELEASING`], taken for `by`, its wait counted.
 fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
+    // Free is the common case, and an uncontended take waited ~nothing:
+    // the counted wait truncates to whole microseconds, so it added 0
+    // anyway, at the price of two clock reads and an atomic add on every
+    // synchronous (fence/present) pass. Take it without the clock when it
+    // is free; only a contended take is timed, exactly as before.
+    match RELEASING.try_lock() {
+        Ok(one) => return one,
+        Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
     let waiting = std::time::Instant::now();
     let one = lock(&RELEASING);
     RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
