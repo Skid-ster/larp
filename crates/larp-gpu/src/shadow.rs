@@ -3093,8 +3093,11 @@ impl Shadow {
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
-        let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        // Sorted once, here: every range's `outside` wants the busy ranges
+        // in order, so none of them clones them to sort its own copy.
+        let mut busy = self.busy(from, to);
+        busy.sort_unstable();
+        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside_sorted(lo, hi, &busy)).collect();
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
@@ -4994,6 +4997,24 @@ mod tests {
                 outside_sorted(from, to, &sorted),
                 outside(from, to, skip.to_vec()),
                 "from {from}, to {to}, skip {skip:?}"
+            );
+        }
+    }
+
+    /// One sorted busy list serves every range, as in [`Shadow::take_exact`]:
+    /// each range's free pieces are those [`outside`] gives for a clone of
+    /// its own, with one sort instead of one per range.
+    #[test]
+    fn one_sorted_busy_serves_every_range() {
+        let busy = [(30, 60), (10, 20), (50, 90), (10, 20)];
+        let ranges = [(0, 40), (15, 55), (35, 80), (85, 100), (5, 15)];
+        let mut sorted = busy.to_vec();
+        sorted.sort_unstable();
+        for &(lo, hi) in &ranges {
+            assert_eq!(
+                outside_sorted(lo, hi, &sorted),
+                outside(lo, hi, busy.to_vec()),
+                "range {lo}..{hi}"
             );
         }
     }
