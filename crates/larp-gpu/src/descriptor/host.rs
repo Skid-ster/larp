@@ -1480,14 +1480,29 @@ impl HostHeap {
         self.set_shift(index, 0);
     }
 
-    /// Slot `index` now views `resource` (or nothing of the host's).
+    /// Slot `index` now views `resource` (or nothing of the host's). A slot
+    /// that held this resource already is left as it is, as in
+    /// [`HostHeap::keep_shown`]: retiring the old reference for an identical
+    /// one (a shared lock, a box and a push, taken here under the stripe
+    /// every making holds) buys nothing, the slot keeps holding its own
+    /// reference either way, and in-flight reads of the slot still name a
+    /// resource a reference keeps alive.
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(new), Some(old)) = (&resource, kept.as_ref()) {
+                use windows::core::Interface;
+                if old.as_raw() == new.as_raw() {
+                    // Ours is the redundant reference; it drops as we return.
+                    return;
+                }
+            }
+            let old = std::mem::replace(&mut *kept, resource);
+            drop(kept);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
