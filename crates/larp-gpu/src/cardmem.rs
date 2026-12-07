@@ -224,13 +224,30 @@ pub fn texture_drop_status() -> String {
     }
 }
 
+/// `used + grown + bytes` at or under `target`, by subtraction: no sum
+/// overflows, whatever the figures say.
+fn under(used: u64, grown: u64, bytes: u64, target: u64) -> bool {
+    target
+        .checked_sub(used)
+        .and_then(|left| left.checked_sub(grown))
+        .is_some_and(|left| bytes <= left)
+}
+
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
+    let target = f.target();
+    // Growth since the look only adds: past the target on `used` and this
+    // heap alone, no live heap reading admits it, so none is asked (the
+    // allocator's counts, under its budget lock). Under it, the live
+    // reading still decides, as before.
+    if !under(f.used, 0, bytes, target) {
+        return false;
+    }
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    under(f.used, grown, bytes, target)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -351,4 +368,33 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::under;
+
+    /// `under` is the sum deciding, at every corner the grid reaches --
+    /// including sums past `u64::MAX`, where the sum itself would wrap.
+    /// `may_grow`'s short-circuit is this at `grown = 0`: growth since
+    /// the look is a saturating difference, so never negative.
+    #[test]
+    fn under_matches_the_sum() {
+        let vals = [0, 1, 2, 7, 8, 15, 16, 1 << 20, u64::MAX - 1, u64::MAX];
+        for &used in &vals {
+            for &grown in &vals {
+                for &bytes in &vals {
+                    for &target in &vals {
+                        let want = u128::from(used) + u128::from(grown) + u128::from(bytes)
+                            <= u128::from(target);
+                        assert_eq!(
+                            under(used, grown, bytes, target),
+                            want,
+                            "used={used} grown={grown} bytes={bytes} target={target}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
