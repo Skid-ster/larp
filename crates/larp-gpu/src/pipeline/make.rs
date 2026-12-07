@@ -128,9 +128,7 @@ impl Pending {
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            signal(shard(self));
             return;
         }
         let host = || match &self.base {
@@ -163,9 +161,7 @@ impl Pending {
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             if self.release_if_unasked(keep_resident) {
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
+                signal(shard(self));
                 return;
             }
             made = host();
@@ -181,11 +177,7 @@ impl Pending {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
+        signal(shard(self));
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -456,8 +448,46 @@ static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// A wait signalled when what it watches changes.
+struct Wake {
+    lock: Mutex<()>,
+    signal: Condvar,
+}
+
+impl Wake {
+    const fn new() -> Self {
+        Self { lock: Mutex::new(()), signal: Condvar::new() }
+    }
+}
+
+/// Signalled whenever a worker has made a pipeline, in shards: a waiter for
+/// one pipeline sleeps on the shard of that pipeline's address, and a
+/// completion signals only that shard, so a completion wakes the waiters
+/// that may want it instead of every waiter (a notify_all of all of them,
+/// the thundering herd). A waiter woken for another pipeline of its shard
+/// finds its own still not made and waits again ([`until_made`]).
+const WAKE_SHARDS: usize = 64;
+/// The shard of waits that are not for one pipeline: the title's queue
+/// draining ([`wait_until_all_made`]).
+const DRAIN: usize = WAKE_SHARDS - 1;
+static DONE: [Wake; WAKE_SHARDS] = [const { Wake::new() }; WAKE_SHARDS];
+
+/// The shard a wait for `p` sleeps on: the pipeline's address, spread over
+/// the shards (allocations of one size are close together, so the address
+/// is hashed, not taken modulo). The drain has its own.
+fn shard(p: &Pending) -> usize {
+    let address = p as *const Pending as usize;
+    (address >> 4).wrapping_mul(0x9E37_79B1) as usize % DRAIN
+}
+
+/// Signals the shard: taken under its lock, after the change waited for was
+/// made, so a waiter that checked under the same lock cannot miss it
+/// ([`until_made`], [`await_drained`]).
+fn signal(shard: usize) {
+    let wake = &DONE[shard];
+    let _held = wake.lock.lock().unwrap_or_else(|e| e.into_inner());
+    wake.signal.notify_all();
+}
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
@@ -653,11 +683,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let wake = &DONE[shard(p)];
+        let mut held = wake.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
         while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+            held = wake.signal.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
@@ -987,14 +1017,14 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let wake = &DONE[shard(p)];
+    let mut held = wake.lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
         }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        held = wake.signal.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -1150,7 +1180,7 @@ pub fn wait_until_all_made() {
     // [`finished`] to bring WAITING to 0 signals it under the lock, so the
     // title is released at the drain itself, not up to a poll interval
     // (50 ms) past it.
-    await_drained(&DONE.0, &DONE.1, &WAITING);
+    await_drained(&DONE[DRAIN].lock, &DONE[DRAIN].signal, &WAITING);
     AT_PHASES.store(false, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
@@ -1171,11 +1201,7 @@ fn finished() {
         // DONE's lock, after the decrement, so a waiter that checked
         // WAITING under the same lock cannot miss it between its check
         // and its wait.
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
+        signal(DRAIN);
         // The drain also starts the hold's empty clock ([`progress`]):
         // wake it at the drain itself, not up to a poll interval past it.
         wake_progress();
@@ -2061,6 +2087,27 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).expect("waiter wakes when the last pipeline finishes");
         waiter.join().unwrap();
         assert_eq!(waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn until_made_wakes_on_its_pipelines_completion() {
+        // Through the shard table: the completion of the pipeline signals
+        // the shard its waiter sleeps on. A broken shard would leave the
+        // waiter to its 10 s timeout.
+        let p = pending("vertex", "wake");
+        let waiter = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let began = Instant::now();
+                until_made(&p, Duration::from_secs(10));
+                began.elapsed()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = p.made.set(None);
+        signal(shard(&p));
+        let elapsed = waiter.join().unwrap();
+        assert!(elapsed < Duration::from_secs(5), "woken by its completion, not by the timeout: {elapsed:?}");
     }
 
     #[test]
