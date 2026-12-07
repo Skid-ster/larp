@@ -687,7 +687,12 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let mut held = wake.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
         while p.made.get().is_none() {
-            held = wake.signal.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+            // Sleep until this wait would be said, not a fixed poll: the
+            // completion signals the shard, and between two sayings a
+            // timeout wakes for nothing (a second's, a lock's take and
+            // give on the shard, per second of every long wait).
+            let rest = said.saturating_sub(started.elapsed());
+            held = wake.signal.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
