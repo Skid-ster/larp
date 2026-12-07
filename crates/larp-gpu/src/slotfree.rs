@@ -165,12 +165,31 @@ pub fn defer(slot: u64) {
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let frame = crate::frame::current();
-    {
+    let push = PUSH.load(Relaxed);
+    let drained = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         q.waiting.push_back(Waiting { slot, frame, stamp: 0 });
         MOST.fetch_max(q.waiting.len() as u64, Relaxed);
+        // The send this free makes, under the lock the push took: one
+        // acquisition a free instead of two. The frame, started and finished
+        // reads keep send's order (frame before started) and follow the
+        // push. Under the lock they are at most older than send's reads
+        // after it: an older frame or finished only holds slots longer, and
+        // started is read after frame, so its stamp still covers every list
+        // the frame count proves submitted. With no push placed nothing
+        // drains, as `send` returns at once and a submission's `send` does
+        // it later.
+        if push == 0 {
+            None
+        } else {
+            let frame = crate::frame::current();
+            let (started, finished) = (crate::host::started(), crate::host::finished());
+            Some(drain(&mut q, frame, started, finished))
+        }
+    };
+    if let Some(drained) = drained {
+        finish(push, drained);
     }
-    send();
 }
 
 /// Pushes the slots whose wait is over (module comment), each after the
@@ -184,49 +203,71 @@ pub(crate) fn send() {
     }
     let frame = crate::frame::current();
     let (started, finished) = (crate::host::started(), crate::host::finished());
-    let mut ready;
+    let drained = {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.waiting.is_empty() {
+            return;
+        }
+        drain(&mut q, frame, started, finished)
+    };
+    finish(push, drained);
+}
+
+/// What [`drain`] took out of [`QUEUE`]: the slots to push, in order, and
+/// the counts to add to [`FRAME`] once the lock is dropped.
+struct Drained {
+    ready: Vec<u64>,
+    early: u64,
+    waited: u64,
+}
+
+/// The slots of `q` whose wait is over, oldest first (module comment),
+/// stamped from where the last drain left the scan off ([`SlotQueue`]).
+/// The caller holds [`QUEUE`]'s lock, and `q` is not empty.
+fn drain(q: &mut SlotQueue, frame: u64, started: u64, finished: u64) -> Drained {
+    // Oldest first, so the frames and the stamps rise along the queue:
+    // resume after the stamped prefix ([`SlotQueue::stamped`]), whose
+    // entries keep the stamps they were given.
+    let mut at = q.stamped;
+    while at < q.waiting.len() {
+        let w = &mut q.waiting[at];
+        debug_assert_eq!(w.stamp, 0, "slotfree: stamped entries are a prefix");
+        if frame < w.frame + FRAMES {
+            break;
+        }
+        w.stamp = started.max(1);
+        at += 1;
+    }
+    q.stamped = at;
+    // Recycled scratch (above); taken only here, once the queue is known
+    // non-empty, so an empty queue never touches the pool.
+    let mut ready = take_ready_scratch();
     let mut early = 0u64;
     // WAITED_FRAMES summed locally and published once after the lock, like
     // EARLY below: one relaxed add per drained batch instead of one atomic
     // RMW per slot inside the queue's critical section. The sum is the same
     // (relaxed adds commute; wrapping matches the atomic's wrap).
     let mut waited = 0u64;
-    {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.waiting.is_empty() {
-            return;
+    while let Some(w) = q.waiting.front() {
+        let over = q.waiting.len() > LIMIT;
+        if !over && (w.stamp == 0 || finished < w.stamp) {
+            break;
         }
-        // Oldest first, so the frames and the stamps rise along the queue:
-        // resume after the stamped prefix ([`SlotQueue::stamped`]), whose
-        // entries keep the stamps they were given.
-        let mut at = q.stamped;
-        while at < q.waiting.len() {
-            let w = &mut q.waiting[at];
-            debug_assert_eq!(w.stamp, 0, "slotfree: stamped entries are a prefix");
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
-            at += 1;
-        }
-        q.stamped = at;
-        // Recycled scratch (above); taken only here, once the queue is known
-        // non-empty, so the empty-queue return above never touches the pool.
-        ready = take_ready_scratch();
-        while let Some(w) = q.waiting.front() {
-            let over = q.waiting.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
-                break;
-            }
-            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            waited = waited.wrapping_add(frame.saturating_sub(w.frame));
-            ready.push(w.slot);
-            q.waiting.pop_front();
-            if q.stamped > 0 {
-                q.stamped -= 1;
-            }
+        early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
+        waited = waited.wrapping_add(frame.saturating_sub(w.frame));
+        ready.push(w.slot);
+        q.waiting.pop_front();
+        if q.stamped > 0 {
+            q.stamped -= 1;
         }
     }
+    Drained { ready, early, waited }
+}
+
+/// Publishes a drain's counts and pushes its slots, each after the layer's
+/// hold on its host slot is ended; `push` is [`PUSH`], non-zero. Outside
+/// [`QUEUE`]'s lock: ending a hold takes the registry's lock.
+fn finish(push: usize, Drained { ready, early, waited }: Drained) {
     if waited > 0 {
         FRAME[WAITED_FRAMES].fetch_add(waited, Relaxed);
     }
