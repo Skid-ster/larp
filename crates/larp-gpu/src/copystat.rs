@@ -134,8 +134,14 @@ pub(crate) enum C {
     TimedOutsideFirstUs,
     /// Timing run: commands past a list's timestamps (not timed).
     UntimedCommands,
+    /// The body of a present (`crate::queue::present`), in microseconds.
+    PresentUs,
+    /// Rounds of `drain_held` (`crate::queue`) and queue fronts looked at
+    /// in them: what a present's rescans cost.
+    DrainRounds,
+    DrainAsks,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 83;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -1185,22 +1191,26 @@ pub(crate) fn log(frames: f64) {
     };
     tracing::debug!(
         "frame account per frame: after a present {:.1} ms until the first list call and {:.1} ms \
-         until the first submission; {:.1} ms from the last submission to the present call; \
-         lists reset in {:.1} ms; the process ran {user:.0} ms user + {kernel:.0} ms kernel on \
-         all threads; what shaders wrote: {:.1} ms finding {:.0} pieces that differ, {:.1} ms \
-         putting them back; {:.1} held \
-         submissions run at the present with their waits not met; waits for memory values: \
-         {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms, {:.0} dropped at their landing as not run by their \
+         until the first submission; {:.1} ms from the last submission to the present call, \
+         {:.1} ms in the present itself; lists reset in {:.1} ms; the process ran {user:.0} ms user \
+         + {kernel:.0} ms kernel on all threads; what shaders wrote: {:.1} ms finding {:.0} pieces \
+         that differ, {:.1} ms putting them back; {:.1} held \
+         submissions run at the present with their waits not met; drain rounds {:.0}, fronts asked \
+         {:.0}; waits for memory values: {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms, \
+         {:.0} dropped at their landing as not run by their \
          submission and {:.0} as over the idle pool's bounds; {:.0} parts of held submissions \
          ran alone that the next part could have run with",
         ms(c[C::UntilRecordUs as usize]),
         ms(c[C::UntilSubmitUs as usize]),
         ms(c[C::TailUs as usize]),
+        ms(c[C::PresentUs as usize]),
         c[C::ResetNs as usize] / 1e6,
         ms(c[C::BackScanUs as usize]),
         c[C::BackDiffer as usize],
         ms(c[C::BackSyncUs as usize]),
         c[C::Forced as usize],
+        c[C::DrainRounds as usize],
+        c[C::DrainAsks as usize],
         c[C::WaitChecks as usize],
         c[C::WaitCheckNs as usize] / 1e6,
         c[C::HostLists as usize],

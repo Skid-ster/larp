@@ -354,8 +354,14 @@ fn drain_held(all: bool, began_at_present: Option<std::time::Instant>) {
     // over the queues says (it moves nothing).
     let mut at_value;
     let mut rounds_completed = 0u32;
+    // Queues a round left empty, taken off [`WAITING`] once at its end (see
+    // there). Kept across rounds for the room it has.
+    let mut emptied: Vec<usize> = Vec::new();
     loop {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DrainRounds, 1);
         at_value = false;
+        emptied.clear();
         // The snapshot of [`WAITING`]: the same queues in the same order a
         // clone would give, taken and dropped the same way (the lock is not
         // held over the pass), but copied into stack room while few queues
@@ -380,7 +386,17 @@ fn drain_held(all: bool, began_at_present: Option<std::time::Instant>) {
             // ([`release`]).
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
+            // Where the first [`Held::Run`] behind the front is, once this
+            // visit has looked for it. The waits before it are popped one
+            // after the other, each wanting its fence values merged, and the
+            // run comes one place nearer the front with each pop: a scan for
+            // it at every wait walked the same waits again. Clear when the
+            // run itself is popped; the next is looked for when a wait needs
+            // it.
+            let mut run_at: Option<usize> = None;
             loop {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::DrainAsks, 1);
                 let met = match held.front() {
                     None => break,
                     Some(&Held::Wait(fence, value))
@@ -397,16 +413,33 @@ fn drain_held(all: bool, began_at_present: Option<std::time::Instant>) {
                     },
                     Some(_) => None,
                 };
-                match held.pop_front().expect("drain_held: held is non-empty (checked by front() above)") {
+                let popped = held
+                    .pop_front()
+                    .expect("drain_held: held is non-empty (checked by front() above)");
+                // The front moved: the first run, if its place is known, is
+                // one place nearer (the popped item was it when the place
+                // was 0, and the next is not known yet).
+                if let Some(n) = run_at {
+                    run_at = n.checked_sub(1);
+                }
+                match popped {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
-                        if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
-                        {
-                            for (b, a) in behind.iter_mut().zip(after) {
-                                *b = (*b).max(a);
+                        if let Some(after) = met {
+                            let at = match run_at {
+                                Some(n) => Some(n),
+                                None => {
+                                    let found = held.iter().position(|h| matches!(h, Held::Run(..)));
+                                    run_at = found;
+                                    found
+                                }
+                            };
+                            if let Some(Held::Run(_, _, behind)) = at.and_then(|n| held.get_mut(n)) {
+                                for (b, a) in behind.iter_mut().zip(after) {
+                                    *b = (*b).max(a);
+                                }
                             }
                         }
                         // Passed at a present without being met: what the
@@ -496,8 +529,33 @@ fn drain_held(all: bool, began_at_present: Option<std::time::Instant>) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                emptied.push(q);
             }
+        }
+        if !emptied.is_empty() {
+            // One take of [`WAITING`] for what the round emptied, not one for
+            // each. Only a drain takes [`WAITING`] while holding a queue's
+            // held lock (a submission and a wait push under it and take
+            // [`WAITING`] after letting it go; the value watcher and the
+            // stall report look at [`WAITING`] first and only try the held
+            // lock), so taking [`WAITING`] here, with no held lock held, keeps
+            // every lock order there was. A queue is taken off only while its
+            // held lock still says it is empty: it was empty when this round
+            // saw it, but a submission may have pushed to it since (the
+            // pusher saw it still listed and did not list it again), so
+            // emptiness is asked again under the lock; one whose lock another
+            // thread holds stays listed, and a later round takes it off.
+            let mut waiting = lock(&WAITING);
+            waiting.retain(|&w| {
+                if !emptied.contains(&w) {
+                    return true;
+                }
+                // SAFETY: a live queue: one is freed and taken off the list
+                // only with `RELEASING` held, which this pass holds
+                // ([`release`]).
+                let held = unsafe { &(*(w as *const Queue)).held };
+                held.try_lock().map_or(true, |held| !held.is_empty())
+            });
         }
         if !moved {
             break;
@@ -1069,6 +1127,8 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
@@ -1184,6 +1244,10 @@ extern "system" fn present(
     }
     // The profiler's frame: from present to present.
     larp_tracy::frame_mark();
+    // For the frame-account line: the present's own body (the held work it
+    // ran and the copy to the window included).
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::PresentUs, began.elapsed().as_micros() as u64);
     S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was
