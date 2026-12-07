@@ -4350,20 +4350,46 @@ fn joined_closed(closed: &mut [Closed]) {
 /// new range is needed. The callback receives each duplicate in input order.
 ///
 /// `into` is sorted: its first ranges are a copy's declared ones
-/// ([`joined_ranges`]) or a [`Closed`] group's ([`joined_closed`]), and each
-/// added range is inserted where it sorts. So a range is found (or not) in
-/// log compares, not a scan, and the merged list stays sorted for the next
-/// one. Readers do not read the order: [`crate::shadow::Shadow::copy_back_done`]
-/// releases each range once, and the diagnostics below name each range.
+/// ([`joined_ranges`]) or a [`Closed`] group's ([`joined_closed`]). So a range
+/// is found (or not) in log compares, not a scan. The genuinely new ranges of
+/// this call are collected (each once, so repeats in `ranges` are duplicates
+/// like ranges already in `into`), sorted, and merged with `into` in one
+/// backward pass: one tail move per merge, not one per range. The merged list
+/// stays sorted for the next call. Readers do not read the order:
+/// [`crate::shadow::Shadow::copy_back_done`] releases each range once, and the
+/// diagnostics below name each range.
 fn merge_release_ranges(
     into: &mut std::borrow::Cow<'_, [(usize, usize)]>,
     ranges: &[(usize, usize)],
     mut duplicate: impl FnMut((usize, usize)),
 ) {
+    let mut new: Vec<(usize, usize)> = Vec::new();
+    let mut seen: FastSet<(usize, usize)> = FastSet::default();
     for &range in ranges {
-        match into.binary_search(&range) {
-            Ok(_) => duplicate(range),
-            Err(at) => into.to_mut().insert(at, range),
+        // Already in `into`, or added earlier in this call.
+        if into.binary_search(&range).is_ok() || !seen.insert(range) {
+            duplicate(range);
+        } else {
+            new.push(range);
+        }
+    }
+    if new.is_empty() {
+        return;
+    }
+    new.sort_unstable();
+    let out = into.to_mut();
+    let (old_len, new_len) = (out.len(), new.len());
+    out.resize(old_len + new_len, (0, 0));
+    // Merge from the back: the write at `i + j - 1` is never below the
+    // unread old range `[0, i)`, so no element is overwritten before read.
+    let (mut i, mut j) = (old_len, new_len);
+    while j > 0 {
+        if i > 0 && out[i - 1] > new[j - 1] {
+            out[i + j - 1] = out[i - 1];
+            i -= 1;
+        } else {
+            out[i + j - 1] = new[j - 1];
+            j -= 1;
         }
     }
 }
@@ -4417,6 +4443,19 @@ mod release_range_tests {
 
         assert_eq!(&*merged, &[(4, 8), (6, 10), (12, 16), (20, 24), (24, 32)]);
         assert_eq!(duplicates, [(12, 16), (4, 8), (20, 24)]);
+    }
+
+    #[test]
+    fn repeats_within_one_call_are_duplicates_in_input_order() {
+        let back = [(4, 8), (12, 16)];
+        let closed = [(20, 24), (4, 8), (20, 24), (6, 10), (20, 24)];
+        let mut merged = Cow::Borrowed(&back[..]);
+        let mut duplicates = Vec::new();
+
+        merge_release_ranges(&mut merged, &closed, |range| duplicates.push(range));
+
+        assert_eq!(&*merged, &[(4, 8), (6, 10), (12, 16), (20, 24)]);
+        assert_eq!(duplicates, [(4, 8), (20, 24), (20, 24)]);
     }
 }
 
