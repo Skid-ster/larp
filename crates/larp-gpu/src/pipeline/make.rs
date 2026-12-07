@@ -1087,10 +1087,13 @@ fn listed() {
             "pipelines: those of the title's creations in earlier runs are queued"
         );
         LISTED_QUEUED.store(true, Ordering::Relaxed);
+        // The hold can end on this alone ([`progress`]).
+        wake_progress();
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
         LISTED_QUEUED.store(true, Ordering::Relaxed);
+        wake_progress();
     }
     progress();
 }
@@ -1172,9 +1175,57 @@ fn finished() {
         // DONE's lock, after the decrement, so a waiter that checked
         // WAITING under the same lock cannot miss it between its check
         // and its wait.
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+        // The drain also starts the hold's empty clock ([`progress`]):
+        // wake it at the drain itself, not up to a poll interval past it.
+        wake_progress();
+    }
+}
+
+/// Wakes [`progress`] when what it watches changes: the queue drains
+/// ([`finished`]), new work queues from empty ([`start`]), or the listed
+/// pipelines are all queued ([`listed`]). Signalled after the change it
+/// reports, taken under this lock; [`progress`] re-checks what it saw
+/// under the same lock before it waits, so a signal between its check
+/// and its wait cannot be missed (the finished-counter waits of
+/// dstorage's `close_lane` and shadow's `wide`).
+static PROGRESS_WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+fn wake_progress() {
+    let (lock, wake) = &PROGRESS_WAKE;
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    wake.notify_one();
+}
+
+/// How long [`progress`] may sleep before it must look again: the panel
+/// refresh (250 ms) while a batch is being made, the rest of the hold's
+/// empty stretch ([`HOLD_EMPTY`]) while the queue stands empty and the
+/// title is held, and the next commit sample ([`COMMIT_SAMPLE_INTERVAL`])
+/// whenever one is due sooner; `None` (sleep until woken) when nothing
+/// can become true by time passing alone: no batch, no hold, and either
+/// the empty stretch has run without the listed ones being queued (only
+/// [`listed`] can end that) or no commit is sampled.
+fn progress_pause(waiting: u64, hold: bool, empty_for: Option<Duration>, commit_in: Option<Duration>) -> Option<Duration> {
+    const REFRESH: Duration = Duration::from_millis(250);
+    let base = if waiting > 0 {
+        Some(REFRESH)
+    } else if hold {
+        match empty_for {
+            Some(elapsed) if elapsed < HOLD_EMPTY => Some(HOLD_EMPTY - elapsed),
+            Some(_) => None,
+            None => Some(REFRESH),
+        }
+    } else {
+        None
+    };
+    match (base, commit_in) {
+        (Some(base), Some(commit)) => Some(base.min(commit)),
+        (base, None) => base,
+        (None, commit) => commit,
     }
 }
 
@@ -1195,8 +1246,33 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        // How long the wait below may sleep ([`progress_pause`]), and what
+        // was watched when it was set: the queue counts, the listed ones
+        // queued. Both set by the look below, before it waits again.
+        let mut pause = Some(Duration::from_millis(250));
+        let mut seen: Option<(u64, u64, bool)> = None;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            {
+                // Sleep until woken ([`wake_progress`]) or the pause runs
+                // out, unless what was seen at the last look has already
+                // changed (its signal may have come before this lock was
+                // taken): then look again at once.
+                let (lock, wake) = &PROGRESS_WAKE;
+                let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let unchanged = seen.is_none_or(|seen| {
+                    seen == (WAITING.load(Ordering::Relaxed), FINISHED.load(Ordering::Relaxed), LISTED_QUEUED.load(Ordering::Relaxed))
+                });
+                if unchanged {
+                    match pause {
+                        Some(d) => {
+                            drop(wake.wait_timeout(held, d).unwrap_or_else(|e| e.into_inner()).0);
+                        }
+                        None => {
+                            drop(wake.wait(held).unwrap_or_else(|e| e.into_inner()));
+                        }
+                    }
+                }
+            }
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
@@ -1215,7 +1291,15 @@ fn progress() {
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);
-            let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
+            let finished_now = FINISHED.load(Ordering::Relaxed);
+            seen = Some((waiting, finished_now, LISTED_QUEUED.load(Ordering::Relaxed)));
+            let made = finished_now.saturating_sub(batch_from);
+            // When the next commit sample is due, if any are taken: a
+            // deadline the wait below must not sleep past.
+            let commit_in = || {
+                (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
+                    .then(|| COMMIT_SAMPLE_INTERVAL.saturating_sub(last_commit_sample.elapsed()))
+            };
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
@@ -1244,6 +1328,10 @@ fn progress() {
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
+                    // Idle: nothing progresses and no hold is pending, so
+                    // only a wake ([`wake_progress`]) or the next commit
+                    // sample need ever look again.
+                    pause = progress_pause(0, false, None, commit_in());
                     continue;
                 }
             } else {
@@ -1253,6 +1341,7 @@ fn progress() {
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
             }
+            pause = progress_pause(waiting, hold, empty_since.map(|since| since.elapsed()), commit_in());
         }
     });
     if let Err(e) = spawned {
@@ -1440,12 +1529,23 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
-        if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    let mut became_nonempty = false;
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(new) = queue.push(p, priority) {
+            if new {
+                let queued = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+                became_nonempty = queued == 1;
+                PEAK.fetch_max(queued, Ordering::Relaxed);
+            }
+            AVAILABLE.notify_one();
         }
-        AVAILABLE.notify_one();
+    }
+    // New work breaks a stretch the hold counts as empty ([`progress`]):
+    // wake it as it queues, so a blip shorter than a poll interval is not
+    // counted as empty time.
+    if became_nonempty {
+        wake_progress();
     }
 }
 
@@ -1965,5 +2065,48 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).expect("waiter wakes when the last pipeline finishes");
         waiter.join().unwrap();
         assert_eq!(waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn progress_pause_refreshes_while_making_and_ends_the_hold_on_its_deadline() {
+        // A batch being made: the panel refresh, as the poll took.
+        assert_eq!(progress_pause(1, true, None, None), Some(Duration::from_millis(250)));
+        assert_eq!(progress_pause(9, false, None, None), Some(Duration::from_millis(250)));
+        // Held, the queue empty: wake when the empty stretch completes,
+        // not a poll interval past it.
+        assert_eq!(
+            progress_pause(0, true, Some(Duration::from_secs(1)), None),
+            Some(HOLD_EMPTY - Duration::from_secs(1))
+        );
+        assert_eq!(
+            progress_pause(0, true, Some(HOLD_EMPTY - Duration::from_millis(1)), None),
+            Some(Duration::from_millis(1))
+        );
+        // Held a full empty stretch without the listed ones queued (the
+        // only way the hold survives above): nothing to wake for but the
+        // listed ones being queued, or new work.
+        assert_eq!(progress_pause(0, true, Some(HOLD_EMPTY), None), None);
+        assert_eq!(progress_pause(0, true, Some(HOLD_EMPTY * 2), None), None);
+        // No hold, nothing queued: sleep until woken, however long that is.
+        assert_eq!(progress_pause(0, false, None, None), None);
+    }
+
+    #[test]
+    fn progress_pause_never_sleeps_past_a_commit_sample() {
+        let due = Duration::from_secs(5);
+        // Idle, but a sample is due in 5 s.
+        assert_eq!(progress_pause(0, false, None, Some(due)), Some(due));
+        // Being made, a sample due sooner than the refresh.
+        assert_eq!(progress_pause(3, false, None, Some(Duration::from_millis(100))), Some(Duration::from_millis(100)));
+        // Being made, a sample due later than the refresh.
+        assert_eq!(progress_pause(3, false, None, Some(due)), Some(Duration::from_millis(250)));
+        // The hold's deadline sooner than the sample, and the sample sooner than it.
+        assert_eq!(
+            progress_pause(0, true, Some(Duration::from_secs(1)), Some(due)),
+            Some(HOLD_EMPTY - Duration::from_secs(1))
+        );
+        assert_eq!(progress_pause(0, true, Some(Duration::ZERO), Some(Duration::from_secs(1))), Some(Duration::from_secs(1)));
+        // A sample already overdue: look now (the look takes it and resets it).
+        assert_eq!(progress_pause(0, false, None, Some(Duration::ZERO)), Some(Duration::ZERO));
     }
 }
