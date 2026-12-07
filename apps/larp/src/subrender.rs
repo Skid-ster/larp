@@ -103,28 +103,64 @@ impl Live {
     }
 }
 
+/// A record's cells and the address they are for.
+struct Tracked {
+    entry: usize,
+    cells: [std::sync::atomic::AtomicU64; 6],
+}
+
+/// The records looked up lately, by the low bits of their address: a hit
+/// is the record's own entry, checked, so the map's lock and hash are not
+/// taken. A record's cells are never taken away, so a cached one stays
+/// right; a collision only sends the lookup to the map.
+const HITS: usize = 4096;
+
+static HIT: [OnceLock<&'static Tracked>; HITS] = [const { OnceLock::new() }; HITS];
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static Tracked>>> = std::sync::RwLock::new(None);
+
+/// Where record `entry` is looked for first.
+fn hit(entry: usize) -> &'static OnceLock<&'static Tracked> {
+    &HIT[(entry >> 4) & (HITS - 1)]
+}
+
+/// The record at `entry` if it has been tracked, from the cache or else
+/// the map, which is not changed.
+fn tracked(entry: usize) -> Option<&'static Tracked> {
+    if let Some(tracked) = hit(entry).get().filter(|tracked| tracked.entry == entry) {
+        return Some(tracked);
+    }
+    TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)).copied()
+}
+
+/// The record at `entry`, tracked if it was not.
+fn track(entry: usize) -> &'static Tracked {
+    if let Some(tracked) = hit(entry).get().filter(|tracked| tracked.entry == entry) {
+        return tracked;
+    }
+    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
+    let tracked = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| {
+        Box::leak(Box::new(Tracked { entry, cells: [const { std::sync::atomic::AtomicU64::new(0) }; 6] }))
+    });
+    let _ = hit(entry).set(tracked);
+    tracked
+}
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
-    }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
-    &cells[at]
+    &track(entry).cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        for cell in cells.iter() {
+    if let Some(tracked) = tracked(entry) {
+        for cell in tracked.cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
     }
@@ -794,4 +830,35 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record's cells are the same ones on every lookup, also when
+    /// another record shares its cache slot.
+    #[test]
+    fn a_records_cells_are_the_same_on_every_lookup() {
+        let entry = 0xA000;
+        let cells = track_cell(entry, BUILT, 0);
+        assert_eq!(track_cell(entry, BUILT, 0), cells);
+        let other = entry + HITS * 16;
+        assert_eq!((entry >> 4) & (HITS - 1), (other >> 4) & (HITS - 1));
+        let others = track_cell(other, BUILT, 0);
+        assert_ne!(others, cells);
+        assert_eq!(track_cell(entry, BUILT, 0), cells);
+        assert_eq!(track_cell(other, BUILT, 0), others);
+    }
+
+    /// The title's clearing of a record zeroes every cell it may hold.
+    #[test]
+    fn a_records_cells_are_cleared() {
+        let entry = 0xB000;
+        let cell = track_cell(entry, BUILT + 2, 1);
+        // SAFETY: a cell of a record tracked above.
+        unsafe { (&*cell).store(7, Ordering::Relaxed) };
+        track_made(entry, 0);
+        assert_eq!(unsafe { (&*cell).load(Ordering::Relaxed) }, 0);
+    }
 }
