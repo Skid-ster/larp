@@ -1769,6 +1769,11 @@ fn take_queued_pieces<T>(
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
+///
+/// The feed's vector is drained, not taken: it keeps its capacity for the
+/// next submission's copies, where a take would hand the capacity to this
+/// batch and the pushes would grow the vector again from nothing. The batch
+/// itself is allocated at its exact length, once per submission.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
@@ -1776,7 +1781,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         if feed.queued.is_empty() {
             return None;
         }
-        let queued = std::mem::take(&mut feed.queued);
+        let queued: Vec<Queued> = feed.queued.drain(..).collect();
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
@@ -1791,6 +1796,10 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
+///
+/// The feed's vector is drained, not taken (as in [`take_for_send`]): the
+/// order and the staging takes are unchanged, and its capacity stays for the
+/// next submission's copies.
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();
@@ -1798,7 +1807,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if feed.queued.is_empty() {
             return;
         }
-        let queued = std::mem::take(&mut feed.queued);
+        let queued: Vec<Queued> = feed.queued.drain(..).collect();
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
