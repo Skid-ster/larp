@@ -3477,19 +3477,18 @@ impl State {
     /// The key a bind of `p` rests on ([`BindCache`]), read as the stage
     /// loop would read it: before any of it runs (a count a bind itself
     /// moves is then a miss at the next bind, never a hit under a list
-    /// built before it moved), with the live/seen state brought to where
-    /// `stage_lists` brings it (idempotent there). `roots` and `slots`
-    /// are filled in only when the key is stored: a hit compares the
-    /// slots as they stand, so a capturing bind allocates and copies
-    /// none of them.
+    /// built before it moved). The live serial is begun here: it is in the
+    /// key, and a serial given later could order this list after one that
+    /// began meanwhile. The seen state is not brought up here: every read
+    /// of it follows [`Seen::begin`] in `stage_lists`, which begins it
+    /// before its first, so the calls here would only repeat that work -
+    /// once on a bind the fast path skips whole, and again on one that
+    /// runs the stage loop. `roots` and `slots` are filled in only when
+    /// the key is stored: a hit compares the slots as they stand, so a
+    /// capturing bind allocates and copies none of them.
     fn bind_capture(&mut self, list: &HostList, p: &HostPipeline) -> BindCache {
         let live = if p.stages.iter().any(|s| s.plan.lists) {
-            let live = self.live.begin();
-            self.seen.begin(list, live);
-            self.seen.refreshes_now(list);
-            self.seen.textures_now(list);
-            self.seen.objects_now();
-            live
+            self.live.begin()
         } else {
             self.live.serial()
         };
