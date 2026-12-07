@@ -115,10 +115,16 @@ impl Staging {
             return Ok(cut);
         }
         let finished = crate::host::finished();
-        let free = self
-            .arenas
+        // Any reusable arena will do — nothing waits in it and its last
+        // submission has finished — so start after the full current one,
+        // where the next in rotation usually sits, and wrap to the rest.
+        let start = self.current.map_or(0, |i| i + 1).min(self.arenas.len());
+        let reusable = |a: &Option<Arena>| a.as_ref().is_some_and(|a| a.usage.reusable(finished));
+        let free = self.arenas[start..]
             .iter()
-            .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+            .position(reusable)
+            .map(|p| start + p)
+            .or_else(|| self.arenas[..start].iter().position(reusable));
         let Some(i) = free else {
             return Err(want(false));
         };
