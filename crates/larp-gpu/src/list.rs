@@ -116,7 +116,15 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    /// Behind an `UnsafeCell`, not a mutex: a list is recorded by one
+    /// thread at a time and is not submitted while it records (the
+    /// invariant `host`, `earlier` and `gate` already rely on, as their
+    /// accesses through `&mut *this.cast_mut()` show), and submission
+    /// paths take it only on closed lists. The mutex was therefore
+    /// always uncontended, yet every recording call (each setter, draw
+    /// and dispatch goes through [`with_state`]) paid its lock, unlock
+    /// and poison check. Access it only through `List::state_mut`.
+    state: std::cell::UnsafeCell<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -145,6 +153,21 @@ struct Part {
     waits: Vec<ValueWait>,
     host: crate::host::HostList,
 }
+
+impl List {
+    /// The draw state, exclusively. Every caller holds the list under
+    /// the single-recording-thread invariant (see the `state` field):
+    /// recording calls on the thread recording this list, or
+    /// submission/reset paths on a closed list nothing records into.
+    fn state_mut(&self) -> &mut crate::draw::State {
+        // SAFETY: exclusive access per the invariant above; no other
+        // reference to the state is live across the call (callers do
+        // not re-enter for the same list, as they could not under the
+        // mutex either without deadlocking).
+        unsafe { &mut *self.state.get() }
+    }
+}
+
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
@@ -154,9 +177,10 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    // SAFETY: the title passes one of our lists, recorded by this
+    // thread (single-recording-thread invariant, `List::state_mut`).
+    let state = unsafe { (*this.cast::<List>()).state_mut() };
+    f(list, state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -172,7 +196,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state_mut().tables_done();
         }
     }
 }
@@ -235,8 +259,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
-    Some(f(host, &mut state))
+    Some(f(host, list.state_mut()))
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -476,10 +499,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state_mut().replay(host);
         crate::query::take_over(host, open);
     }
 }
@@ -579,10 +599,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state_mut().replay(host);
         crate::query::take_over(host, open);
     }
     write(WRITE_ENDED);
@@ -658,7 +675,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(list.state_mut(), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -752,7 +769,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(list.state_mut(), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());
@@ -864,7 +881,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            std::cell::UnsafeCell::new(state)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
