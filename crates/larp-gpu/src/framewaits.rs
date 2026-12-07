@@ -16,7 +16,14 @@
 //! The title's own waits are semaphores between its threads, and polls
 //! with `Sleep`: a spin with `Sleep(0)` on the fence's memory where its
 //! render thread ends a frame, and `Sleep(1)` loops where a pool has run
-//! out (its transient pages, its command lists, its job slots).
+//! out (its transient pages, its command lists, its job slots). A
+//! `Sleep(0)` poll no yield answers may park in the layer after a few
+//! dozen yields ([`Spin0`]) — but only under `LARP_SPIN_PARK`, off by
+//! default: the fence it waits for lands milliseconds later, from the
+//! relay thread, so parking should free its core for the threads still
+//! recording; a default-on park is the suspected cause of a loading
+//! stall (guest `Sleep(0)` polls rewritten to `Sleep(1)`), so it is
+//! opt-in until a tour A/B says otherwise.
 //! The `Sleep` calls are counted by the place in the
 //! title that made them ([`title_sleep`]), with the time of the loop
 //! around each: how long the render thread stands at the fence, and
@@ -245,13 +252,125 @@ thread_local! {
     static LAST_SLEEP: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
 }
 
-/// The title called `Sleep(ms)` from `at` (the return address's offset in
-/// its image; 0: from below it), and `sleep` makes the call.
-pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
-    if !crate::cardzones::times() {
-        return sleep();
+/// How many `Sleep(0)`s of one poll a thread makes before the poll parks
+/// (see [`Spin0`], and [`spin_park_on`] for when parking is on at all).
+const SPIN0_FREE: u32 = 32;
+
+/// The gap between a `Sleep(0)`'s return and this thread's next `Sleep(0)`
+/// at which the thread did work between the two, so they are not one poll:
+/// a poll tests a word and sleeps again, inside a microsecond.
+const WORK_GAP: Duration = Duration::from_micros(10);
+
+/// One thread's run of `Sleep(0)` polls: its consecutive calls with no
+/// work between returns and recalls, and when the last returned.
+///
+/// A poll that is not met within [`SPIN0_FREE`] yields parks for 1 ms
+/// instead: the fence it waits for lands from [`crate::host`]'s relay
+/// thread, on the card's completion, milliseconds later, so a yield loop
+/// only burns the logical core it runs on (and the physical core's other
+/// half, where recording threads work) until the value is there. Thirty-two
+/// yields are a few tens of microseconds — the poll answers a value that
+/// lands that soon as it did — and a park is answered within a timer tick
+/// of the value landing, as a `Sleep(1)` poll of the title's pools already
+/// is. Work between yields resets the run, so a thread that yields to do
+/// a piece of work is never parked for its next piece. The run is also
+/// keyed by the call's place (as [`LAST_SLEEP`] is), so a different poll
+/// begun within [`WORK_GAP`] of the last one's return does not inherit
+/// its streak — and an early park — on its first yield.
+#[derive(Clone, Copy)]
+struct Spin0 {
+    streak: u32,
+    returned: Option<Instant>,
+    /// The place (`at + 1`, as for [`LAST_SLEEP`]) of the run's calls:
+    /// a run is one place's poll. 0 matches no place.
+    place: usize,
+}
+
+impl Spin0 {
+    /// Whether the `Sleep(0)` from `place` entered at `entry` parks.
+    fn park(&mut self, place: usize, entry: Instant) -> bool {
+        let worked = place != self.place
+            || self.returned.map_or(true, |returned| {
+                entry.saturating_duration_since(returned) >= WORK_GAP
+            });
+        if worked {
+            self.streak = 0;
+            self.place = place;
+        }
+        self.streak = self.streak.saturating_add(1);
+        self.streak > SPIN0_FREE
     }
+}
+
+thread_local! {
+    /// This thread's run of `Sleep(0)` polls ([`Spin0`]).
+    static SPIN0: Cell<Spin0> =
+        const { Cell::new(Spin0 { streak: 0, returned: None, place: 0 }) };
+}
+
+/// Whether a `LARP_SPIN_PARK` value leaves parking on: only an explicit
+/// `1`, `on` or `true` (trimmed, any case). Unset and anything else —
+/// including the `0` / `off` that turn the default-on `perf_flags`
+/// optimizations off — leave it off: parking rewrites a guest timing
+/// call, so it is opt-in until measured, unlike those flags.
+fn spin_park_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+}
+
+/// Whether an unanswered `Sleep(0)` poll parks ([`Spin0`]), read once:
+/// `LARP_SPIN_PARK` ([`spin_park_on`]), off unless opted in.
+fn spin_park() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = spin_park_on(std::env::var_os("LARP_SPIN_PARK").as_deref());
+        tracing::info!(on, "perf: Sleep(0) spin-park (LARP_SPIN_PARK)");
+        on
+    })
+}
+
+/// The title called `Sleep(ms)` from `at` (the return address's offset in
+/// its image; 0: from below it), and `sleep` makes the call. With
+/// `LARP_SPIN_PARK` on, a `Sleep(0)` poll that no yield answers parks
+/// for 1 ms after [`SPIN0_FREE`] yields ([`Spin0`]) — made after the
+/// asked-for yield, so the call is still made as asked; with it off
+/// (the default) every call is made exactly as asked and no [`Spin0`]
+/// state is touched.
+pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
     let key = at + 1;
+    let park = ms == 0
+        && spin_park()
+        && SPIN0.with(|cell| {
+            let mut spin = cell.get();
+            let park = spin.park(key, Instant::now());
+            cell.set(spin);
+            park
+        });
+    // Stamp this call's return for the next poll's gap test, only when
+    // parking is on (the only reader): taken after any park, so a parked
+    // poll that re-tests and re-sleeps at once keeps its streak.
+    let noted = |returned: Instant| {
+        if park || (ms == 0 && spin_park()) {
+            SPIN0.with(|cell| {
+                let mut spin = cell.get();
+                spin.returned = Some(returned);
+                cell.set(spin);
+            });
+        }
+    };
+    fn parked(sleep: impl FnOnce(), park: bool) {
+        sleep();
+        if park {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    if !crate::cardzones::times() {
+        parked(sleep, park);
+        noted(Instant::now());
+        return;
+    }
     let sums = place(key);
     let began = Instant::now();
     if let Some((last, returned)) = LAST_SLEEP.get()
@@ -262,8 +381,9 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
             sums[2].fetch_add(gap.as_nanos() as u64, Relaxed);
         }
     }
-    sleep();
+    parked(sleep, park);
     let returned = Instant::now();
+    noted(returned);
     sums[0].fetch_add(1, Relaxed);
     sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
     sums[3].fetch_max(u64::from(ms), Relaxed);
@@ -364,4 +484,91 @@ pub(crate) fn report(frames: f64) {
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SPIN0_FREE, Spin0, WORK_GAP, spin_park_on};
+    use std::ffi::OsStr;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn spin0_yields_first_then_parks_for_the_rest_of_a_poll() {
+        let mut spin = Spin0 {
+            streak: 0,
+            returned: None,
+            place: 0,
+        };
+        let mut entry = Instant::now();
+        for _ in 0..SPIN0_FREE {
+            assert!(!spin.park(1, entry));
+            spin.returned = Some(entry);
+            entry += Duration::from_micros(1);
+        }
+        // The poll is still unmet: it parks, and keeps parking while it
+        // recalls at once after each return.
+        for _ in 0..4 {
+            assert!(spin.park(1, entry));
+            spin.returned = Some(entry);
+            entry += Duration::from_micros(1);
+        }
+    }
+
+    #[test]
+    fn spin0_starts_over_after_work_between_yields() {
+        let mut spin = Spin0 {
+            streak: SPIN0_FREE,
+            returned: None,
+            place: 1,
+        };
+        let returned = Instant::now();
+        spin.returned = Some(returned);
+        assert!(!spin.park(1, returned + WORK_GAP));
+        assert_eq!(spin.streak, 1);
+    }
+
+    #[test]
+    fn spin0_starts_over_at_a_new_place_within_the_gap() {
+        // A different poll's place, recalled at once after the last
+        // poll's return, does not inherit its (parking) streak.
+        let mut spin = Spin0 {
+            streak: SPIN0_FREE + 1,
+            returned: None,
+            place: 1,
+        };
+        let returned = Instant::now();
+        spin.returned = Some(returned);
+        assert!(!spin.park(2, returned + Duration::from_micros(1)));
+        assert_eq!(spin.streak, 1);
+        assert_eq!(spin.place, 2);
+    }
+
+    #[test]
+    fn spin0_streak_saturates_instead_of_overflowing() {
+        // A permanently unmet poll in a debug build must not panic on
+        // the counter; above SPIN0_FREE the park decision is already
+        // saturated in effect.
+        let returned = Instant::now();
+        let mut spin = Spin0 {
+            streak: u32::MAX,
+            returned: Some(returned),
+            place: 1,
+        };
+        assert!(spin.park(1, returned + Duration::from_micros(1)));
+        assert_eq!(spin.streak, u32::MAX);
+    }
+
+    #[test]
+    fn spin_park_is_opt_in_only() {
+        // Off by default: unset, and every value but an explicit opt-in.
+        for v in [None, Some(""), Some("0"), Some("off"), Some("OFF"), Some("yes"), Some("2")] {
+            assert!(
+                !spin_park_on(v.map(OsStr::new)),
+                "{v:?} should leave spin-park off"
+            );
+        }
+        for v in ["1", "on", "ON", "true", "True", " 1 ", "\ton\r\n"] {
+            assert!(spin_park_on(Some(OsStr::new(v))), "{v:?} should opt in");
+        }
+    }
 }
