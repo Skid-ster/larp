@@ -345,8 +345,19 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce(u32)) {
     // return stamp in `noted` touches SPIN0, so the default path is
     // exactly the call as asked.
     let park_on = ms == 0 && spin_park();
+    // The entry stamp of a parked `Sleep(0)`, taken for the park check
+    // below and reused as the counted call's start when times are summed:
+    // one clock read then serves both, instead of a second read after
+    // `place` has looked the call's place up. The park decision is made
+    // from the same stamp at the same point, and the sleep made is the
+    // same, so no wait or deadline moves; only the summed asleep time
+    // widens, by that lookup (and a loop gap at [`LOOP_GAP`] by the same,
+    // in the timing report only). When parking is off no stamp is taken
+    // and the counted start is read fresh below, exactly as before.
+    let mut began = None;
     let asked = if park_on {
         let entry = Instant::now();
+        began = Some(entry);
         let park = SPIN0.with(|cell| {
             let mut spin = cell.get();
             let park = spin.park(key, entry);
@@ -372,7 +383,7 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce(u32)) {
         return;
     }
     let sums = place(key);
-    let began = Instant::now();
+    let began = began.unwrap_or_else(Instant::now);
     if let Some((last, returned)) = LAST_SLEEP.get()
         && last == key
     {
@@ -488,7 +499,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{SPIN0_FREE, Spin0, WORK_GAP, spin_park_on};
+    use super::{SPIN0_FREE, Spin0, WORK_GAP, spin_park_on, title_sleep};
     use std::ffi::OsStr;
     use std::time::{Duration, Instant};
 
@@ -570,5 +581,22 @@ mod tests {
         for v in ["1", "on", "ON", "true", "True", " 1 ", "\ton\r\n"] {
             assert!(spin_park_on(Some(OsStr::new(v))), "{v:?} should opt in");
         }
+    }
+
+    #[test]
+    fn title_sleep_asks_for_exactly_the_ms_given() {
+        let mut asked = None;
+        title_sleep(0, 5, |ms| asked = Some(ms));
+        assert_eq!(asked, Some(5));
+    }
+
+    #[test]
+    fn title_sleep_zero_yields_before_any_park() {
+        // A fresh thread's first `Sleep(0)`: the poll has yielded nothing
+        // yet, so the call is made as asked (this also holds if a stall
+        // between calls reset the streak — that only delays a park).
+        let mut asked = None;
+        title_sleep(0, 0, |ms| asked = Some(ms));
+        assert_eq!(asked, Some(0));
     }
 }
