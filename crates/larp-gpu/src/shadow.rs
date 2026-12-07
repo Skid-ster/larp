@@ -697,9 +697,16 @@ static STORED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// `[from, to)` without the ranges of `skip`, in order.
 pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
+    outside_sorted(from, to, &skip)
+}
+
+/// [`outside`] of a `skip` already in order: the same loop, for a caller
+/// that sorted its ranges once for several uses, so it need not clone them
+/// for each (`Shadow::update`).
+fn outside_sorted(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut at = from;
-    for (a, b) in skip {
+    for &(a, b) in skip {
         if b <= at {
             continue;
         }
@@ -2779,23 +2786,27 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
+        // Sorted once, here: every use below wants the ranges in order
+        // (the `outside`s of the diagnostics and of the final ranges, and
+        // the gaps), so none of them clones them to sort its own copy.
+        busy.sort_unstable();
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
         if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
+            let left: usize = outside_sorted(from, to, &busy).iter().map(|r| r.1 - r.0).sum();
             crate::askwhy::busy(to - from - left);
         }
         // Diagnostics: the write-combined heap's bytes asked about, by
         // class (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
         if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
+            crate::wcheap::refresh(&self.held, &outside_sorted(from, to, &busy));
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
         if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
+            if let Some(bytes) = self.update_final(&outside_sorted(from, to, &busy)) {
                 return bytes;
             }
         }
@@ -2803,7 +2814,6 @@ impl Shadow {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
             let mut gaps = Vec::new();
             let mut at = from;
             for (a, e) in busy {
@@ -4961,6 +4971,31 @@ mod tests {
         // An ask that crosses the window's end takes the next one too,
         // under a key of its own.
         assert_eq!(window_of(0x403f_ff00, 0x4040_0001, WINDOW), (0x4000_0000, 2 * WINDOW));
+    }
+
+    /// [`outside_sorted`] on sorted ranges is [`outside`] on the same
+    /// ranges unsorted: the loop is the same, only who sorts differs.
+    #[test]
+    fn outside_sorted_matches_outside() {
+        let cases: &[(usize, usize, &[(usize, usize)])] = &[
+            (0, 100, &[]),
+            (10, 90, &[(20, 30)]),
+            (10, 90, &[(0, 5), (95, 200)]),
+            (10, 90, &[(0, 50), (40, 200)]),
+            (0, 100, &[(30, 60), (10, 20), (50, 90), (10, 20)]),
+            (50, 60, &[(0, 100)]),
+            (0, 10, &[(10, 20), (20, 30)]),
+            (0, 100, &[(100, 200), (50, 50)]),
+        ];
+        for &(from, to, skip) in cases {
+            let mut sorted = skip.to_vec();
+            sorted.sort_unstable();
+            assert_eq!(
+                outside_sorted(from, to, &sorted),
+                outside(from, to, skip.to_vec()),
+                "from {from}, to {to}, skip {skip:?}"
+            );
+        }
     }
 
     #[test]
