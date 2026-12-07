@@ -1198,8 +1198,12 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
-    for (which, _, pieces) in found {
-        out[which].extend(pieces);
+    for (which, _, mut pieces) in found {
+        // `append` on an empty output takes the job's pieces buffer as-is,
+        // instead of allocating a second one and copying into it (the
+        // first part of a scan, sorted above, always lands in an empty
+        // output; later parts extend as before).
+        out[which].append(&mut pieces);
     }
     out
 }
