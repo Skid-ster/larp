@@ -75,6 +75,30 @@ struct Waiting {
     stamp: u64,
 }
 
+// Recycled `ready` buffers from `Queue::take_ready`: in steady state most
+// `defer`/`send` batches are non-empty, so `Vec::new` allocated (and grew)
+// on nearly every free (up to some 2,800 a frame, module comment). Thread
+// local because a taken buffer is consumed in `finish_send` on the taking
+// thread, outside `QUEUE`'s lock; the pool holds at most a few buffers (for
+// re-entrancy depth), each bounded by one batch (at most `LIMIT` slots).
+thread_local! {
+    static READY_POOL: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_ready_scratch() -> Vec<u64> {
+    READY_POOL.with(|pool| pool.borrow_mut().pop()).unwrap_or_default()
+}
+
+fn recycle_ready_scratch(mut ready: Vec<u64>) {
+    ready.clear();
+    READY_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < 4 {
+            pool.push(ready);
+        }
+    });
+}
+
 struct Queue {
     entries: VecDeque<Waiting>,
     /// Length of the stamped prefix `entries[0..stamped]` whose entries all
@@ -111,7 +135,7 @@ impl Queue {
             w.stamp = stamp_value;
             self.stamped += 1;
         }
-        let mut ready = Vec::new();
+        let mut ready = take_ready_scratch();
         let mut early = 0u64;
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
@@ -249,6 +273,7 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         }
     }
     if ready.is_empty() {
+        recycle_ready_scratch(ready);
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
@@ -262,13 +287,14 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
-    for slot in ready {
+    for &slot in &ready {
         // Before the push: once the pool has the slot, a view written there
         // on another thread is made at once and must find no hold.
         crate::texevents::slot_returning(slot);
         crate::descriptor::view_slot_returning(slot);
         push(slot);
     }
+    recycle_ready_scratch(ready);
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;
@@ -400,6 +426,17 @@ mod tests {
             q.pop_front();
         }
         (ready, early, waited_frames)
+    }
+
+    #[test]
+    fn ready_scratch_is_recycled_with_capacity() {
+        let mut v = Vec::with_capacity(16);
+        v.push(1);
+        recycle_ready_scratch(v);
+        let got = take_ready_scratch();
+        assert!(got.is_empty());
+        assert!(got.capacity() >= 16);
+        recycle_ready_scratch(got);
     }
 
     #[test]
