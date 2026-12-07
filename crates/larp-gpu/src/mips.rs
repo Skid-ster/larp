@@ -956,18 +956,95 @@ pub fn destination(at: usize, len: usize) -> Destination {
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    let joined: Vec<(usize, usize)> =
-        landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
+    // The ranges it joins, in one pass over them: the union's ends, the
+    // bytes they held, whether it meets any, and how many there were.
     let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
-    for (s, e) in joined {
-        landed.remove(&s);
+    let mut joined = 0usize;
+    for (&s, &e) in landed.range(..=to).rev().take_while(|&(_, &end)| end >= from) {
         twice |= s < to && e > from;
         before += e - s;
         start = start.min(s);
         end = end.max(e);
+        joined += 1;
+    }
+    // They go, the merged range in their place: taken out one at a time, the
+    // greatest first while it reaches `from`. Nothing changed since the pass
+    // above, so these are exactly the ones it joined, and no Vec of them is
+    // made to take them out.
+    if joined > 0 {
+        loop {
+            let next = landed.range(..=to).next_back().map(|(&s, &e)| (s, e));
+            match next {
+                Some((s, e)) if e >= from => {
+                    landed.remove(&s);
+                }
+                _ => break,
+            }
+        }
     }
     landed.insert(start, end);
     (end - start - before, twice)
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::cover;
+    use std::collections::BTreeMap;
+
+    /// [`cover`] as it was before: the joined ranges collected in a Vec
+    /// first, to compare against.
+    fn cover_by_vec(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
+        let joined: Vec<(usize, usize)> =
+            landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
+        let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
+        for (s, e) in joined {
+            landed.remove(&s);
+            twice |= s < to && e > from;
+            before += e - s;
+            start = start.min(s);
+            end = end.max(e);
+        }
+        landed.insert(start, end);
+        (end - start - before, twice)
+    }
+
+    /// A deterministic stream of pseudo-random numbers (tests take no
+    /// dependency).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+
+    #[test]
+    fn the_merge_matches_collecting_the_joined_ranges() {
+        let mut rng = Lcg(7);
+        for case in 0..200 {
+            let mut got: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut want: BTreeMap<usize, usize> = BTreeMap::new();
+            for _ in 0..30 {
+                let from = rng.next() as usize % 64;
+                let to = from + rng.next() as usize % 16;
+                assert_eq!(cover(&mut got, from, to), cover_by_vec(&mut want, from, to), "case {case}, {from}..{to}");
+                assert_eq!(got, want, "case {case}, {from}..{to}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_edges_match_too() {
+        // Overlapping, touching, inside, around, bridging and empty ranges.
+        let cases = [(0, 3), (3, 6), (2, 4), (4, 5), (10, 20), (11, 12), (9, 21), (21, 22), (30, 31), (0, 0), (5, 5)];
+        let mut got: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut want: BTreeMap<usize, usize> = BTreeMap::new();
+        for (from, to) in cases {
+            assert_eq!(cover(&mut got, from, to), cover_by_vec(&mut want, from, to), "{from}..{to}");
+            assert_eq!(got, want, "{from}..{to}");
+        }
+    }
 }
 
 /// A storage request into `into` ended, `ok` or failed (`larp_hle`
