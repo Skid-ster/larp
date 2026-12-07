@@ -12290,17 +12290,31 @@ impl<'a> Lower<'a> {
                     let low = self.s.m.cmp(c, pred::IULT, lane, k32);
                     self.s.m.select(c, low, z, t)
                 };
-                // (1 << below) - 1, all ones from 32 on.
-                let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
-                let sh = m31(self, below);
-                let m = self.s.m.bin(c, Bin::Shl, one, sh);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                let full = self.s.m.cmp(c, pred::IUGE, below, k32);
-                let m = self.s.m.select(c, full, ones, m);
-                let x = self.s.m.bin(c, Bin::And, a, m);
-                let n = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
+                // A program that declares WaveSize(32) and keeps the console's
+                // lanes (no exchange) runs the lanes 0 to 31: `below` is under
+                // 32, so an all-ones mask counts the lane itself, and the mask,
+                // its compare and its select are left out. With an exchange the
+                // console's wave of 64 spans two host waves, whose upper one is
+                // at console lanes 32 to 63, where the count is 32; without it a
+                // host wave may be one of 64 lanes. Both keep the mask.
+                let lane32 = self.mask_data == MaskData::Console
+                    && self.exchange.is_none()
+                    && self.s.wave_size == Some(32);
+                let all_ones = self.s.m.int_k(a) == Some((32, u64::from(u32::MAX)));
+                let n = if lane32 && all_ones {
+                    below
+                } else {
+                    // (1 << below) - 1, all ones from 32 on.
+                    let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
+                    let sh = m31(self, below);
+                    let m = self.s.m.bin(c, Bin::Shl, one, sh);
+                    let m = self.s.m.bin(c, Bin::Sub, m, one);
+                    let full = self.s.m.cmp(c, pred::IUGE, below, k32);
+                    let m = self.s.m.select(c, full, ones, m);
+                    let x = self.s.m.bin(c, Bin::And, a, m);
+                    self.s
+                        .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x])
+                };
                 self.s.m.bin(c, Bin::Add, n, b)
             }
             _ => return Err(name),
@@ -15862,6 +15876,91 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    /// A compute program that takes its lane's number in the console's wave (the
+    /// pair of `v_mbcnt` of an all-ones mask, low half then high) and stores it,
+    /// as a console wave of 32 or of 64 lanes in a group of `threads` threads.
+    fn emit_mbcnt_cs(wave64: bool, threads: [u32; 3]) -> Vec<u8> {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        // (v_mbcnt_lo_u32_b32 v6, -1, 0) (v_mbcnt_hi_u32_b32 v6, -1, v6)
+        words.extend_from_slice(&vop3(0x365, 6, 193, 128, 128));
+        words.extend_from_slice(&vop3(0x366, 6, 193, 256 + 6, 128));
+        words.push(vop1(0x001, 0, 256 + 6));
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    #[test]
+    fn wave32_compute_lane_number_folds_the_all_ones_mask() {
+        // A program that declares WaveSize(32) and keeps the console's lanes runs
+        // lanes 0 to 31: the all-ones mask counts the lane itself, so the mask,
+        // its compare and its select are left out (no bit count).
+        let names = dxil_names(&emit_mbcnt_cs(false, [32, 1, 1]));
+        assert!(names.iter().any(|n| n == "dx.op.waveGetLaneIndex"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.unaryBits.i32"), "{names:?}");
+        // A console wave of 64 lanes runs as one wave of 64 (the count stops at
+        // 32 in its upper half) or as two host waves of 32 that exchange lanes
+        // (the upper one is at console lanes 32 to 63): the mask stays.
+        let names = dxil_names(&emit_mbcnt_cs(true, [64, 1, 1]));
+        assert!(names.iter().any(|n| n == "dx.op.unaryBits.i32"), "{names:?}");
     }
 }
 
