@@ -177,7 +177,7 @@ uint candidate_decision(uint _6495, uint _6598, uint _6677, float _6434, float _
         precise float _6791 = _6790 + asfloat(heap_srv_raw(_6732).Load<uint>(shifted(_6732, (min((_6726 + 28u), 2147483584u) >> 2u) * 4 + 0)));
         precise float _6796 = _6786 + _6784;
         precise float _6797 = _6789 + _6791;
-        float4 _6801 = heap_tex2d_nu(min(min(((asuint(asfloat(heap_srv_raw(_6709).Load<uint>(shifted(_6709, (min((_6701 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_55, float2(_6796, _6797), 0.0f);
+        float4 _6801 = heap_tex2d_nu(min(((asuint(asfloat(heap_srv_raw(_6709).Load<uint>(shifted(_6709, (min((_6701 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT)).SampleLevel(_55, float2(_6796, _6797), 0.0f);
         uint _6804 = asuint(_6801.x);
         uint _6808 = _6804 & 2147483647u;
         uint _6809 = _6808 - 939524096u;
