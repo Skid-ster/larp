@@ -99,22 +99,42 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
-                translated: OnceLock::new(),
-                quad: OnceLock::new(),
-            })
-        })
-        .clone()
+    // The lock guards the table only. A hit is one lookup and one clone, as
+    // before; on a miss the candidate (its container copy and hash name) is
+    // made with no lock held, so inserting a new container does not stall
+    // other creators, or the listed thread resolving recipes, behind that
+    // copy. A candidate that loses a race to the same insertion is dropped.
+    {
+        let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = &*shaders
+            && let Some(shader) = map.get(full.as_bytes())
+        {
+            return shader.clone();
+        }
+    }
+    let candidate = Arc::new(Shader {
+        stage,
+        hash: full.to_hex()[..16].to_owned(),
+        container: bytes.to_vec(),
+        translated: OnceLock::new(),
+        quad: OnceLock::new(),
+    });
+    let mut inserted = false;
+    let shader = {
+        let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        match shaders.get_or_insert_with(HashMap::new).entry(*full.as_bytes()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                inserted = true;
+                entry.insert(candidate).clone()
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+        }
+    };
+    if inserted {
+        KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
@@ -1112,5 +1132,23 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod shader_table_tests {
+    use super::shader;
+
+    #[test]
+    fn same_bytes_share_one_shader() {
+        // Building the candidate outside the table lock must not change
+        // sharing: the same bytes are the same `Arc`, named by the first
+        // 16 hex digits of their full hash, and other bytes are not it.
+        let bytes = b"larp-t11-pipeline-table-test alpha";
+        let shared = shader("vertex", bytes);
+        assert!(std::sync::Arc::ptr_eq(&shared, &shader("vertex", bytes)));
+        assert_eq!(shared.stage, "vertex");
+        assert_eq!(shared.hash, blake3::hash(bytes).to_hex()[..16].to_owned());
+        assert!(!std::sync::Arc::ptr_eq(&shared, &shader("vertex", b"larp-t11-pipeline-table-test bravo")));
     }
 }
