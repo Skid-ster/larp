@@ -155,13 +155,40 @@ fn any_overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) ->
     from < to && map.range(..to).next_back().is_some_and(|(_, f)| f.end > from)
 }
 
+/// The final ranges sharing a byte with `[from, to)`, in address order,
+/// without allocating.
+fn overlapping_iter<'a>(
+    map: &'a BTreeMap<usize, Arc<Final>>,
+    from: usize,
+    to: usize,
+) -> impl Iterator<Item = &'a Arc<Final>> + 'a {
+    // Ranges do not overlap, so their ends rise with their starts and the
+    // overlapping ones are a suffix of those starting before `to`. The first
+    // of them is the last range starting at or before `from` when that one
+    // reaches past `from` (earlier ones end at or before its start, hence at
+    // or before `from`); otherwise it is the first range starting in
+    // `[from, to)`. Starting the scan there walks address order directly,
+    // with no reversed collecting pass.
+    let lo = if from >= to {
+        to
+    } else {
+        match map.range(..=from).next_back() {
+            Some((&start, f)) if f.end > from => start,
+            // The next range starts past `from`, so it reaches past `from`
+            // too; `take_while` below ends the scan at `to` or at the first
+            // range that does not.
+            Some((&start, _)) => {
+                map.range(start.saturating_add(1)..to).next().map_or(to, |(&start, _)| start)
+            }
+            None => map.range(..to).next().map_or(to, |(&start, _)| start),
+        }
+    };
+    map.range(lo..to).take_while(move |(_, f)| f.end > from).map(|(_, f)| f)
+}
+
 /// The final ranges sharing a byte with `[from, to)`, in address order.
 fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec<Arc<Final>> {
-    // Ranges do not overlap, so their ends rise with their starts.
-    let mut v: Vec<Arc<Final>> =
-        map.range(..to).rev().take_while(|(_, f)| f.end > from).map(|(_, f)| f.clone()).collect();
-    v.reverse();
-    v
+    overlapping_iter(map, from, to).cloned().collect()
 }
 
 /// Whether the byte at `at` lies in a final range of `class`.
@@ -218,12 +245,38 @@ pub(crate) const ENDS: usize = 8;
 
 /// Takes the final ranges sharing a byte with `[from, to)` out of the
 /// registry and counts them under `why`.
+///
+/// Removes them one at a time, in address order, probing for the first
+/// overlapping range afresh after each removal: no `Vec` of starts (or of
+/// cloned `Arc`s) is built, whatever the count. Each probe is one tree
+/// descent, as the collect-and-remove pass it replaces was.
 fn end_in(map: &mut BTreeMap<usize, Arc<Final>>, from: usize, to: usize, why: Ended) {
-    let gone = overlapping(map, from, to);
-    for f in &gone {
-        map.remove(&f.start);
+    loop {
+        // The borrowed scan ends with this statement, freeing `map` for the
+        // removal below.
+        let start = overlapping_iter(map, from, to).next().map(|f| f.start);
+        let Some(start) = start else {
+            break;
+        };
+        if let Some(f) = map.remove(&start) {
+            gone_one(&f, why);
+        } else {
+            break;
+        }
     }
-    gone_for(&gone, why);
+}
+
+fn gone_one(f: &Final, why: Ended) {
+    #[cfg(feature = "diagnostics")]
+    {
+        counts::gone(f.class, f.end - f.start);
+        counts::ended(f.class, why);
+        if f.class == Class::WcHeap && matches!(why, Ended::CopiedBack | Ended::Written) {
+            crate::wcheap::ended_by_us(f);
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (f, why);
 }
 
 /// Diagnostics: `gone` stopped being final for `why`.
@@ -248,14 +301,26 @@ pub(crate) fn end(from: usize, to: usize, why: Ended) {
     }
     if !any_overlapping(&finals(), from, to) {
         return;
+
     }
     // A lock of the title's is open and its pointer not yet back with the
     // title: the last moment the range's bytes are as its event left them.
+    // Each overlapping range is checked in address order, one at a time and
+    // with no snapshot `Vec`: the read guard is dropped before each check
+    // (`again` re-reads the registry itself), and the scan resumes at the
+    // checked range's end, past which the next overlapping range must start
+    // (ranges never overlap). The `any_overlapping` probe above has already
+    // established there is at least one, so this takes the write lock below
+    // only when there is work for it.
     #[cfg(feature = "diagnostics")]
     if matches!(why, Ended::LockOpened) {
-        let over = overlapping(&finals(), from, to);
-        for f in &over {
-            check::again(f, "the next lock");
+        let mut at = from;
+        while let Some(f) = {
+            let map = finals();
+            overlapping_iter(&map, at, to).next().cloned()
+        } {
+            check::again(&f, "the next lock");
+            at = f.end;
         }
     }
     end_in(&mut finals_mut(), from, to, why);
@@ -268,20 +333,34 @@ pub(crate) fn end_origin(class: Class, origin: usize, why: Ended) {
     if !touches(origin, usize::MAX) {
         return;
     }
-    let mine = |map: &BTreeMap<usize, Arc<Final>>| -> Vec<usize> {
-        map.range(origin..)
-            .take_while(|(_, f)| f.class == class && f.origin == origin)
-            .map(|(&start, _)| start)
-            .collect()
-    };
-    if mine(&*finals()).is_empty() {
+    // Probe first, without allocating: the first range at or after `origin`
+    // decides, as in the `take_while` this replaces — the buffer's ranges
+    // lie in its allocation starting at `origin`, so if that range is not
+    // this buffer's there are none of its here.
+    if !finals()
+        .range(origin..)
+        .next()
+        .is_some_and(|(_, f)| f.class == class && f.origin == origin)
+    {
         return;
     }
     let mut map = finals_mut();
-    let starts = mine(&*map);
-    let gone: Vec<Arc<Final>> = starts.iter().filter_map(|s| map.remove(s)).collect();
-    drop(map);
-    gone_for(&gone, why);
+    loop {
+        let start = {
+            map.range(origin..)
+                .next()
+                .filter(|(_, f)| f.class == class && f.origin == origin)
+                .map(|(&start, _)| start)
+        };
+        let Some(start) = start else {
+            break;
+        };
+        if let Some(f) = map.remove(&start) {
+            gone_one(&f, why);
+        } else {
+            break;
+        }
+    }
 }
 
 /// `[start, end)` is final from now on, of `class`, with a new generation,
@@ -346,7 +425,7 @@ pub(crate) fn written(at: usize, len: usize, copy_back: bool) {
 pub(crate) fn remapped(at: usize, len: usize) {
     #[cfg(feature = "diagnostics")]
     if touches(at, at.saturating_add(len)) {
-        for f in overlapping(&finals(), at, at.saturating_add(len)) {
+        for f in overlapping_iter(&finals(), at, at.saturating_add(len)) {
             counts::add(f.class, counts::REMAPS, 1);
         }
     }
@@ -535,14 +614,27 @@ pub(crate) fn refresh(
 #[cfg(feature = "diagnostics")]
 pub(crate) fn view_bound(at: usize, len: usize) {
     let end = at.saturating_add(len.max(1));
-    let over: Vec<Arc<Final>> = if touches(at, end) {
-        overlapping(&finals(), at, end).into_iter().filter(|f| f.class == Class::Streamed).collect()
-    } else {
-        Vec::new()
-    };
-    let which = match over.as_slice() {
-        [] => counts::VIEWS_OUTSIDE,
-        [f] if f.start <= at && end <= f.end => counts::VIEWS_INSIDE,
+    // Only the classification is needed: whether no streamed range meets
+    // `[at, end)`, the sole one meeting it covers it, or anything else. The
+    // scan stops at the second streamed range, which settles "partly".
+    let mut streamed = 0usize;
+    let mut only: Option<(usize, usize)> = None;
+    if touches(at, end) {
+        for f in overlapping_iter(&finals(), at, end) {
+            if f.class != Class::Streamed {
+                continue;
+            }
+            streamed += 1;
+            if streamed == 1 {
+                only = Some((f.start, f.end));
+            } else {
+                break;
+            }
+        }
+    }
+    let which = match (streamed, only) {
+        (0, _) => counts::VIEWS_OUTSIDE,
+        (1, Some((start, stop))) if start <= at && end <= stop => counts::VIEWS_INSIDE,
         _ => counts::VIEWS_PARTLY,
     };
     counts::add(Class::Streamed, which, 1);
@@ -594,7 +686,7 @@ pub(crate) fn read(from: usize, len: usize) {
     if !touches(from, to) {
         return;
     }
-    for f in overlapping(&finals(), from, to) {
+    for f in overlapping_iter(&finals(), from, to) {
         counts::add(f.class, counts::READ_INSIDE + reader as usize, (f.end.min(to) - f.start.max(from)) as u64);
     }
 }
