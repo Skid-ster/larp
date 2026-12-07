@@ -1598,6 +1598,9 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
+    /// The bytes in [`Store::going`], kept as entries come and go so a
+    /// frame's look reads it instead of summing the queue.
+    going_bytes: u64,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -1693,7 +1696,7 @@ impl Store {
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        self.going_bytes -= expire_going(&mut self.going, finished, frame);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -1702,7 +1705,7 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let going = self.going_bytes;
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
@@ -1730,11 +1733,71 @@ impl Store {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.going_bytes += s.bytes;
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+}
+
+/// Takes the entries of `going` no longer counted still off its front and
+/// returns their bytes: those not kept are the ones with `finished` at or
+/// past their started submission and `frame` at or past
+/// [`GOING_FRAMES`] after their drop. Drops are pushed under the handles'
+/// lock with both counts only ever rising (`crate::frame::current` and
+/// `crate::host::started` are fetch-adds), so the entries are in rising
+/// order and the uncounted ones are a prefix: each entry is examined once
+/// here over its life, not on every frame's look.
+fn expire_going(going: &mut VecDeque<(u64, u64, u64)>, finished: u64, frame: u64) -> u64 {
+    let mut gone = 0;
+    while let Some(&(started, at, bytes)) = going.front() {
+        if finished < started || frame < at + GOING_FRAMES {
+            break;
+        }
+        gone += bytes;
+        going.pop_front();
+    }
+    gone
+}
+
+#[cfg(test)]
+mod going_tests {
+    use super::{GOING_FRAMES, expire_going};
+    use std::collections::VecDeque;
+
+    fn queue(entries: &[(u64, u64, u64)]) -> VecDeque<(u64, u64, u64)> {
+        entries.iter().copied().collect()
+    }
+
+    #[test]
+    fn expiry_takes_only_the_prefix_and_counts_its_bytes() {
+        let mut going = queue(&[(1, 10, 100), (2, 10, 200), (3, 11, 300), (10, 20, 400)]);
+        // (3, 11) is inside GOING_FRAMES at frame 13; (10, 20) is unfinished.
+        assert_eq!(expire_going(&mut going, 5, 13), 300);
+        assert_eq!(going, queue(&[(3, 11, 300), (10, 20, 400)]));
+        assert_eq!(expire_going(&mut going, u64::MAX, 20 + GOING_FRAMES), 700);
+        assert!(going.is_empty());
+        assert_eq!(expire_going(&mut going, u64::MAX, u64::MAX), 0);
+    }
+
+    #[test]
+    fn expiry_matches_the_retain_it_replaces_on_rising_queues() {
+        // Entries as drops push them: both counts only ever rising.
+        let entries: VecDeque<(u64, u64, u64)> = (0..40u64).map(|i| (i / 3, 10 + i / 5, (i + 1) * 7)).collect();
+        for finished in [0, 1, 5, 13, u64::MAX] {
+            for frame in [10, 12, 13, 14, 20, u64::MAX - 4] {
+                let mut want = entries.clone();
+                want.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+                let want_bytes: u64 = entries.iter().map(|e| e.2).sum::<u64>() - want.iter().map(|e| e.2).sum::<u64>();
+                let mut got = entries.clone();
+                assert_eq!(expire_going(&mut got, finished, frame), want_bytes, "finished {finished} frame {frame}");
+                assert_eq!(got, want, "finished {finished} frame {frame}");
+                // A second look at the same counts takes nothing more.
+                assert_eq!(expire_going(&mut got, finished, frame), 0);
+            }
+        }
     }
 }
 
