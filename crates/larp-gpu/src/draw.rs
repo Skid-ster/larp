@@ -635,8 +635,14 @@ impl Asker {
     }
 }
 
-/// Slots of a [`Memo`].
-const MEMO_SLOTS: usize = 64;
+/// Slots of a [`Memo`]. 1024 direct-mapped slots: at 4k-11k draws/frame
+/// a state's asks (root views, constants, vertex/index buffers) name far
+/// more than 64 distinct `(address, len)` pairs within a frame, so at 64
+/// slots a repeat ask almost always found another pair's answer in its
+/// slot and paid a full `crate::shadow::find` (its global buffers lock
+/// and table walk) instead of the memo hit. The shift in [`Memo::find`]
+/// takes the top `log2(MEMO_SLOTS)` bits of the hash.
+const MEMO_SLOTS: usize = 1024;
 
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
@@ -715,7 +721,7 @@ impl Memo {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
+        let i = (h >> 54) as usize % MEMO_SLOTS;
         // The slot's answer for this ask, dropped if a change told since
         // its stamp met the range asked (a length of 0 is an ask without a
         // length: the byte there is watched), as a staged view's is. One
