@@ -26,7 +26,7 @@ use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
 /// A root argument as the title set it.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 enum Root {
     #[default]
     None,
@@ -36,6 +36,26 @@ enum Root {
     /// A root view's GPU address, and the size the engine's setter stored
     /// for it right before the bind (`crate::rootsize`; 0: none).
     View(u64, u64),
+}
+
+impl Clone for Root {
+    fn clone(&self) -> Self {
+        match self {
+            Root::None => Root::None,
+            Root::Table(table) => Root::Table(*table),
+            Root::Constants(values) => Root::Constants(values.clone()),
+            Root::View(address, size) => Root::View(*address, *size),
+        }
+    }
+
+    /// A root of constants keeps its words' room: a bind stores the roots it
+    /// rests on at every bind ([`BindCache`]), into the key it kept before.
+    fn clone_from(&mut self, source: &Self) {
+        match (self, source) {
+            (Root::Constants(into), Root::Constants(from)) => into.clone_from(from),
+            (into, from) => *into = from.clone(),
+        }
+    }
 }
 
 #[repr(C)]
@@ -3673,12 +3693,23 @@ impl State {
         }
         // A miss runs the stage loop: the stored key is dead until this
         // bind succeeds and stores its own, so no later bind can hit a
-        // key a failed or partial bind left behind.
-        self.bind_cache[ci] = None;
+        // key a failed or partial bind left behind. Its vectors are kept
+        // for the key stored below (the same room filled again, not
+        // dropped and allocated at every bind), as a root of constants
+        // keeps its words' (its `clone_from`).
+        let mut dead = self.bind_cache[ci].take();
         // The key's per-slot snapshot, taken only on a miss and still
         // before the stage loop (nothing between the capture and here
         // sets a table slot), for the key stored if this bind succeeds.
-        captured.slots = self.table_slots[ci].iter().map(Self::bind_slot_key).collect();
+        captured.slots = match dead.as_mut() {
+            Some(d) => {
+                let mut slots = std::mem::take(&mut d.slots);
+                slots.clear();
+                slots.extend(self.table_slots[ci].iter().map(Self::bind_slot_key));
+                slots
+            }
+            None => self.table_slots[ci].iter().map(Self::bind_slot_key).collect(),
+        };
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3932,7 +3963,8 @@ impl State {
         // stores nothing.
         if self.bind_eligible(p, compute) {
             let mut key = captured;
-            key.roots = self.roots_ref(compute).clone();
+            key.roots = dead.take().map_or_else(Vec::new, |d| d.roots);
+            key.roots.clone_from(self.roots_ref(compute));
             self.bind_cache[ci] = Some(key);
         }
         #[cfg(feature = "diagnostics")]
