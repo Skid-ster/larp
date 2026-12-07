@@ -4402,6 +4402,29 @@ struct Touch {
     from: u64,
 }
 
+/// Sorts `ranges` and joins those that overlap or touch, in place: as
+/// [`crate::shadow::joined`], reusing the allocation `ranges` already has
+/// (`Touch::of` builds one vec per shadow it names, so joining through a
+/// fresh vec allocated a second one per shadow only to drop the first).
+fn joined_in_place(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    // The kept prefix is the output joined so far; `ranges[i]` is copied
+    // out first, so writing it back at `kept <= i` cannot lose a range.
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if kept > 0 && from <= ranges[kept - 1].1 {
+            if to > ranges[kept - 1].1 {
+                ranges[kept - 1].1 = to;
+            }
+        } else {
+            ranges[kept] = (from, to);
+            kept += 1;
+        }
+    }
+    ranges.truncate(kept);
+}
+
 impl Touch {
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
@@ -4520,7 +4543,7 @@ impl Touch {
             t.card.extend(plan.ranges.iter().map(|r| Arc::as_ptr(&r.shadow) as usize));
         }
         for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
-            *ranges = crate::shadow::joined(std::mem::take(ranges));
+            joined_in_place(ranges);
         }
         (t, back, closed, backs, grouped_writes)
     }
@@ -4533,6 +4556,33 @@ impl Touch {
             || self.steps.contains_key(&shadow)
             || self.card.contains(&shadow)
             || self.fills.contains(&shadow)
+    }
+}
+
+#[cfg(test)]
+mod touch_join_tests {
+    use super::joined_in_place;
+
+    #[test]
+    fn joined_in_place_matches_shadow_joined_reusing_the_allocation() {
+        let cases: Vec<Vec<(usize, usize)>> = vec![
+            vec![],
+            vec![(3, 3)],
+            // Touching, overlapping, contained and empty ranges, unsorted.
+            vec![(10, 20), (0, 5), (5, 10), (20, 20), (30, 40), (35, 36)],
+            vec![(8, 12), (8, 12), (0, 4), (4, 8), (16, 15), (12, 16)],
+        ];
+        for case in cases {
+            let expected = crate::shadow::joined(case.clone());
+            let (ptr, capacity) = (case.as_ptr(), case.capacity());
+            let mut got = case;
+            joined_in_place(&mut got);
+            assert_eq!(got, expected);
+            assert_eq!(got.capacity(), capacity);
+            if capacity > 0 {
+                assert_eq!(got.as_ptr(), ptr);
+            }
+        }
     }
 }
 
