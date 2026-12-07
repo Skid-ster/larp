@@ -324,6 +324,7 @@ pub(crate) fn add(what: usize, n: u64) {
 /// `kept` bytes of kept textures and the account `a`; the counts are since
 /// the last call.
 pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+    use std::fmt::Write as _;
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
     let mb = |b: u64| b >> 20;
     let Some(f) = figures() else {
@@ -340,24 +341,40 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     by[Class::Cache as usize] += kept + a.free[crate::hostmem::Place::Card as usize];
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
-    let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
-        format!(
-            "; the streamed textures' heaps: {blocks} blocks ({} MB pooled), {} MB in heaps of one texture",
-            mb(pooled),
-            mb(all.saturating_sub(pooled))
-        )
-    });
-    format!(
-        "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+    // Written into one string as it goes, instead of a formatted string per
+    // class (a Vec of them to join), one for the heaps and the line's own
+    // (eight allocations a line, now one): the line's bytes are unchanged.
+    // The capacity holds the longest line (every field at its 20 digits).
+    let mut out = String::with_capacity(1024);
+    let _ = write!(
+        out,
+        "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: ",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
+    );
+    for (i, &(class, name)) in CLASSES.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{name} {}", mb(by[class as usize]));
+    }
+    let _ = write!(out, " (what no pool names is with the required)");
+    if let Some([blocks, pooled, all]) = crate::texheap::blocks() {
+        let _ = write!(
+            out,
+            "; the streamed textures' heaps: {blocks} blocks ({} MB pooled), {} MB in heaps of one texture",
+            mb(pooled),
+            mb(all.saturating_sub(pooled))
+        );
+    }
+    let _ = write!(
+        out,
+        "; since the last line: {} of {} looks over the target, {} kept textures dropped for it ({} MB), {} textures \
+         placed in a heap made past it, {} given a heap of their own; of {} streamed textures placed {} on 4 KiB, {} MB \
+         less than at 64 KiB",
         c[LOOKS_OVER],
         c[LOOKS],
         c[KEPT_DROPPED],
@@ -367,7 +384,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
-    )
+    );
+    out
 }
 
 #[cfg(test)]
