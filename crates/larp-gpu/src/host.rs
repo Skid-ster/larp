@@ -204,6 +204,22 @@ static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
+/// Since the last frame line: the batches of copies [`Host::copy_send_refs`]
+/// gave [`copy_runs`] and the runs they made, of those batches the ones with
+/// more than one run; the copies [`copy_runs_core`] left out because later
+/// copies write all their bytes and those bytes; and the copies it kept that
+/// touch another copy of their run and those bytes (what trimming could
+/// split). Counted for the frequency of multi-run and overlapping batches.
+static COPY_RUNS: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+const COPY_BATCHES: usize = 0;
+const COPY_RUNS_MADE: usize = 1;
+const COPY_MULTI_RUN_BATCHES: usize = 2;
+const COPY_DROPPED: usize = 3;
+const COPY_DROPPED_BYTES: usize = 4;
+const COPY_CLUSTERED: usize = 5;
+const COPY_CLUSTERED_BYTES: usize = 6;
+
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -297,6 +313,20 @@ struct GenSpans {
     spans: Spans,
 }
 
+/// Counts a [`copy_runs_core`] pass's dropped copies (all their bytes later
+/// copies write) and clustered copies (kept, touching another copy of their
+/// run), with their bytes, into [`COPY_RUNS`].
+fn copy_runs_count(dropped: u64, dropped_bytes: u64, clustered: u64, clustered_bytes: u64) {
+    if dropped != 0 {
+        COPY_RUNS[COPY_DROPPED].fetch_add(dropped, Ordering::Relaxed);
+        COPY_RUNS[COPY_DROPPED_BYTES].fetch_add(dropped_bytes, Ordering::Relaxed);
+    }
+    if clustered != 0 {
+        COPY_RUNS[COPY_CLUSTERED].fetch_add(clustered, Ordering::Relaxed);
+        COPY_RUNS[COPY_CLUSTERED_BYTES].fetch_add(clustered_bytes, Ordering::Relaxed);
+    }
+}
+
 fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
     if n == 0 {
         return Vec::new();
@@ -344,6 +374,10 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         state.resize(n, 1);
         let mut any_clustered = false;
         let mut kept_count = n;
+        let mut dropped = 0u64;
+        let mut dropped_bytes = 0u64;
+        let mut clustered = 0u64;
+        let mut clustered_bytes = 0u64;
 
         let mut start = 0usize;
         while start < n {
@@ -374,11 +408,15 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 if b.1 <= a.1 && b.2 >= a.2 {
                     state[a.3 as usize] = 0;
                     kept_count -= 1;
+                    dropped += 1;
+                    dropped_bytes += a.2 - a.1;
                     // `b` is now alone in this component; stays `1` (disjoint).
                 } else {
                     state[a.3 as usize] = 2;
                     state[b.3 as usize] = 2;
                     any_clustered = true;
+                    clustered += 2;
+                    clustered_bytes += (a.2 - a.1) + (b.2 - b.1);
                 }
             } else {
                 let cluster = &mut items[start..end];
@@ -394,12 +432,16 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                     } else {
                         state[idx as usize] = 0;
                         kept_count -= 1;
+                        dropped += 1;
+                        dropped_bytes += end_at - at;
                     }
                 }
                 if survivors >= 2 {
-                    for &(_, _, _, idx) in cluster.iter() {
+                    for &(_, at, end_at, idx) in cluster.iter() {
                         if state[idx as usize] != 0 {
                             state[idx as usize] = 2;
+                            clustered += 1;
+                            clustered_bytes += end_at - at;
                         }
                     }
                     any_clustered = true;
@@ -412,6 +454,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         }
 
         if kept_count == 0 {
+            copy_runs_count(dropped, dropped_bytes, clustered, clustered_bytes);
             return Vec::new();
         }
         if !any_clustered {
@@ -421,6 +464,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                     only.push(i);
                 }
             }
+            copy_runs_count(dropped, dropped_bytes, clustered, clustered_bytes);
             return vec![only];
         }
 
@@ -472,6 +516,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             run_map.clear();
             run_map.shrink_to_fit();
         }
+        copy_runs_count(dropped, dropped_bytes, clustered, clustered_bytes);
         runs
     })
 }
@@ -555,23 +600,32 @@ mod copy_runs_tests {
 }
 
 /// The report's line of the copy queue, per frame: copies and
-/// megabytes by [`CopyClass`], lists and fence signals, and the host
+/// megabytes by [`CopyClass`], lists and fence signals, the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
-/// not reached. Said only when there is something to say.
+/// not reached, and the batches' runs ([`COPY_RUNS`]). Said only when there
+/// is something to say.
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let r: [u64; 7] = std::array::from_fn(|i| COPY_RUNS[i].swap(0, Ordering::Relaxed));
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && r.iter().all(|&v| v == 0) {
         return;
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    let multi = if r[COPY_BATCHES] > 0 {
+        100.0 * r[COPY_MULTI_RUN_BATCHES] as f64 / r[COPY_BATCHES] as f64
+    } else {
+        0.0
+    };
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; {:.1} batches of \
+         copies in {:.1} runs ({multi:.1}% of the batches more than one), {:.1} copies dropped ({:.2} MB), \
+         {:.1} clustered ({:.2} MB)",
         h.0,
         h.1,
         o.0,
@@ -584,6 +638,12 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(r[COPY_BATCHES]),
+        n(r[COPY_RUNS_MADE]),
+        n(r[COPY_DROPPED]),
+        mb(r[COPY_DROPPED_BYTES]),
+        n(r[COPY_CLUSTERED]),
+        mb(r[COPY_CLUSTERED_BYTES]),
     );
 }
 
@@ -7249,6 +7309,11 @@ impl Host {
         }
         let opt = crate::perf_flags::opt_copy_batch();
         let mut runs = copy_runs(copies);
+        COPY_RUNS[COPY_BATCHES].fetch_add(1, Ordering::Relaxed);
+        COPY_RUNS[COPY_RUNS_MADE].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        if runs.len() > 1 {
+            COPY_RUNS[COPY_MULTI_RUN_BATCHES].fetch_add(1, Ordering::Relaxed);
+        }
         if runs.is_empty() {
             return;
         }
