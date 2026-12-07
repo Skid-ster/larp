@@ -524,6 +524,15 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
+
+/// Bumped, under [`VIEWS`]' lock, wherever an entry's generation is bumped
+/// and the entry freed for reuse ([`Views::free_ownerless`], [`forget`]) —
+/// the only places a live entry's view stops being its own. A thread-local
+/// view [`view_at`] cached under that lock is tagged with the epoch then
+/// current, and served only while it is still current: a freed entry, and
+/// whatever reuses its slot (even at a wrapped-around generation), is
+/// found by the lock again instead.
+static VIEWS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -871,6 +880,8 @@ impl Views {
         }
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        // For [`view_at`]'s thread-local cache ([`VIEWS_EPOCH`]).
+        VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.free.push(i);
     }
 
@@ -1397,6 +1408,8 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        // For [`view_at`]'s thread-local cache ([`VIEWS_EPOCH`]).
+        VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1411,14 +1424,80 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+/// A table entry's view [`view_at`] found under [`VIEWS`]' lock, with the
+/// [`VIEWS_EPOCH`] then current.
+struct CachedView {
+    i: u32,
+    generation: u32,
+    epoch: u64,
+    view: View,
+}
+
+/// Places of a thread's [`VIEW_CACHE`].
+const VIEW_CACHE_SLOTS: usize = 1 << 10;
+const _: () = assert!(VIEW_CACHE_SLOTS.is_power_of_two());
+
+thread_local! {
+    /// Table entries' views the thread last found, each at the place its
+    /// entry and generation hash to: a draw asks for the same entries again
+    /// and again, and the global lock they were found under is the line
+    /// every recording thread would pass between them. An entry is served
+    /// from here only at the epoch it was found at ([`VIEWS_EPOCH`]), so a
+    /// freed entry is rechecked under the lock, as a miss is.
+    static VIEW_CACHE: std::cell::RefCell<Vec<Option<CachedView>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The place of entry `i` at `generation` in a thread's [`VIEW_CACHE`].
+fn view_cache_at(i: u32, generation: u32) -> usize {
+    (i ^ generation.wrapping_mul(0x9E37_79B9)) as usize & (VIEW_CACHE_SLOTS - 1)
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            // The epoch is read before the cache is looked in: it changes
+            // only under [`VIEWS`]' lock, where a fill reads it, so a fill
+            // tagged with a newer epoch than this load is not served here
+            // and the lock below rechecks. A free racing this read bumps
+            // the epoch after the load; the cached view is the one a lock
+            // taken before that free would have given.
+            let epoch = VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+            let at = view_cache_at(i, generation);
+            let hit = VIEW_CACHE.with(|cache| {
+                cache
+                    .borrow()
+                    .get(at)
+                    .and_then(Option::as_ref)
+                    .filter(|c| c.i == i && c.generation == generation && c.epoch == epoch)
+                    .map(|c| c.view.clone())
+            });
+            if hit.is_some() {
+                return hit;
+            }
+            let (found, epoch) = {
+                let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+                // Still this epoch under the lock: changed only under it.
+                let epoch = VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+                let found = views
+                    .list
+                    .get(i as usize)
+                    .filter(|(_, current)| *current == generation)
+                    .map(|(view, _)| view.clone());
+                (found, epoch)
+            };
+            if let Some(view) = &found {
+                VIEW_CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    if cache.is_empty() {
+                        cache.resize_with(VIEW_CACHE_SLOTS, || None);
+                    }
+                    cache[at] = Some(CachedView { i, generation, epoch, view: view.clone() });
+                });
+            }
+            found
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -1862,7 +1941,7 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_placed_desc, shape_of};
+    use super::{VIEWS, View, forget, normalize_placed_desc, shape_of, view_at, words_for};
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
@@ -1927,5 +2006,45 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn view_at_cache_never_serves_a_freed_entry() {
+        // Resource ids no other test releases.
+        const RESOURCE: usize = 0x5EED_0001_0000;
+        const REPLACEMENT: usize = 0x5EED_0002_0000;
+
+        let [i, generation] = words_for(View::Shader(RESOURCE, None));
+        let want = Some(View::Shader(RESOURCE, None));
+        assert_eq!(view_at(i, generation), want);
+        // The second ask is the thread-local cache's.
+        assert_eq!(view_at(i, generation), want);
+
+        // Released: the epoch moved, so the lock is asked and refuses.
+        forget(RESOURCE);
+        assert_eq!(view_at(i, generation), None);
+
+        // The slot may be reused at once; the old record still names none.
+        let [j, replacement_generation] = words_for(View::Shader(REPLACEMENT, None));
+        assert_eq!(
+            view_at(j, replacement_generation),
+            Some(View::Shader(REPLACEMENT, None))
+        );
+        assert_eq!(view_at(i, generation), None);
+        forget(REPLACEMENT);
+
+        // The other freeing place: an ownerless entry evicted for room.
+        let evicted = {
+            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            views.entry_kept(View::Constant(0x5EED_1000, 16), 1)
+        };
+        assert_eq!(view_at(evicted[0], evicted[1]), Some(View::Constant(0x5EED_1000, 16)));
+        {
+            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            // Keeping one ownerless entry evicts the first, this thread's
+            // cached one included.
+            views.entry_kept(View::Constant(0x5EED_2000, 16), 1);
+        }
+        assert_eq!(view_at(evicted[0], evicted[1]), None);
     }
 }
