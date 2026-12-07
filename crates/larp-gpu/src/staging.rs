@@ -111,19 +111,20 @@ impl Staging {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
-        if !self.has_room(piece) {
-            let finished = crate::host::finished();
-            let free = self
-                .arenas
-                .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
-            let Some(i) = free else {
-                return Err(want(false));
-            };
-            self.arenas[i].as_mut().unwrap().used = 0;
-            self.current = Some(i);
+        if let Some(cut) = self.cut_current(piece) {
+            return Ok(cut);
         }
-        Ok(self.cut_current(piece))
+        let finished = crate::host::finished();
+        let free = self
+            .arenas
+            .iter()
+            .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+        let Some(i) = free else {
+            return Err(want(false));
+        };
+        self.arenas[i].as_mut().unwrap().used = 0;
+        self.current = Some(i);
+        Ok(self.cut_current(piece).expect("an arena just restarted has room for a piece of at most ARENA_PIECE_MOST"))
     }
 
     /// Upload memory for `len` bytes from `made` (a [`Want`]'s, made with
@@ -152,10 +153,11 @@ impl Staging {
             self.arenas[i] = arena;
         }
         let piece = len.max(1).next_multiple_of(16);
-        if !self.has_room(piece) {
-            self.current = Some(i);
+        if let Some(cut) = self.cut_current(piece) {
+            return Ok(cut);
         }
-        Ok(self.cut_current(piece))
+        self.current = Some(i);
+        Ok(self.cut_current(piece).expect("a fresh arena has room for a piece of at most ARENA_PIECE_MOST"))
     }
 
     /// [`Staging::cut_with`] of `made` where there is some and it holds the
@@ -172,21 +174,22 @@ impl Staging {
         }
     }
 
-    fn has_room(&self, piece: u64) -> bool {
-        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
-    }
-
-    /// A piece of `piece` bytes (on 16) from the current arena, which has
-    /// room for it.
-    fn cut_current(&mut self, piece: u64) -> Piece {
-        let i = self.current.expect("an arena with room is current");
+    /// A piece of `piece` bytes (on 16) from the current arena, where it
+    /// has room for it; `None`, with nothing changed, where there is no
+    /// current arena or it has not room. One look at the arena serves
+    /// both the room check and the cut.
+    fn cut_current(&mut self, piece: u64) -> Option<Piece> {
+        let i = self.current?;
         let a = self.arenas[i].as_mut().unwrap();
+        if a.used + piece > ARENA {
+            return None;
+        }
         let at = a.used;
         a.used += piece;
         a.usage.waiting += 1;
         a.usage.idle_since = None;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+        Some(Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) })
     }
 
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
