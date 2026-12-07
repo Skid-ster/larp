@@ -5550,19 +5550,9 @@ impl State {
     }
 
     /// Whether the table entry `u` names lies at or past the host heap's
-    /// count: the title's slot there has no host slot of its own.
-    fn past_host(&self, u: &UsedResource, compute: bool) -> bool {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return false;
-        };
-        let Some(heap) = self.heap_of(table) else {
-            return false;
-        };
-        self.past_host_in(table, u, heap)
-    }
-
-    /// As [`State::past_host`], for a caller that already has the table
-    /// bound at `u`'s root slot and the heap holding it.
+    /// count: the title's slot there has no host slot of its own. The
+    /// caller has the table bound at `u`'s root slot and the heap holding
+    /// it.
     fn past_host_in(&self, table: u64, u: &UsedResource, heap: &crate::descriptor::Heap) -> bool {
         let end = table + u64::from(u.table_offset_dwords) * 4;
         let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
@@ -5583,11 +5573,34 @@ impl State {
             drawstat::span(drawstat::TABLES, drawstat::TABLES_T)
         };
         // (The plan's entries read through tables.)
+        //
+        // The table of the last entry's slot and the heap holding it, asked
+        // once for that slot's entries: both were asked at every entry
+        // before, and nothing an entry does here changes the bound heaps or
+        // the roots (`table_entry`/`readable` take no `&mut State`, and the
+        // heap a host heap is made in keeps its start, count and kind). What
+        // is still asked per entry is the entry's own place in the heap
+        // (`past_host_in`), and `table_entry` still asks the root slot's
+        // table and the heap holding the entry's own handle: an entry at a
+        // heap's edge may lie in another heap than its table. With no used
+        // entry the heap is not asked at all, as before.
+        let roots = self.roots_ref(compute);
+        let mut asked: Option<u8> = None;
+        let mut table = None;
+        let mut heap = None;
         for u in used {
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            if asked != Some(u.slot) {
+                asked = Some(u.slot);
+                table = match roots.get(usize::from(u.slot)) {
+                    Some(&Root::Table(table)) => Some(table),
+                    _ => None,
+                };
+                heap = table.and_then(|t| self.heap_of(t));
+            }
+            let (Some(table), Some(heap)) = (table, heap) else {
                 continue;
             };
-            if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
+            if heap.samplers() && !self.past_host_in(table, u, heap) {
                 self.table_entry(list, u, compute);
             }
         }
@@ -5702,21 +5715,20 @@ impl State {
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
                 // The heap holding `table`, asked once for all its used
-                // entries (here at the first): `past_host` asked it at
-                // every entry, for the same `table`, and nothing an
+                // entries (here at the first): it was asked at every
+                // entry before, for the same `table`, and nothing an
                 // entry does here changes the bound heaps or this root
                 // (`table_entry`/`readable` take no `&mut State`, and the
                 // heap a host heap is made in keeps its start, count and
-                // kind), so this is the heap `past_host` would find at
-                // each entry. What is still asked per entry is the
-                // entry's own place in it (`past_host_in`), and
-                // `table_entry` still asks the heap holding the entry's
-                // handle itself: an entry at a heap's edge may lie in
-                // another heap than its table. And `u.slot` is this
-                // plan's slot (`Plan::of` keeps only a slot's own
-                // entries in its `TablePlan`), so the table here is the
-                // one `past_host` read at `u.slot`. With no used entry
-                // the heap is not asked at all, as before.
+                // kind), so this is the heap found at each entry. What
+                // is still asked per entry is the entry's own place in
+                // it (`past_host_in`), and `table_entry` still asks the
+                // heap holding the entry's handle itself: an entry at a
+                // heap's edge may lie in another heap than its table.
+                // And `u.slot` is this plan's slot (`Plan::of` keeps
+                // only a slot's own entries in its `TablePlan`), so the
+                // table here is the one read at `u.slot` before. With no
+                // used entry the heap is not asked at all, as before.
                 let mut bound: Option<Option<&'static crate::descriptor::Heap>> = None;
                 for u in &table_plan.used {
                     let bound = *bound.get_or_insert_with(|| self.heap_of(table));
