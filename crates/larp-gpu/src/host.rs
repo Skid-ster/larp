@@ -13819,6 +13819,36 @@ mod meter_tests {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Clears the counters a driven Meter will take, so a test's counts are
+    /// its own: anything bumped before it starts (by an earlier test, or,
+    /// under the parallel runner, by a test outside this module between
+    /// this one's start and its first second) is not read as this test's.
+    /// Called under [`serial`], before the capturing subscriber is set, so
+    /// the two reports that clear by being said say theirs to no one.
+    /// `SMALL[0]` (copies alive) is a live count, not taken: left alone.
+    fn drain() {
+        for clock in &CARD_CLOCK_US {
+            clock.swap(0, Ordering::Relaxed);
+        }
+        for passes in &CARD_PASSES {
+            passes.swap(0, Ordering::Relaxed);
+        }
+        for small in &crate::shadow::SMALL[1..] {
+            small.swap(0, Ordering::Relaxed);
+        }
+        for settles in &crate::shadow::MERGE_SETTLES {
+            settles.swap(0, Ordering::Relaxed);
+        }
+        for why in &crate::draw::HEAP_PASS_WHY {
+            why.swap(0, Ordering::Relaxed);
+        }
+        for freed in &crate::descriptor::host::FREED_SLOTS {
+            freed.swap(0, Ordering::Relaxed);
+        }
+        crate::allocators::log(1.0);
+        crate::made::log(1.0);
+    }
+
     /// The card's clock's thread of each host queue as watching it or not,
     /// until dropped.
     struct Watched([bool; 2]);
@@ -13840,6 +13870,7 @@ mod meter_tests {
     #[test]
     fn the_frame_line_says_how_busy_the_card_was() {
         let _serial = serial();
+        drain();
         let lines = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
             let hwnd = window();
@@ -13896,6 +13927,7 @@ mod meter_tests {
     #[test]
     fn reflex_sleeps_follow_the_frame_line_at_info_while_there_are_any() {
         let _serial = serial();
+        drain();
         let lines = Arc::new(Mutex::new(Vec::new()));
         let reports =
             tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
@@ -13931,6 +13963,7 @@ mod meter_tests {
     #[test]
     fn reflex_sleeps_are_not_said_while_reflex_is_off_nor_later() {
         let _serial = serial();
+        drain();
         let lines = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
             let hwnd = window();
@@ -13982,6 +14015,7 @@ mod meter_tests {
     #[ignore = "requires a D3D12 adapter"]
     fn the_card_memory_line_follows_the_frame_line_at_info() {
         let _serial = serial();
+        drain();
         host().expect("a D3D12 device");
         let lines = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
@@ -14000,6 +14034,7 @@ mod meter_tests {
     #[test]
     fn counters_taken_by_logged_lines_are_per_frame_since_the_last_line() {
         let _serial = serial();
+        drain();
         let lines = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
             let hwnd = window();

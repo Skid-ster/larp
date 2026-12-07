@@ -543,6 +543,11 @@ pub(crate) mod testing {
 
     impl On {
         pub(crate) fn new() -> Self {
+            // As on drop: the sleeps counted next are this test's own, not
+            // any an earlier test left untaken.
+            for count in [&SLEEPS, &SLEPT_US, &LONGEST_US] {
+                count.store(0, Relaxed);
+            }
             ACTIVE.store(true, Relaxed);
             On
         }
