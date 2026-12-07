@@ -23,6 +23,31 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// Whether a value asks for an opt-in extra: `1`, `on` or `true` (trimmed,
+/// in any case). Unset and every other value leave it off, so an opt-in
+/// flag defaults to off.
+fn asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+}
+
+/// Whether the frame line logs the worst frames' means: opt-in with
+/// `LARP_FRAME_LOWS=1` (or `on`/`true`), off by default. Nothing is
+/// logged when it is off.
+#[inline]
+pub(crate) fn frame_lows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = asked(std::env::var_os("LARP_FRAME_LOWS").as_deref());
+        if asked {
+            tracing::info!("perf: frame lows (LARP_FRAME_LOWS)");
+        }
+        asked
+    })
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -59,8 +84,32 @@ pub(crate) fn opt_release_held() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{asked, flag_on};
     use std::ffi::OsStr;
+
+    #[test]
+    fn asked_takes_only_1_on_and_true() {
+        let cases = [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("off"), false),
+            (Some("false"), false),
+            (Some("no"), false),
+            (Some("2"), false),
+            (Some("1"), true),
+            (Some("on"), true),
+            (Some("true"), true),
+            (Some("ON"), true),
+            (Some("True"), true),
+            (Some(" 1 "), true),
+            (Some("true\r\n"), true),
+        ];
+        for (value, want) in cases {
+            let value = value.map(OsStr::new);
+            assert_eq!(asked(value), want, "{value:?}");
+        }
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {

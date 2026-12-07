@@ -13609,6 +13609,101 @@ impl Headline {
     }
 }
 
+/// The mean of the slowest `share` of the times in `sorted` (ascending),
+/// in ms: how the worst frames averaged, which the percentiles alone do
+/// not say. Rounds the count up, so a share of a handful of frames still
+/// is at least the one slowest.
+fn mean_of_slowest_ms(sorted: &[u32], share: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let count = ((sorted.len() as f64 * share).ceil() as usize).clamp(1, sorted.len());
+    let sum: u64 = sorted[sorted.len() - count..].iter().map(|&us| u64::from(us)).sum();
+    sum as f64 / count as f64 / 1e3
+}
+
+/// The intervals line's tail: the means of the slowest 1% and 0.1% of the
+/// frames, when the lows were asked for (`LARP_FRAME_LOWS`); nothing
+/// otherwise, so the line is byte-identical when they are off.
+fn lows_suffix(sorted: &[u32], asked: bool) -> String {
+    if !asked {
+        return String::new();
+    }
+    let one = mean_of_slowest_ms(sorted, 0.01);
+    let tenth = mean_of_slowest_ms(sorted, 0.001);
+    format!("; slowest 1% mean {one:.1} ms, 0.1% mean {tenth:.1} ms")
+}
+
+#[cfg(test)]
+mod interval_lows {
+    use super::{lows_suffix, mean_of_slowest_ms};
+
+    fn ascending(n: u32) -> Vec<u32> {
+        (1..=n).collect()
+    }
+
+    #[test]
+    fn mean_of_slowest_counts_100_101_and_1000_frames() {
+        let mean = |n, share| mean_of_slowest_ms(&ascending(n), share);
+        // 1% of 100 frames is exactly one, of 101 rounds up to two, of 1000 is ten.
+        assert!((mean(100, 0.01) - 0.100).abs() < 1e-9);
+        assert!((mean(101, 0.01) - 0.1005).abs() < 1e-9);
+        assert!((mean(1000, 0.01) - 0.9955).abs() < 1e-9);
+        // 0.1% of 1000 frames is one.
+        assert!((mean(1000, 0.001) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mean_of_slowest_of_nothing_is_zero_and_of_one_is_itself() {
+        assert_eq!(mean_of_slowest_ms(&[], 0.01), 0.0);
+        assert!((mean_of_slowest_ms(&[7_000], 0.01) - 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mean_of_slowest_matches_a_sorted_reference_fuzz() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..2000 {
+            let len = (next() % 41) as usize;
+            let mut times: Vec<u32> = (0..len).map(|_| (next() % 100_000) as u32).collect();
+            let share = [0.001, 0.01, 0.05, 0.5, 1.0][(next() % 5) as usize];
+            let expect = {
+                let mut desc = times.clone();
+                desc.sort_unstable_by(|a, b| b.cmp(a));
+                if len == 0 {
+                    0.0
+                } else {
+                    let count = ((len as f64 * share).ceil() as usize).clamp(1, len);
+                    desc[..count].iter().map(|&us| f64::from(us)).sum::<f64>() / count as f64 / 1e3
+                }
+            };
+            times.sort_unstable();
+            let got = mean_of_slowest_ms(&times, share);
+            assert!((got - expect).abs() < 1e-9, "{len} frames at share {share}: {got} != {expect}");
+        }
+    }
+
+    #[test]
+    fn lows_suffix_is_empty_when_not_asked() {
+        assert_eq!(lows_suffix(&[1_000, 2_000, 3_000], false), "");
+        assert_eq!(lows_suffix(&[], false), "");
+    }
+
+    #[test]
+    fn lows_suffix_formats_the_slowest_means_when_asked() {
+        let sorted: Vec<u32> = (1..=1000).map(|us| us * 1_000).collect();
+        assert_eq!(
+            lows_suffix(&sorted, true),
+            "; slowest 1% mean 995.5 ms, 0.1% mean 1000.0 ms"
+        );
+    }
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -13661,12 +13756,13 @@ impl Meter {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
             steps.sort_unstable();
+            let lows = lows_suffix(&times, crate::perf_flags::frame_lows());
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}{lows}",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
