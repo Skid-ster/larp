@@ -332,10 +332,28 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
+/// How long the present's normal (not forced) pass may keep rescanning
+/// the waiting queues ([`drain_held`]'s rounds past its first): rounds
+/// past the first are re-looks at fronts already found unmet, each
+/// re-asking `late_met` (a scan of the flights in the air, and for an
+/// unsure write a settle of them all) while the present that called this
+/// is the stall the frame-rate line reads. The rescan budget bounds those
+/// re-looks only; see [`drain_held`] for why nothing is stranded by it.
+const PRESENT_RESCAN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Whether the present's normal pass, `rounds_completed` full rounds in
+/// from `began`, has spent its rescan budget ([`PRESENT_RESCAN_BUDGET`]).
+/// The first round is never cut short: it is the round that sends every
+/// ready producer in the snapshot before anything is forced.
+fn present_rescan_exhausted(rounds_completed: u32, began: std::time::Instant) -> bool {
+    rounds_completed > 0 && began.elapsed() >= PRESENT_RESCAN_BUDGET
+}
+
+fn drain_held(all: bool, began_at_present: Option<std::time::Instant>) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
+    let mut rounds_completed = 0u32;
     loop {
         at_value = false;
         // The snapshot of [`WAITING`]: the same queues in the same order a
@@ -484,6 +502,27 @@ fn drain_held(all: bool) {
         if !moved {
             break;
         }
+        rounds_completed += 1;
+        // The present's normal pass only (began_at_present is Some only
+        // there, under the same RELEASING guard): past the first full
+        // round -- every queue in the snapshot visited and drained to
+        // its unmet front, exactly as a round here always does -- stop
+        // rescanning when the budget is spent. Nothing is deferred by
+        // this: release_held_at_present runs the forced pass to
+        // completion in the same call and under the same guard, so every
+        // item this pass leaves behind is sent at this present, by the
+        // forced path that sends what a normal pass leaves unmet today.
+        // No queue is stranded on a later recheck, and the empty-WAITING
+        // early return in release_held cannot hide work this created:
+        // the budget creates no deferred work at all, RECHECK is neither
+        // set nor consumed here, and stands_at_value below still reports
+        // the fronts of the last completed round. Every other caller
+        // passes None and rescans unbounded, as before.
+        if let Some(began) = began_at_present
+            && present_rescan_exhausted(rounds_completed, began)
+        {
+            break;
+        }
     }
     stands_at_value(at_value);
 }
@@ -515,7 +554,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
+        drain_held(all, None);
         drop(guard);
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
@@ -539,9 +578,12 @@ fn release_held_at_present(late: bool) {
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
     if late {
-        drain_held(false);
+        // The rescan-bounded normal pass (see drain_held): its first
+        // round runs in full, and the forced pass below still sends
+        // everything it leaves at this present.
+        drain_held(false, Some(std::time::Instant::now()));
     }
-    drain_held(true);
+    drain_held(true, None);
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
@@ -1292,5 +1334,17 @@ mod tests {
     #[test]
     fn no_plane_gives_the_first() {
         assert_eq!(base_plane(&[]), 0);
+    }
+
+    #[test]
+    fn present_rescan_budget_never_cuts_the_first_round() {
+        // The first round (every ready producer sent) runs however long
+        // it took; only later rescans may be cut, and only once the
+        // budget is spent.
+        let long_ago = std::time::Instant::now() - PRESENT_RESCAN_BUDGET - std::time::Duration::from_millis(1);
+        assert!(!present_rescan_exhausted(0, long_ago));
+        assert!(present_rescan_exhausted(1, long_ago));
+        assert!(!present_rescan_exhausted(1, std::time::Instant::now()));
+        assert!(present_rescan_exhausted(2, long_ago));
     }
 }
