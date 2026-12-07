@@ -114,7 +114,12 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    /// Behind an `UnsafeCell` for the same reason as `state`: its users are
+    /// the recording thread ([`allocate_upload`], [`reset`]) and a
+    /// submission's [`detach`] of a closed list, which the invariant below
+    /// keeps apart, so its mutex was always uncontended. Access it only
+    /// through `List::uploads_mut`.
+    uploads: std::cell::UnsafeCell<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
     /// Behind an `UnsafeCell`, not a mutex: a list is recorded by one
     /// thread at a time and is not submitted while it records (the
@@ -165,6 +170,13 @@ impl List {
         // not re-enter for the same list, as they could not under the
         // mutex either without deadlocking).
         unsafe { &mut *self.state.get() }
+    }
+
+    /// The upload memory, exclusively: under the same invariant, the
+    /// recording thread or a closed list's submission (see `state_mut`).
+    fn uploads_mut(&self) -> &mut Vec<Vec<u8>> {
+        // SAFETY: as `state_mut`.
+        unsafe { &mut *self.uploads.get() }
     }
 }
 
@@ -673,7 +685,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = std::mem::take(list.uploads_mut());
         let spare = spare_state();
         let state = std::mem::replace(list.state_mut(), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
@@ -767,7 +779,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = std::mem::take(list.uploads_mut());
         let spare = spare_state();
         let state = std::mem::replace(list.state_mut(), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
@@ -929,15 +941,13 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
-    // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    // The parts of a recording that was cut and never submitted go with it
-    // (a submission takes the parts it runs).
+    // SAFETY: the title passes one of our lists, and neither records
+    // into it nor submits it during its reset.
     {
-        // SAFETY: the title passes one of our lists, and neither records
-        // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.uploads_mut().clear();
+        // The parts of a recording that was cut and never submitted go with it
+        // (a submission takes the parts it runs).
         list.earlier.clear();
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2031,9 +2041,9 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
+    let uploads = unsafe { &(*this.cast::<List>()) };
     // Moving the vector keeps its heap block where it is.
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    uploads.uploads_mut().push(block);
     with_state(this, |_, s| s.upload_block(at as u64, size));
     at
 }
