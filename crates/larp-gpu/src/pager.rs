@@ -879,16 +879,37 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         add(REFUSED_MAPS, 1);
         return false;
     }
+    // The title's count and the frame counters once per map, not per
+    // chunk: every hand-out is made and the estimate above already
+    // refused a map that would not fit, so the batched sums are the
+    // per-chunk ones (wrapping adds commute), written under the title's
+    // lock this call has held throughout -- the same values, with one
+    // volatile read-modify-write of the title's counter per map instead
+    // of one per block chunk. `peak` still reads the final count.
+    let (mut blocks_cpu, mut blocks_gpu, mut slots_cpu, mut slots_gpu, mut added) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         if s >= BIG {
-            t.set_used(t.used().wrapping_add(round64k(s)));
-            add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
+            added = added.wrapping_add(round64k(s));
+            if gpu {
+                blocks_gpu += 1;
+            } else {
+                blocks_cpu += 1;
+            }
+        } else if gpu {
+            slots_gpu += 1;
         } else {
-            add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
+            slots_cpu += 1;
         }
     }
+    if added != 0 {
+        t.set_used(t.used().wrapping_add(added));
+    }
+    add(BLOCKS_CPU, blocks_cpu);
+    add(BLOCKS_GPU, blocks_gpu);
+    add(SLOTS_CPU, slots_cpu);
+    add(SLOTS_GPU, slots_gpu);
     t.peak();
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
@@ -937,6 +958,12 @@ pub unsafe fn free_map(map: *mut u8) {
              first to one before the last, as here"
         ));
     }
+    // Block bytes and their counters batched to the map's end, as in
+    // `alloc_map`: wrapping subtraction commutes with the small pages'
+    // own subtractions inside `unslot`, so the title's count ends where
+    // the per-chunk subtractions left it, with one volatile
+    // read-modify-write of it per map instead of one per block chunk.
+    let (mut freed_cpu, mut freed_gpu, mut freed) = (0u64, 0u64, 0u64);
     for i in 0..virtuals + physicals {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
@@ -949,12 +976,21 @@ pub unsafe fn free_map(map: *mut u8) {
         if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
             continue;
         }
-        t.set_used(t.used().wrapping_sub(bytes));
-        add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
+        freed = freed.wrapping_add(bytes);
+        if gpu {
+            freed_gpu += 1;
+        } else {
+            freed_cpu += 1;
+        }
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    if freed != 0 {
+        t.set_used(t.used().wrapping_sub(freed));
+    }
+    add(FREED_CPU, freed_cpu);
+    add(FREED_GPU, freed_gpu);
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
