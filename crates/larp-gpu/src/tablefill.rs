@@ -355,26 +355,35 @@ const COUNTS: usize = N::OddLayouts as usize + 1;
 
 static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
-/// A thread's counts not yet in [`TOTAL`], and how many were added since
-/// they last went there.
+/// A thread's counts not yet in [`TOTAL`].
 struct Local {
     counts: [Cell<u64>; COUNTS],
-    adds: Cell<u32>,
 }
 
 thread_local! {
-    static LOCAL: Local = const { Local { counts: [const { Cell::new(0) }; COUNTS], adds: Cell::new(0) } };
+    static LOCAL: Local = const { Local { counts: [const { Cell::new(0) }; COUNTS] } };
 }
 
-/// A thread's counts go to the total after this many additions.
-const TOGETHER: u32 = 256;
+/// A thread's count of one kind goes to the total whole once it holds this
+/// many.
+const TOGETHER: u64 = 256;
+
+/// What a thread holds of a count after `by` more of it, and the value that
+/// goes to the total with it, if any: a count goes whole once it holds
+/// [`TOGETHER`], so each locked addition carries a batch and a count that
+/// has not reached it costs none.
+#[inline]
+fn counted(held: u64, by: u64) -> (u64, Option<u64>) {
+    let now = held + by;
+    if now >= TOGETHER { (0, Some(now)) } else { (now, None) }
+}
 
 /// Counts `by` of `n`. The recording threads count at every bind of every
-/// table, so each counts for itself and adds to the total [`TOGETHER`] at a
-/// time (a report is short of what its threads still hold: under that many
-/// additions each); and only where a report is printed (a diagnostics
-/// build, or with the card's time). What is rare and says a premise is
-/// wrong is counted at once, always.
+/// table, so each counts for itself and adds a count to the total whole once
+/// it holds [`TOGETHER`] (a report is short of what its threads still hold:
+/// under that many of each count); and only where a report is printed (a
+/// diagnostics build, or with the card's time). What is rare and says a
+/// premise is wrong is counted at once, always.
 pub(crate) fn add(n: N, by: u64) {
     if matches!(n, N::Dropped | N::OddLayouts) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
@@ -385,18 +394,10 @@ pub(crate) fn add(n: N, by: u64) {
     }
     LOCAL.with(|l| {
         let c = &l.counts[n as usize];
-        c.set(c.get() + by);
-        l.adds.set(l.adds.get() + 1);
-        if l.adds.get() == TOGETHER {
-            l.adds.set(0);
-            for (total, mine) in TOTAL.iter().zip(&l.counts) {
-                match mine.replace(0) {
-                    0 => {}
-                    v => {
-                        total.fetch_add(v, Relaxed);
-                    }
-                }
-            }
+        let (held, whole) = counted(c.get(), by);
+        c.set(held);
+        if let Some(whole) = whole {
+            TOTAL[n as usize].fetch_add(whole, Relaxed);
         }
     });
 }
@@ -485,4 +486,50 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A count is held until it holds TOGETHER, then goes whole: no locked
+    /// addition is made for less.
+    #[test]
+    fn a_count_goes_to_the_total_whole_when_it_holds_together() {
+        let mut held = 0;
+        for _ in 0..TOGETHER - 1 {
+            let (now, whole) = counted(held, 1);
+            held = now;
+            assert_eq!(whole, None);
+        }
+        assert_eq!(held, TOGETHER - 1);
+        assert_eq!(counted(held, 1), (0, Some(TOGETHER)));
+    }
+
+    /// Each count goes of its own: four counts each added 256 times between
+    /// them make four locked additions of 256, where adding whatever was held
+    /// of all counts every 256 additions would make sixteen.
+    #[test]
+    fn each_count_goes_of_its_own() {
+        let mut held = [0u64; 4];
+        let mut went = Vec::new();
+        for i in 0..1024 {
+            let n = i % 4;
+            let (now, whole) = counted(held[n], 1);
+            held[n] = now;
+            if let Some(whole) = whole {
+                went.push((n, whole));
+            }
+        }
+        assert_eq!(went, [(0, 256), (1, 256), (2, 256), (3, 256)]);
+        assert_eq!(held, [0; 4]);
+    }
+
+    /// An addition at or past TOGETHER goes at once with all it brought.
+    #[test]
+    fn a_batch_of_together_or_more_goes_at_once() {
+        assert_eq!(counted(0, TOGETHER), (0, Some(TOGETHER)));
+        assert_eq!(counted(5, 1000), (0, Some(1005)));
+        assert_eq!(counted(7, 0), (7, None));
+    }
 }
