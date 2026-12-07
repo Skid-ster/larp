@@ -75,7 +75,18 @@ struct Waiting {
     stamp: u64,
 }
 
-static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+/// [`QUEUE`]'s queue and how many of its leading entries are already
+/// stamped: stamps are given out oldest first and never taken back, so the
+/// stamped entries are always a prefix, and [`send`] resumes stamping
+/// after them instead of rescanning them on every call (every free and
+/// every submission calls it, each time holding this lock). Popping the
+/// front shrinks the prefix by one when it had one.
+struct SlotQueue {
+    waiting: VecDeque<Waiting>,
+    stamped: usize,
+}
+
+static QUEUE: Mutex<SlotQueue> = Mutex::new(SlotQueue { waiting: VecDeque::new(), stamped: 0 });
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -132,8 +143,8 @@ pub fn defer(slot: u64) {
     let frame = crate::frame::current();
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Waiting { slot, frame, stamp: 0 });
-        MOST.fetch_max(q.len() as u64, Relaxed);
+        q.waiting.push_back(Waiting { slot, frame, stamp: 0 });
+        MOST.fetch_max(q.waiting.len() as u64, Relaxed);
     }
     send();
 }
@@ -153,28 +164,35 @@ pub(crate) fn send() {
     let mut early = 0u64;
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
+        if q.waiting.is_empty() {
             return;
         }
-        // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
+        // Oldest first, so the frames and the stamps rise along the queue:
+        // resume after the stamped prefix ([`SlotQueue::stamped`]), whose
+        // entries keep the stamps they were given.
+        let mut at = q.stamped;
+        while at < q.waiting.len() {
+            let w = &mut q.waiting[at];
+            debug_assert_eq!(w.stamp, 0, "slotfree: stamped entries are a prefix");
             if frame < w.frame + FRAMES {
                 break;
             }
             w.stamp = started.max(1);
+            at += 1;
         }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
+        q.stamped = at;
+        while let Some(w) = q.waiting.front() {
+            let over = q.waiting.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
             early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
             FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
             ready.push(w.slot);
-            q.pop_front();
+            q.waiting.pop_front();
+            if q.stamped > 0 {
+                q.stamped -= 1;
+            }
         }
     }
     if early > 0 {
@@ -267,7 +285,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).waiting.len();
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
