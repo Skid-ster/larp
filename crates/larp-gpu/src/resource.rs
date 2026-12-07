@@ -1534,12 +1534,17 @@ pub(crate) fn host_waits(this: This) -> bool {
         return false;
     }
     let r = resource(this);
-    r.desc.dimension != BUFFER
-        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && {
-            let _making = r.host.making.lock().unwrap_or_else(|e| e.into_inner());
-            r.host.made.get().is_none()
-        }
+    if r.desc.dimension == BUFFER || r.host.refused.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    // Fast path: a host copy once made stays made while the resource
+    // lives, so no making can be in flight and the lock cannot change
+    // the answer: skip it (the common case for a texture in use).
+    if r.host.made.get().is_some() {
+        return false;
+    }
+    let _making = r.host.making.lock().unwrap_or_else(|e| e.into_inner());
+    r.host.made.get().is_none()
 }
 
 /// The host side of title texture `this`: made now if it is not there and
