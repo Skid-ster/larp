@@ -6120,6 +6120,13 @@ fn flying() -> bool {
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
 }
 
+thread_local! {
+    /// [`late_blocked`]'s reusable copies of the line's `written`/`by_copy`:
+    /// taken out for the call and put back, capacities kept.
+    static BLOCKED_SCRATCH: std::cell::RefCell<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
 /// before they are settled, if so. Preparing reads title memory on the
 /// CPU (the title's buffer copies, fills of upload memory, textures, or
@@ -6127,14 +6134,23 @@ fn flying() -> bool {
 /// read or write it anywhere; what the flights write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let _zone = larp_tracy::zone!("late_blocked");
-    let (written, by_copy) = {
+    let (mut written, mut by_copy) =
+        BLOCKED_SCRATCH.with(|scratch| std::mem::take(&mut *scratch.borrow_mut()));
+    let blocked = {
         let line = line();
         if line.written.is_empty() {
+            drop(line);
+            BLOCKED_SCRATCH.with(|scratch| *scratch.borrow_mut() = (written, by_copy));
             return None;
         }
-        (line.written.clone(), line.by_copy.clone())
+        written.clone_from(&line.written);
+        by_copy.clone_from(&line.by_copy);
+        // Not held across `blocked_by`: it takes each list's `deferred()`.
+        drop(line);
+        blocked_by(&written, &by_copy, runs, true)
     };
-    blocked_by(&written, &by_copy, runs, true)
+    BLOCKED_SCRATCH.with(|scratch| *scratch.borrow_mut() = (written, by_copy));
+    blocked
 }
 
 /// [`blocked_by`] over one slice of steps against `written` (joined) and
@@ -17594,5 +17610,71 @@ mod reuse_c_join_tests {
         assert_eq!(copies, vec![(1, 0, 30), (2, 0, 5)]);
         assert_eq!(copies.as_ptr(), ptr, "join_copy_ranges allocated a new buffer instead of merging in place");
         assert!(copies.capacity() >= capacity);
+    }
+}
+
+#[cfg(test)]
+mod reuse_c_late_blocked_tests {
+    use super::{BLOCKED_SCRATCH, late_blocked, line};
+
+    fn scratch() -> (Vec<(usize, usize)>, Vec<(usize, usize, usize)>, usize, usize) {
+        BLOCKED_SCRATCH.with(|scratch| {
+            let scratch = scratch.borrow();
+            (scratch.0.clone(), scratch.1.clone(), scratch.0.capacity(), scratch.1.capacity())
+        })
+    }
+
+    #[test]
+    fn late_blocked_reuses_its_scratch_across_seeds() {
+        let (old_written, old_by_copy) = {
+            let mut line = line();
+            (std::mem::take(&mut line.written), std::mem::take(&mut line.by_copy))
+        };
+        let seed_written: Vec<(usize, usize)> = (0..30).map(|i| (i * 32, i * 32 + 16)).collect();
+        let seed_by_copy: Vec<(usize, usize, usize)> = (0..30).map(|i| (i % 3, i * 32, i * 32 + 16)).collect();
+        {
+            let mut line = line();
+            line.written = seed_written.clone();
+            line.by_copy = seed_by_copy.clone();
+        }
+        assert_eq!(late_blocked(&[]), None);
+        let first = scratch();
+
+        let seed2_written = vec![(1000, 1016)];
+        let seed2_by_copy = vec![(7, 1000, 1016), (7, 2000, 2016)];
+        {
+            let mut line = line();
+            line.written = seed2_written.clone();
+            line.by_copy = seed2_by_copy.clone();
+        }
+        assert_eq!(late_blocked(&[]), None);
+        let second = scratch();
+
+        {
+            let mut line = line();
+            line.written.clear();
+            line.by_copy.clear();
+        }
+        assert_eq!(late_blocked(&[]), None);
+        let after_empty = scratch();
+
+        {
+            let mut line = line();
+            line.written = old_written;
+            line.by_copy = old_by_copy;
+        }
+
+        assert_eq!(first.0, seed_written);
+        assert_eq!(first.1, seed_by_copy);
+        assert!(first.2 >= 30 && first.3 >= 30, "scratch capacities {first:?}");
+        assert_eq!(second.0, seed2_written);
+        assert_eq!(second.1, seed2_by_copy);
+        assert!(
+            second.2 >= first.2 && second.3 >= first.3,
+            "scratch capacity lost across seeds: {second:?} after {first:?}"
+        );
+        assert_eq!(after_empty.0, seed2_written);
+        assert_eq!(after_empty.1, seed2_by_copy);
+        assert!(after_empty.2 >= second.2 && after_empty.3 >= second.3);
     }
 }
