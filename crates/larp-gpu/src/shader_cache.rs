@@ -180,9 +180,21 @@ fn cached(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        let path = match cache.get_or_convert(&converter, &input) {
+            Ok(path) => path,
+            // The entry cannot be written (disk full, no permission, the
+            // cache path gone): the translation itself is fine, so keep it
+            // and only lose the caching. A failed translation is not an
+            // IO error and still propagates below.
+            Err(e) if cache_io_error(&e) => {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "shader cache: entry cannot be written, translating without it"
+                );
+                break;
+            }
+            Err(e) => return Err(format!("{e:#}")),
+        };
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
             std::fs::read(&path).ok().and_then(|b| decode(&b))
@@ -202,6 +214,15 @@ fn cached(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
+}
+
+/// Whether `e` came from the cache's own file operations rather than from
+/// the converter: the write path (`create_dir_all`, the temporary file, the
+/// rename) returns the `std::io::Error` itself, while a failed translation
+/// is the converter's message under `converter <id> v<version>` (made by
+/// [`Translate::convert`] with `anyhow::Error::msg`, never an IO error).
+fn cache_io_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -462,4 +483,133 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+mod translation_fallback {
+    use super::*;
+    use larp_pipeline::CacheKey;
+    use std::sync::atomic::AtomicUsize;
+
+    fn marker() -> HostShader {
+        HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil: vec![0xAA; 4],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("c60-b11-shader-cache-{tag}-{}-{unique}", std::process::id()))
+    }
+
+    /// A cache that cannot write its entry must not fail the translation:
+    /// the draw still gets the directly translated shader.
+    ///
+    /// The cache directory is replaced by a file after it is opened, so
+    /// every write below it fails on every platform (a read-only directory
+    /// is not enforced on Windows, so that would not be reliable there).
+    #[test]
+    fn cache_write_failure_still_returns_the_translation() {
+        let dir = temp_dir("unwritable");
+        let cache = Cache::open(&dir).expect("create shader cache");
+        std::fs::remove_dir_all(&dir).expect("remove cache directory");
+        std::fs::write(&dir, b"not a directory").expect("block the cache path");
+        let calls = AtomicUsize::new(0);
+        let got = cached(
+            &cache,
+            "shader.dxil",
+            &[1; 32],
+            false,
+            false,
+            &[2; 32],
+            b"container",
+            |_: &[u8]| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(marker())
+            },
+        );
+        assert_eq!(
+            got,
+            Ok(marker()),
+            "a cache that cannot write must not fail the translation"
+        );
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "the conversion then the direct translation"
+        );
+        std::fs::remove_file(&dir).expect("remove blocking file");
+    }
+
+    /// An entry that does not read back is still translated again and
+    /// rewritten (the retry the cache loop has always done).
+    #[test]
+    fn unreadable_entry_is_translated_and_rewritten() {
+        let dir = temp_dir("unreadable");
+        let cache = Cache::open(&dir).expect("create shader cache");
+        let (build, rules, container) = ([3u8; 32], [4u8; 32], &b"container"[..]);
+        // The key `cached` looks up below: same converter id/version and input.
+        let input = [&build[..], &[0], &[0], &rules[..], container].concat();
+        struct Garbage;
+        impl Converter for Garbage {
+            fn id(&self) -> &'static str {
+                "shader.dxil"
+            }
+            fn version(&self) -> u32 {
+                2
+            }
+            fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
+                Ok(b"garbage".to_vec())
+            }
+        }
+        let path = cache.path_for(&CacheKey::new(&Garbage, &input));
+        std::fs::create_dir_all(path.parent().unwrap()).expect("create entry directory");
+        std::fs::write(&path, b"garbage").expect("write unreadable entry");
+
+        let calls = AtomicUsize::new(0);
+        let got = cached(
+            &cache,
+            "shader.dxil",
+            &build,
+            false,
+            false,
+            &rules,
+            container,
+            |_: &[u8]| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(marker())
+            },
+        );
+        assert_eq!(got, Ok(marker()));
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "the entry is translated again");
+
+        let got = cached(
+            &cache,
+            "shader.dxil",
+            &build,
+            false,
+            false,
+            &rules,
+            container,
+            |_| panic!("the rewritten entry did not serve the translation"),
+        );
+        assert_eq!(got, Ok(marker()));
+        std::fs::remove_dir_all(&dir).expect("remove test shader cache");
+    }
 }
