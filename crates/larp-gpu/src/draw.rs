@@ -971,11 +971,10 @@ struct Built {
     offset: u64,
     /// A transient table's, for a build from the list of the fill before
     /// at this root slot ([`State::stand`]): whether a list stood here when
-    /// the fill now bound was bound ([`State::set_table`]), the layout the
-    /// list was built from, and by entry the 32 bytes of the record its
-    /// word was found from (none past the heap's end).
+    /// the fill now bound was bound ([`State::set_table`]), and by entry the
+    /// 32 bytes of the record its word was found from (none past the heap's
+    /// end).
     prior: bool,
-    layout: u64,
     records: Vec<Option<[u64; 4]>>,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
@@ -5490,14 +5489,15 @@ impl State {
             // fill: it stood when this fill was bound, in the same part of
             // the title's list, host list, live serial and view heap, with
             // no staged slot moved since its words were taken, and the
-            // layout is the same one and, read now, names the same entries.
+            // layout, read now, names the same entries. (Its address is not
+            // asked: the entries and the size read from it are the list's
+            // layout, and both are compared below with the list before's.)
             let layout = match described {
                 Described::Transient(layout) => layout,
                 _ => 0,
             };
             let from_before = std::mem::take(&mut built.prior)
                 && layout != 0
-                && built.layout == layout
                 && built.part == self.part
                 && built.list == list.id()
                 && built.live == self.live.serial()
@@ -5509,11 +5509,10 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
             let from_before = from_before
                 && count == built.count
                 && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && built.entries.iter().zip(&built.before).all(|(e, old)| same_shape(*e, *old));
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -5548,11 +5547,7 @@ impl State {
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
                 // place, the place of constants the card reads in place.
-                let carries = |old: u32| match Own::of(old) {
-                    Own::None => true,
-                    Own::Place => was_bytes || built.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
-                    Own::View | Own::Refused => false,
-                };
+                let carries = |old: u32| carryable(old, was_bytes, built.words[k as usize]);
                 let kept = match before {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
@@ -5598,7 +5593,7 @@ impl State {
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
-            (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            (built.counts, built.count, built.made) = (now, count, true);
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -7149,6 +7144,31 @@ fn walked(entry: u32, found: &Entry) -> u32 {
         | (found.lasts as u32) << LASTS_SHIFT
 }
 
+/// The bits of an entry of [`Built::entries`] that its layout names: its
+/// index in the table and its class. The others are a walk's ([`Own`],
+/// [`OWED`], [`Lasts`]).
+const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+
+/// Whether `entry` and `old` name the same entry of the table as the same
+/// class: what a list built from the list before keeps in step.
+fn same_shape(entry: u32, old: u32) -> bool {
+    (entry ^ old) & SHAPE == 0
+}
+
+/// Whether the entry `old` of the list before can stand for the entry now:
+/// its word is a staged view's slot or the null slot ([`Own::None`]), bytes'
+/// place or the place of constants the card reads in place ([`Own::Place`],
+/// `was_bytes` for the former), but never a single slot of the list's own (a
+/// view made in it, or the null view of a refused staging): a fill is at
+/// another point of the list than the fill before.
+fn carryable(old: u32, was_bytes: bool, word: u32) -> bool {
+    match Own::of(old) {
+        Own::None => true,
+        Own::Place => was_bytes || word & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
+        Own::View | Own::Refused => false,
+    }
+}
+
 impl Built {
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
@@ -7619,6 +7639,47 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    /// An entry of a list as a walk leaves it: its index and class, what its
+    /// word is, how long that lasts and whether it is owed.
+    fn walked_entry(k: u32, class: u32, own: Own, lasts: Lasts, owed: bool) -> u32 {
+        k | class << crate::tablefill::CLASS_SHIFT
+            | (own as u32) << OWN_SHIFT
+            | (lasts as u32) << LASTS_SHIFT
+            | if owed { OWED } else { 0 }
+    }
+
+    #[test]
+    fn carryable_takes_only_words_a_fill_can_keep() {
+        // A staged view's slot or the null slot: carried, whatever it lasts.
+        for lasts in [Lasts::Counts, Lasts::Opening, Lasts::List] {
+            assert!(carryable(walked_entry(3, 0, Own::None, lasts, false), false, 0));
+        }
+        // The place of bytes: carried.
+        assert!(carryable(walked_entry(3, 0, Own::Place, Lasts::List, false), true, 0));
+        // The place of constants the card reads in place: carried.
+        assert!(carryable(
+            walked_entry(3, 0, Own::Place, Lasts::List, false),
+            false,
+            larp_shader::emit::CONSTANTS_IN_HEAP | 5
+        ));
+        // Another constant place: taken anew (the fill is at another point of
+        // the list).
+        assert!(!carryable(walked_entry(3, 0, Own::Place, Lasts::List, false), false, 0));
+        // A single slot of the list's own: taken again for the same record.
+        assert!(!carryable(walked_entry(3, 0, Own::View, Lasts::Counts, true), false, 0));
+        assert!(!carryable(walked_entry(3, 0, Own::Refused, Lasts::List, false), false, 0));
+    }
+
+    #[test]
+    fn same_shape_ignores_what_a_walk_finds() {
+        let named = |k: u32, class: u32| k | class << crate::tablefill::CLASS_SHIFT;
+        let found = walked_entry(7, 2, Own::View, Lasts::Opening, true);
+        assert!(same_shape(named(7, 2), found), "same index and class: the walk's bits do not matter");
+        assert!(same_shape(named(7, 2), named(7, 2)));
+        assert!(!same_shape(named(7, 2), named(8, 2)), "another entry of the table");
+        assert!(!same_shape(named(7, 2), named(7, 1)), "another class");
     }
 }
 
