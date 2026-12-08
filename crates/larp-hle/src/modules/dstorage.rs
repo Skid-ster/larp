@@ -670,6 +670,7 @@ impl Lanes {
             };
             if let Some(blocked) = &mut self.blocked {
                 blocked.bypasses += 1;
+                stats::bypassed();
             }
             bypass_id
         };

@@ -184,6 +184,18 @@ static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
 /// How often the memory of a value wait a queue stands at is read.
 const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 
+/// Since the last queue line (`LARP_PRESENT_STATS`): episodes of standing
+/// at a memory value and the microseconds they lasted, held entries drained
+/// at presents, and microseconds waited for the list of waiting queues.
+static VALUE_EPISODES: AtomicU64 = AtomicU64::new(0);
+static VALUE_STOOD_US: AtomicU64 = AtomicU64::new(0);
+static WAITING_WAITED_US: AtomicU64 = AtomicU64::new(0);
+static DRAINED: AtomicU64 = AtomicU64::new(0);
+static PRESENT_DRAINED: AtomicU64 = AtomicU64::new(0);
+/// When the episode of standing at a memory value began
+/// ([`stands_at_value`]).
+static VALUE_SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
 /// The thread that reads the memory value a queue stands at, while one
 /// does, and has the queues looked at once it is met.
 ///
@@ -241,6 +253,15 @@ fn stands_at_value(stands: bool) {
     }
     *now = stands;
     drop(now);
+    {
+        let mut since = lock(&VALUE_SINCE);
+        if stands {
+            VALUE_EPISODES.fetch_add(1, Ordering::Relaxed);
+            *since = Some(std::time::Instant::now());
+        } else if let Some(began) = since.take() {
+            VALUE_STOOD_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
     if stands {
         static WATCHER: std::sync::Once = std::sync::Once::new();
         WATCHER.call_once(|| {
@@ -254,6 +275,21 @@ fn stands_at_value(stands: bool) {
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`WAITING`], the wait for it counted ([`WAITING_WAITED_US`]): taken
+/// without a clock while it is free.
+fn waiting() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    match WAITING.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let since = std::time::Instant::now();
+            let guard = lock(&WAITING);
+            WAITING_WAITED_US.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            guard
+        }
+    }
 }
 
 // Queues wait for fences, and a list is cut into host lists at its waits
@@ -389,7 +425,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        let queues = waiting().clone();
         let mut moved = false;
         for q in queues {
             // SAFETY: a live queue: one is freed and taken off the list
@@ -414,6 +450,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                     },
                     Some(_) => None,
                 };
+                DRAINED.fetch_add(1, Ordering::Relaxed);
                 match held.remove(0) {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
@@ -518,7 +555,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                waiting().retain(|&w| w != q);
             }
         }
         if !moved {
@@ -535,7 +572,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
-    if lock(&WAITING).is_empty() {
+    if waiting().is_empty() {
         return;
     }
     let opt = crate::perf_flags::opt_release_held();
@@ -572,16 +609,18 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 /// under a single `RELEASING` guard so a ready producer is always submitted
 /// before any consumer is forced past an unmet wait.
 fn release_held_at_present(late: bool) {
-    if lock(&WAITING).is_empty() {
+    if waiting().is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
+    let drained = DRAINED.load(Ordering::Relaxed);
     if late {
         drain_held(false);
     }
     drain_held(true);
+    PRESENT_DRAINED.fetch_add(DRAINED.load(Ordering::Relaxed).saturating_sub(drained), Ordering::Relaxed);
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
@@ -1122,6 +1161,9 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// Presents between queue lines (`LARP_PRESENT_STATS`).
+const QUEUE_REPORT_EVERY: u64 = 300;
+
 /// What runs after each present, on the presenting thread, once the host's
 /// Present has returned (`larp-hle` gameinput: the time from a change of
 /// pad state to the presents after it).
@@ -1203,6 +1245,20 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if frame % QUEUE_REPORT_EVERY == 0 && crate::host::present_stats() {
+        let episodes = VALUE_EPISODES.swap(0, Ordering::Relaxed);
+        let stood = VALUE_STOOD_US.swap(0, Ordering::Relaxed);
+        let waited = WAITING_WAITED_US.swap(0, Ordering::Relaxed);
+        let drained = PRESENT_DRAINED.swap(0, Ordering::Relaxed);
+        tracing::info!(
+            "queues over {QUEUE_REPORT_EVERY} presents: held entries drained at presents {drained} ({:.2} a \
+             present); waiting for the list of waiting queues {:.2} ms; the memory value watcher stood at a value \
+             in {episodes} episodes, {:.1} ms in all",
+            drained as f64 / QUEUE_REPORT_EVERY as f64,
+            waited as f64 / 1e3,
+            stood as f64 / 1e3
+        );
+    }
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         let (drawn, dispatched) = {

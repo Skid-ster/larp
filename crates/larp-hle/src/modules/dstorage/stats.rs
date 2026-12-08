@@ -65,6 +65,7 @@ mod off {
     pub(crate) fn status_written(_: Stamp) {}
     pub(crate) fn depth(_: usize) {}
     pub(crate) fn refused() {}
+    pub(crate) fn bypassed() {}
 }
 
 #[cfg(feature = "diagnostics")]
@@ -107,6 +108,9 @@ mod on {
     static PHASE_NS: [[AtomicU64; PHASES]; SERVED] =
         [const { [const { AtomicU64::new(0) }; PHASES] }; SERVED];
     static REFUSED: AtomicU64 = AtomicU64::new(0);
+    /// Starts that let a smaller request past a blocked one
+    /// (`Lanes::start`).
+    static BYPASSED: AtomicU64 = AtomicU64::new(0);
     static DEPTH: AtomicU64 = AtomicU64::new(0);
     /// Microseconds: each request's wait in the queue, each status entry's
     /// from its Submit.
@@ -203,6 +207,11 @@ mod on {
         REFUSED.fetch_add(1, Relaxed);
     }
 
+    /// A start let a smaller request past a blocked one.
+    pub(crate) fn bypassed() {
+        BYPASSED.fetch_add(1, Relaxed);
+    }
+
     fn take(a: &AtomicU64) -> u64 {
         a.swap(0, Relaxed)
     }
@@ -226,6 +235,26 @@ mod on {
             at(1.0),
             us.len()
         )
+    }
+
+    /// Whether the dstorage statistics are asked for (`LARP_DSTORAGE_STATS`
+    /// set and not 0): the lines log at INFO and not DEBUG.
+    fn stats_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("LARP_DSTORAGE_STATS").is_ok_and(|value| !value.is_empty() && value != "0")
+        })
+    }
+
+    /// A statistics line, at INFO when `LARP_DSTORAGE_STATS` asks for it.
+    macro_rules! stats_line {
+        ($($arg:tt)*) => {
+            if stats_on() {
+                tracing::info!($($arg)*)
+            } else {
+                tracing::debug!($($arg)*)
+            }
+        };
     }
 
     /// The lines, every five seconds while requests run. An interval
@@ -254,7 +283,7 @@ mod on {
             .map(|k| format!("{} {} ({:.1} MB)", name(k), requests[k], mb(bytes[k])))
             .collect();
         let sources = SOURCES.each_ref().map(take);
-        tracing::debug!(
+        stats_line!(
             "dstorage requests, last {seconds:.1} s: {} ({:.1} MB of destination; file sources {}, memory {}), \
              failed {}; by kind: {}",
             requests.iter().sum::<u64>(),
@@ -265,7 +294,7 @@ mod on {
             kinds.join(", ")
         );
         let sizes = BY_SIZE.each_ref().map(take);
-        tracing::debug!(
+        stats_line!(
             "dstorage destination sizes: to 4 KiB {}, 4-16 KiB {}, 16-64 KiB {}, 64-256 KiB {}, 256 KiB-1 MiB {}, \
              1-4 MiB {}, 4-16 MiB {}, over 16 MiB {}",
             sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6], sizes[7]
@@ -293,19 +322,20 @@ mod on {
                 )
             })
             .collect();
-        tracing::debug!(
+        stats_line!(
             "dstorage time per request, ms by phase (workers busy on average {:.2}): {}",
             busy as f64 / 1e9 / seconds,
             served.join("; ")
         );
         let (waiting, running) = super::super::depth_now();
-        tracing::debug!(
+        stats_line!(
             "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
-             running, most waiting after a Submit {}; staging refusals {}",
+             running, most waiting after a Submit {}; staging refusals {}; smaller requests bypassing a blocked one {}",
             spread(&QUEUE_US),
             spread(&STATUS_US),
             take(&DEPTH),
-            take(&REFUSED)
+            take(&REFUSED),
+            take(&BYPASSED)
         );
         store::report();
     }

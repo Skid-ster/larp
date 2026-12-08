@@ -644,6 +644,19 @@ fn log_memory_map() {
     }
     let mut groups: Vec<((usize, usize), (u64, u64))> = groups.into_iter().collect();
     groups.sort_by_key(|g| std::cmp::Reverse(g.1.1));
+    // The write-combined allocations by base address: one base is one
+    // owner's allocation, and its MB the whole of what that owner holds.
+    let mut wc: Vec<(usize, u64)> = Vec::new();
+    for (&base, &(kind, bytes)) in &by_allocation {
+        if kind == 5 {
+            wc.push((base, bytes));
+        }
+    }
+    wc.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+    let wc: Vec<String> = wc
+        .iter()
+        .map(|&(base, bytes)| format!("{base:#x} {:.1} MB", bytes as f64 / (1 << 20) as f64))
+        .collect();
     let biggest: Vec<String> = groups
         .iter()
         .take(20)
@@ -657,10 +670,15 @@ fn log_memory_map() {
         })
         .collect();
     tracing::debug!(
-        "memory map, other private allocations by size, the {} biggest groups of {} (committed): {}",
+        "memory map, other private allocations by size, the {} biggest groups of {} (committed): {}{}",
         biggest.len(),
         groups.len(),
-        biggest.join("; ")
+        biggest.join("; "),
+        if wc.is_empty() {
+            String::new()
+        } else {
+            format!("; write-combined allocations by base: {}", wc.join(", "))
+        }
     );
 }
 

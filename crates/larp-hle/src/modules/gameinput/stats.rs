@@ -198,10 +198,19 @@ fn frame() -> u64 {
     larp_gpu::frame::current()
 }
 
-/// Whether debug logging is enabled, so input statistics will ever be reported.
+/// Whether the input statistics are asked for (`LARP_INPUT_STATS` set and
+/// not 0): they are collected and their report logs at INFO and not DEBUG.
+fn input_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_INPUT_STATS").is_ok_and(|value| !value.is_empty() && value != "0")
+    })
+}
+
+/// Whether input statistics will ever be reported.
 #[inline]
 fn collecting() -> bool {
-    tracing::enabled!(tracing::Level::DEBUG)
+    input_stats() || tracing::enabled!(tracing::Level::DEBUG)
 }
 
 /// Records a host pad slot's packet-number change and step rise.
@@ -427,6 +436,17 @@ pub(super) fn presented() {
         .retain(|c| !matches!(c.picked, Some((_, _, n)) if n >= 2));
 }
 
+/// A report line, at INFO when `LARP_INPUT_STATS` asks for it.
+macro_rules! stats_line {
+    ($($arg:tt)*) => {
+        if input_stats() {
+            tracing::info!($($arg)*)
+        } else {
+            tracing::debug!($($arg)*)
+        }
+    };
+}
+
 /// The report's line (`larp_gpu::on_every_report`).
 pub(super) fn report() {
     if !collecting() {
@@ -436,7 +456,7 @@ pub(super) fn report() {
         super::HOST_PACKETS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
     let steps: Vec<u64> =
         super::HOST_PACKET_STEPS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
-    tracing::debug!(
+    stats_line!(
         "host pads since the last line: packet number changes per slot {packets:?}, its rise per slot {steps:?} \
          (a rise above the changes: several changes of the host's state between two polls); a host pad used since \
          the start: {}",
@@ -501,7 +521,7 @@ pub(super) fn report() {
         }
     }
     let empty_calls = s.get_state_empty.count;
-    tracing::debug!(
+    stats_line!(
         "input over {frames} frames: reading calls{devices}{}; GetCurrentTimestamp {}; gamepad readings \
          handed out: age {} ms, readings behind the newest {}, since the poll thread last read the host {} ms \
          (median/worst; current readings from {threads} threads); poll thread: interval {} ms, its wait for \

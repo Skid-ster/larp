@@ -1711,6 +1711,15 @@ fn presents_landed(last: u64) {
     }
 }
 
+/// Whether present statistics are asked for (`LARP_PRESENT_STATS` set and
+/// not 0): the presents-ahead and queue lines log at INFO and not DEBUG.
+pub(crate) fn present_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PRESENT_STATS").is_ok_and(|value| !value.is_empty() && value != "0")
+    })
+}
+
 /// For the frame-rate line: [`PresentsAhead`].
 fn presents_ahead_line() {
     let mut p = presents_ahead();
@@ -1719,7 +1728,16 @@ fn presents_ahead_line() {
         return;
     }
     let n = p.presents as f64;
-    tracing::debug!(
+    macro_rules! stats_line {
+        ($($arg:tt)*) => {
+            if present_stats() {
+                tracing::info!($($arg)*)
+            } else {
+                tracing::debug!($($arg)*)
+            }
+        };
+    }
+    stats_line!(
         "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
          average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
          to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",

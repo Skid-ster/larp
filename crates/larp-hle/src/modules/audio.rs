@@ -717,6 +717,11 @@ impl Xma {
 /// Written only when the context arrays are allocated or released.
 static XMA: RwLock<Xma> = RwLock::new(Xma::EMPTY);
 
+/// Since the last voice log: decoder passes and the microseconds spent in
+/// them ([`Xma::pump`]).
+static XMA_PASSES: AtomicU64 = AtomicU64::new(0);
+static XMA_BUSY_US: AtomicU64 = AtomicU64::new(0);
+
 fn xma() -> RwLockReadGuard<'static, Xma> {
     XMA.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -977,6 +982,8 @@ impl Xma {
             first = false;
         }
         let took = start.elapsed();
+        XMA_PASSES.fetch_add(1, Ordering::Relaxed);
+        XMA_BUSY_US.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
@@ -1227,6 +1234,13 @@ fn voice_log(xma: &Xma) {
             "XMA voice position"
         );
     }
+    let passes = XMA_PASSES.swap(0, Ordering::Relaxed);
+    let busy = XMA_BUSY_US.swap(0, Ordering::Relaxed);
+    tracing::info!(
+        passes,
+        busy_ms = busy as f64 / 1e3,
+        "XMA pump since the last line: decoding passes and the time spent in them"
+    );
 }
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
