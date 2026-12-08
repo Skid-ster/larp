@@ -703,6 +703,7 @@ static COARSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Moves [`COARSE_MS`] to the clock (never back, whichever thread moves it
 /// last).
 pub(crate) fn tick() {
+    crate::posprobe::start();
     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
 }
 
