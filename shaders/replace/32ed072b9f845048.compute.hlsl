@@ -77,7 +77,7 @@ void comp_main()
     uint4 _51 = asuint(_38_m0[1u]);
     uint _56 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint _64 = _51.y;
-    uint _67 = ((gl_WorkGroupID.x + _51.z) << 5u) + (((_56 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    uint _67 = ((gl_WorkGroupID.x + _51.z) << 5u) + ((gl_LocalInvocationIndex % 32u));
     uint _264;
     if (0u != (asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min(((_64 >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((_67 >> 5u), 134217727u)).x) & (1u << (_67 & 31u))))
     {

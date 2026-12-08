@@ -79,7 +79,7 @@ void comp_main()
     uint4 _71 = asuint(_38_m0[1u]);
     uint _72 = _71.y;
     uint _73 = _71.z;
-    uint _94 = ((gl_WorkGroupID.x + asuint(_38_m0[3u]).x) << 5u) + (((_60 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    uint _94 = ((gl_WorkGroupID.x + asuint(_38_m0[3u]).x) << 5u) + ((gl_LocalInvocationIndex % 32u));
     if (asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_72 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(_73, 134217727u)).x) > _94)
     {
         uint _108 = min((((_72 + 32u) >> 5u) << 2u), 2147483584u);

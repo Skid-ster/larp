@@ -787,7 +787,7 @@ bool site5_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
 void comp_main()
 {
     uint _89 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _94 = (_89 & 4294967264u) + WaveGetLaneIndex();
+    uint _94 = gl_LocalInvocationIndex;
     uint _95 = _94 % 8u;
     uint _98 = (_94 / 8u) % 4u;
     uint4 _104 = asuint(_58_m0[1u]);
@@ -4798,7 +4798,7 @@ void comp_main()
                     uint _17347;
                     uint _17348;
                     uint _17349;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_17326, firstbitlow(WaveActiveBallot(true).x))) == _17332)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_17326)) == _17332)).x) != 0u)
                     {
                         _17347 = 0u;
                         _17348 = 0u;
@@ -5238,7 +5238,7 @@ void comp_main()
                     uint _18308;
                     uint _18309;
                     uint _18310;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_18287, firstbitlow(WaveActiveBallot(true).x))) == _18293)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_18287)) == _18293)).x) != 0u)
                     {
                         _18308 = 0u;
                         _18309 = 0u;
@@ -5666,7 +5666,7 @@ void comp_main()
                     uint _19264;
                     uint _19265;
                     uint _19266;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_19243, firstbitlow(WaveActiveBallot(true).x))) == _19249)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_19243)) == _19249)).x) != 0u)
                     {
                         _19264 = 0u;
                         _19265 = 0u;
@@ -6081,7 +6081,7 @@ void comp_main()
                     uint _20215;
                     uint _20216;
                     uint _20217;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_20194, firstbitlow(WaveActiveBallot(true).x))) == _20200)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_20194)) == _20200)).x) != 0u)
                     {
                         _20215 = 0u;
                         _20216 = 0u;
@@ -6488,7 +6488,7 @@ void comp_main()
                     uint _21162;
                     uint _21163;
                     uint _21164;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_21141, firstbitlow(WaveActiveBallot(true).x))) == _21147)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_21141)) == _21147)).x) != 0u)
                     {
                         _21162 = 0u;
                         _21163 = 0u;
@@ -6890,7 +6890,7 @@ void comp_main()
                     uint _22106;
                     uint _22107;
                     uint _22108;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_22085, firstbitlow(WaveActiveBallot(true).x))) == _22091)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_22085)) == _22091)).x) != 0u)
                     {
                         _22106 = 0u;
                         _22107 = 0u;
@@ -7286,7 +7286,7 @@ void comp_main()
                     uint _23049;
                     uint _23050;
                     uint _23051;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_23028, firstbitlow(WaveActiveBallot(true).x))) == _23034)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_23028)) == _23034)).x) != 0u)
                     {
                         _23049 = 0u;
                         _23050 = 0u;
@@ -11193,7 +11193,7 @@ void comp_main()
                     uint _39796;
                     uint _39797;
                     uint _39798;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_39775, firstbitlow(WaveActiveBallot(true).x))) == _39781)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_39775)) == _39781)).x) != 0u)
                     {
                         _39796 = 0u;
                         _39797 = 0u;
@@ -11633,7 +11633,7 @@ void comp_main()
                     uint _40755;
                     uint _40756;
                     uint _40757;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_40734, firstbitlow(WaveActiveBallot(true).x))) == _40740)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_40734)) == _40740)).x) != 0u)
                     {
                         _40755 = 0u;
                         _40756 = 0u;
@@ -12054,7 +12054,7 @@ void comp_main()
                     uint _41707;
                     uint _41708;
                     uint _41709;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_41686, firstbitlow(WaveActiveBallot(true).x))) == _41692)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_41686)) == _41692)).x) != 0u)
                     {
                         _41707 = 0u;
                         _41708 = 0u;
@@ -12474,7 +12474,7 @@ void comp_main()
                     uint _42660;
                     uint _42661;
                     uint _42662;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_42639, firstbitlow(WaveActiveBallot(true).x))) == _42645)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_42639)) == _42645)).x) != 0u)
                     {
                         _42660 = 0u;
                         _42661 = 0u;
@@ -12881,7 +12881,7 @@ void comp_main()
                     uint _43607;
                     uint _43608;
                     uint _43609;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_43586, firstbitlow(WaveActiveBallot(true).x))) == _43592)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_43586)) == _43592)).x) != 0u)
                     {
                         _43607 = 0u;
                         _43608 = 0u;
@@ -13283,7 +13283,7 @@ void comp_main()
                     uint _44551;
                     uint _44552;
                     uint _44553;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_44530, firstbitlow(WaveActiveBallot(true).x))) == _44536)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_44530)) == _44536)).x) != 0u)
                     {
                         _44551 = 0u;
                         _44552 = 0u;
@@ -13680,7 +13680,7 @@ void comp_main()
                     uint _45493;
                     uint _45494;
                     uint _45495;
-                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_45472, firstbitlow(WaveActiveBallot(true).x))) == _45478)).x) != 0u)
+                    if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_45472)) == _45478)).x) != 0u)
                     {
                         _45493 = 0u;
                         _45494 = 0u;

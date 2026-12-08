@@ -182,7 +182,7 @@ void comp_main()
     uint _126 = asuint(asfloat(table_lists.Load<uint>((_121 >> 2u) * 4 + 0)));
     uint _127 = min(_126, NULL_SLOT);
     uint _138 = asuint(asfloat(view_shifts.Load<uint>((min((min(_126, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint _140 = ((_81 << 5u) & 32u) + (((_84 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    uint _140 = ((_81 << 5u) & 32u) + ((gl_LocalInvocationIndex % 32u));
     uint _145 = min((((_116 + 1152u) >> 5u) << 2u), 2147483584u);
     uint _150 = min((((_116 + 416u) >> 5u) << 2u), 2147483584u);
     uint _156 = (((_140 << 8u) >> 8u) * 12616645u) + 1013904223u;
@@ -3769,7 +3769,7 @@ void comp_main()
                 if (_5445)
                 {
                     uint _4786 = WaveActiveSum(_4783);
-                    if (!((_4786 != 0u) ? (!(firstbitlow(WaveActiveBallot(true).x) == WaveGetLaneIndex())) : true))
+                    if (!((_4786 != 0u) ? (!(WaveIsFirstLane())) : true))
                     {
                         uint _4810 = asuint(asfloat(table_lists.Load<uint>((min((((_96 + 288u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                         uint _4820 = asuint(asfloat(view_shifts.Load<uint>((min((min(_4810, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));

@@ -97,7 +97,7 @@ void comp_main()
 {
     uint4 _73 = asuint(_52_m0[1u]);
     uint _78 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _84 = (_78 & 4294967264u) + WaveGetLaneIndex();
+    uint _84 = gl_LocalInvocationIndex;
     uint _89 = _73.y;
     uint _91 = (((_84 / 8u) % 4u) << 3u) + (_84 % 8u);
     uint _99 = min((((_89 + 64u) >> 5u) << 2u), 2147483584u);

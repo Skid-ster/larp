@@ -96,7 +96,7 @@ void comp_main()
     _67[511u] = 0x7C007C00u;
     _67[512u] = 0x7C007C00u;
     uint _85 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _90 = (_85 & 4294967264u) + WaveGetLaneIndex();
+    uint _90 = gl_LocalInvocationIndex;
     uint _91 = _90 % 4u;
     uint _94 = (_90 / 4u) % 8u;
     uint _96 = _80.y;
@@ -1921,14 +1921,14 @@ void comp_main()
     precise float _5286 = _5285 + 0.5f;
     uint _5290 = uint(_5286);
     uint _5309;
-    if (countbits(WaveActiveBallot(!(WaveReadLaneAt(_5290, firstbitlow(WaveActiveBallot(true).x)) == _5290)).x) != 0u)
+    if (countbits(WaveActiveBallot(!(WaveReadLaneFirst(_5290) == _5290)).x) != 0u)
     {
         _5309 = 0u;
     }
     else
     {
         uint _6461;
-        if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_5277, firstbitlow(WaveActiveBallot(true).x))) == _5276)).x) != 0u)
+        if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_5277)) == _5276)).x) != 0u)
         {
             _6461 = 0u;
         }

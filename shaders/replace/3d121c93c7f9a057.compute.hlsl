@@ -149,7 +149,7 @@ void comp_main()
     uint _83 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint4 _94 = asuint(_58_m0[1u]);
     uint _95 = _94.y;
-    uint _115 = ((gl_WorkGroupID.x + asuint(_58_m0[3u]).x) << 5u) + (((_83 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    uint _115 = ((gl_WorkGroupID.x + asuint(_58_m0[3u]).x) << 5u) + ((gl_LocalInvocationIndex % 32u));
     uint _124 = _94.x;
     if (asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min(((_95 >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(21u, 134217727u)).x) > _115)
     {

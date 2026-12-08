@@ -1620,7 +1620,7 @@ bool site11_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
 void comp_main()
 {
     uint _88 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _93 = (_88 & 4294967264u) + WaveGetLaneIndex();
+    uint _93 = gl_LocalInvocationIndex;
     uint _94 = _93 % 8u;
     uint4 _103 = asuint(_58_m0[1u]);
     uint _104 = _103.y;
@@ -9256,7 +9256,7 @@ void comp_main()
                         uint _32058;
                         uint _32059;
                         uint _32060;
-                        if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_32037, firstbitlow(WaveActiveBallot(true).x))) == _32043)).x) != 0u)
+                        if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_32037)) == _32043)).x) != 0u)
                         {
                             _32058 = 0u;
                             _32059 = 0u;
@@ -16458,7 +16458,7 @@ void comp_main()
                         uint _63182;
                         uint _63183;
                         uint _63184;
-                        if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneAt(_63161, firstbitlow(WaveActiveBallot(true).x))) == _63167)).x) != 0u)
+                        if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_63161)) == _63167)).x) != 0u)
                         {
                             _63182 = 0u;
                             _63183 = 0u;

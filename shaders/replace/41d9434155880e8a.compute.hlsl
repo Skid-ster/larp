@@ -244,7 +244,7 @@ void comp_main()
 {
     uint4 _152 = asuint(_65_m0[3u]);
     uint _157 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _163 = ((_157 & 4294967264u) + WaveGetLaneIndex()) % 32u;
+    uint _163 = (gl_LocalInvocationIndex % 32u);
     uint4 _168 = asuint(_65_m0[1u]);
     uint _169 = _168.y;
     uint tl_169_64 = table_lists.Load<uint>(((((_169 + 64u) >> 5u) << 2u) >> 2u) * 4 + 0);

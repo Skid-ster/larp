@@ -628,7 +628,7 @@ bool site3_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
 void comp_main()
 {
     uint _81 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _86 = (_81 & 4294967264u) + WaveGetLaneIndex();
+    uint _86 = gl_LocalInvocationIndex;
     uint4 _96 = asuint(_58_m0[1u]);
     uint _97 = _96.y;
     uint _99 = (gl_WorkGroupID.x << 3u) + (_86 % 8u);

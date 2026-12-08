@@ -124,7 +124,7 @@ float2 spvUnpackHalf2x16(uint value)
 void comp_main()
 {
     uint _70 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _75 = (_70 & 4294967264u) + WaveGetLaneIndex();
+    uint _75 = gl_LocalInvocationIndex;
     uint4 _85 = asuint(_50_m0[1u]);
     uint _86 = _85.y;
     uint _87 = _85.x;

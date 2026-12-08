@@ -168,7 +168,7 @@ static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1956;
 void comp_main()
 {
     uint _63 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _69 = (_63 & 4294967264u) + WaveGetLaneIndex();
+    uint _69 = gl_LocalInvocationIndex;
     uint4 _78 = asuint(_42_m0[1u]);
     uint _79 = _78.y;
     uint _81 = (gl_WorkGroupID.x << 3u) + (_69 % 8u);

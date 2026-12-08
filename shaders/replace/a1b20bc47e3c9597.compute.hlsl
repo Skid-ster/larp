@@ -207,7 +207,7 @@ void comp_main()
     uint4 _73 = asuint(_52_m0[1u]);
     uint _75 = gl_WorkGroupID.x + _73.w;
     uint _78 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _84 = (_78 & 4294967264u) + WaveGetLaneIndex();
+    uint _84 = gl_LocalInvocationIndex;
     uint _89 = _73.y;
     uint _97 = min((((_89 + 128u) >> 5u) << 2u), 2147483584u);
     uint _119 = _73.x;
@@ -221,7 +221,7 @@ void comp_main()
     uint _203;
     uint _204;
     uint _205;
-    if (firstbitlow(WaveActiveBallot(true).x) == WaveGetLaneIndex())
+    if (WaveIsFirstLane())
     {
         uint _175 = min(asuint(asfloat(_39.Load<uint>((min((((_89 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
         uint _192 = WaveReadLaneFirst(asuint(heap_rwbuf(min(asuint(asfloat(_39.Load<uint>((min((((_119 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min((asuint(asfloat(heap_srv_raw(_175).Load<uint>(shifted(_175, (min(((asuint(table_cbv(asuint(asfloat(_39.Load<uint>((min((((_89 + 352u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 0u)).x & 31u) << 3u), 2147483584u) >> 2u) * 4 + 0)))) + (_75 >> 1u)), 134217727u)].xxxx.x));

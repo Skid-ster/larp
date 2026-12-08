@@ -214,7 +214,7 @@ void comp_main()
     uint _84 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint4 _95 = asuint(_59_m0[1u]);
     uint _96 = _95.y;
-    uint _115 = ((gl_WorkGroupID.x + _79.x) << 5u) + (((_84 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    uint _115 = ((gl_WorkGroupID.x + _79.x) << 5u) + ((gl_LocalInvocationIndex % 32u));
     uint _124 = _95.x;
     uint _127 = _79.w;
     uint4 _131 = asuint(_59_m0[4u]);

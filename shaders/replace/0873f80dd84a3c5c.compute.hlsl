@@ -104,7 +104,7 @@ float2 spvUnpackHalf2x16(uint value)
 void comp_main()
 {
     uint _68 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _74 = ((_68 & 4294967264u) + WaveGetLaneIndex()) % 32u;
+    uint _74 = (gl_LocalInvocationIndex % 32u);
     uint4 _79 = asuint(_46_m0[1u]);
     uint _80 = _79.y;
     uint _105 = WaveReadLaneFirst(asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_80 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((gl_WorkGroupID.x + asuint(_46_m0[3u]).x), 134217727u)).x));

@@ -257,7 +257,7 @@ void comp_main()
     uint4 _96 = asuint(_60_m0[1u]);
     uint _97 = _96.y;
     uint _117 = _96.x;
-    uint _142 = ((_82 << 5u) & 32u) + (((_85 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    uint _142 = ((_82 << 5u) & 32u) + ((gl_LocalInvocationIndex % 32u));
     uint _148 = _80.y;
     uint _149 = _80.z;
     uint _160 = (((_142 << 8u) >> 8u) * 12616645u) + 1013904223u;
@@ -8111,7 +8111,7 @@ void comp_main()
                 if (_7928)
                 {
                     uint _6891 = WaveActiveSum(_6887);
-                    if (!((_6891 != 0u) ? (!(firstbitlow(WaveActiveBallot(true).x) == WaveGetLaneIndex())) : true))
+                    if (!((_6891 != 0u) ? (!(WaveIsFirstLane())) : true))
                     {
                         uint _6926 = _262 * 4u;
                         uint slot_5_288 = asuint(asfloat(table_lists.Load<uint>(((_97 + 288u) >> 5u) << 2u)));

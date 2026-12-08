@@ -97,7 +97,7 @@ void comp_main()
     uint _88 = asuint(asfloat(table_lists.Load<uint>((_81 >> 2u) * 4 + 0)));
     uint _89 = min(_88, NULL_SLOT);
     uint _101 = asuint(asfloat(view_shifts.Load<uint>((min((min(_88, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint _103 = ((gl_WorkGroupID.x + _59.z) << 5u) + (((_64 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    uint _103 = ((gl_WorkGroupID.x + _59.z) << 5u) + ((gl_LocalInvocationIndex % 32u));
     uint _108 = _103 * 512u;
     uint _109 = _108 + 20u;
     uint _111 = _109 + _101;

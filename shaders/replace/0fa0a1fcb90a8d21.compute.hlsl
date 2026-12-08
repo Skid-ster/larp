@@ -180,7 +180,7 @@ void comp_main()
     uint4 _152 = asuint(_65_m0[3u]);
     uint _154 = gl_WorkGroupID.x + _152.x;
     uint _157 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _162 = (_157 & 4294967264u) + WaveGetLaneIndex();
+    uint _162 = gl_LocalInvocationIndex;
     uint4 _171 = asuint(_65_m0[1u]);
     uint _172 = _171.y;
     uint _173 = _171.z;
