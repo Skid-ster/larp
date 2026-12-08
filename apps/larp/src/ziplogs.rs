@@ -419,9 +419,9 @@ impl TextEncoding {
 
 /// The last `max_bytes` of the log at `path` prepared for [`decode_text`],
 /// and whether it was cut: reads the whole file when it fits, otherwise
-/// seeks first. A cut UTF-16 log keeps its byte order mark, on a code-unit
-/// boundary, so its tail does not decode to NUL-interleaved text; a cut
-/// UTF-8 log starts after its first line break, dropping a partial line.
+/// seeks first. A cut log starts after its first line break, dropping a
+/// partial line; a cut UTF-16 log also keeps its byte order mark, on a
+/// code-unit boundary, so its tail does not decode to NUL-interleaved text.
 fn read_log_tail(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
     let mut file = fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -443,6 +443,21 @@ fn read_log_tail(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
     let mut tail = Vec::new();
     (&mut file).take(len - offset).read_to_end(&mut tail)?;
     if encoding.is_utf16() {
+        // A cut UTF-16 tail starts mid-line like a UTF-8 one: drop the rest
+        // of that line up to its first line break. A tail with no break is
+        // kept whole, as for UTF-8. The mark is prepended after so
+        // [`decode_text`] reads the tail as UTF-16.
+        let newline: [u8; 2] = match encoding {
+            TextEncoding::Utf16Le => [b'\n', 0],
+            TextEncoding::Utf16Be => [0, b'\n'],
+            _ => unreachable!("checked above"),
+        };
+        if let Some(unit) = tail.chunks_exact(2).position(|unit| unit == newline) {
+            let break_at = unit * 2;
+            if break_at + 2 < tail.len() {
+                tail.drain(..break_at + 2);
+            }
+        }
         let mut with_bom = encoding.bom().to_vec();
         with_bom.extend_from_slice(&tail);
         return Ok((with_bom, true));
@@ -1299,6 +1314,135 @@ mod priority_read_tests {
         assert!(
             !got[truncated_marker().len()..].contains('\0'),
             "no NUL-interleaved UTF-16 garbage: {got}"
+        );
+    }
+
+    /// The bytes of `text` as a UTF-16 log with its byte order mark.
+    fn utf16_bytes(text: &str, big_endian: bool) -> Vec<u8> {
+        let mut bytes = if big_endian {
+            vec![0xFE, 0xFF]
+        } else {
+            vec![0xFF, 0xFE]
+        };
+        for unit in text.encode_utf16() {
+            bytes.extend(if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            });
+        }
+        bytes
+    }
+
+    /// A log whose profile path starts before the cut: the truncation point
+    /// lands inside `D:\Profiles\Alice`, just before the account name, so a
+    /// tail that kept the rest of that line would leak it unredacted (the
+    /// full path, which redaction needs, is no longer there).
+    fn cut_inside_profile_text() -> String {
+        let mut text = String::from("HEAD-ONLY line that must not survive\r\n");
+        text.push_str(&"x".repeat(600));
+        text.push_str("\r\nINFO profile D:\\Profiles\\Alice\\AppData\\Local\\larp\\cache\r\n");
+        text.push_str("KEPT-LINE after the cut\r\n");
+        text
+    }
+
+    /// [`cut_inside_profile_text`] encoded, and a limit that cuts it right
+    /// before `Alice`.
+    fn cut_inside_profile(big_endian: bool) -> (Vec<u8>, u64) {
+        let text = cut_inside_profile_text();
+        let bytes = utf16_bytes(&text, big_endian);
+        let cut = text
+            .find("Alice")
+            .expect("the fixture has the account name");
+        // The mark, then two bytes per code unit: the text is ASCII, so its
+        // byte index is its code-unit index.
+        let offset = 2 + 2 * cut;
+        let limit = bytes.len() as u64 - offset as u64;
+        (bytes, limit)
+    }
+
+    fn assert_cut_inside_profile_is_dropped(big_endian: bool) {
+        let (bytes, limit) = cut_inside_profile(big_endian);
+        let dir = scratch(if big_endian {
+            "priority-utf16be-partial"
+        } else {
+            "priority-utf16le-partial"
+        });
+        let path = dir.join("play.log");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut entries = Vec::new();
+        add_priority_log_with(&mut entries, "logs/play.log".to_owned(), &path, limit);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1);
+        let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
+        assert!(got.starts_with(&truncated_marker()), "{got}");
+        assert!(
+            !got.contains("Alice"),
+            "the account name is not bundled (BE: {big_endian}): {got}"
+        );
+        assert!(
+            !got.contains("D:\\Profiles\\Alice"),
+            "the full path is not bundled (BE: {big_endian}): {got}"
+        );
+        assert!(
+            !got.contains("AppData"),
+            "the rest of the cut line is dropped (BE: {big_endian}): {got}"
+        );
+        assert!(
+            got.contains("KEPT-LINE after the cut"),
+            "the next line is kept (BE: {big_endian}): {got}"
+        );
+    }
+
+    /// A UTF-16 LE tail cut inside a profile path starts after that line, so
+    /// neither the rest of the path nor the account name in it is bundled.
+    #[test]
+    fn an_oversized_utf16le_tail_drops_the_partial_profile_line() {
+        assert_cut_inside_profile_is_dropped(false);
+    }
+
+    /// The same for UTF-16 BE.
+    #[test]
+    fn an_oversized_utf16be_tail_drops_the_partial_profile_line() {
+        assert_cut_inside_profile_is_dropped(true);
+    }
+
+    /// A cut with no line break in the tail is kept whole (there is no later
+    /// line to start at), so normal redaction still applies to it.
+    #[test]
+    fn an_oversized_utf16_tail_without_a_line_break_is_kept_whole() {
+        let mut text = String::from("HEAD-ONLY line that must not survive\r\n");
+        text.push_str(&"y".repeat(600));
+        text.push_str("\r\nTAIL-ONE-LINE C:\\Users\\Alice\\cache\\");
+        text.push_str(&"w".repeat(400));
+        let bytes = utf16_bytes(&text, false);
+        let cut = text
+            .find("TAIL-ONE-LINE")
+            .expect("the fixture has the tail line");
+        let offset = 2 + 2 * cut;
+        let limit = bytes.len() as u64 - offset as u64;
+        let dir = scratch("priority-utf16-no-break");
+        let path = dir.join("play.log");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut entries = Vec::new();
+        add_priority_log_with(&mut entries, "logs/play.log".to_owned(), &path, limit);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1);
+        let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
+        assert!(got.starts_with(&truncated_marker()), "{got}");
+        let body = &got[truncated_marker().len()..];
+        assert!(
+            body.starts_with("TAIL-ONE-LINE"),
+            "the tail is kept whole: {body:?}"
+        );
+        assert!(
+            body.contains("C:\\Users\\<user>\\cache"),
+            "normal redaction applies: {body:?}"
+        );
+        assert!(!body.contains("Alice"), "{body:?}");
+        assert!(
+            body.ends_with(&"w".repeat(400)),
+            "the end is kept: {body:?}"
         );
     }
 
