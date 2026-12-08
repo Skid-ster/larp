@@ -3333,7 +3333,6 @@ void comp_main()
     _50[_11344] = WaveActiveBallot(true).x;
     GroupMemoryBarrierWithGroupSync();
     uint _11346 = _106 + 1u;
-    GroupMemoryBarrierWithGroupSync();
     uint _11353 = min((((_87 + 192u) >> 5u) << 2u), 2147483584u);
     uint _11357;
     uint _11354 = 0u;
