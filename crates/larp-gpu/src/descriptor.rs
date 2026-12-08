@@ -530,7 +530,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -1510,6 +1510,18 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // bytes.)
     let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// The generation key of the staged record in `record` (the 32 bytes of a
+/// slot as [`staged_record`] reads them by handle): its generation above
+/// and its entry index `i` below, the word a kept view answers with
+/// (`stage`'s key, equality only). None for a record no staged view is
+/// found by: not tagged, or a constant view whole.
+pub(crate) fn staged_gen_key(record: &[u64; 4]) -> Option<u64> {
+    let i = (record[0] >> 32) as u32;
+    let generation = record[1] as u32;
+    (record[0] as u32 == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT)
+        .then_some(u64::from(generation) << 32 | u64::from(i))
 }
 
 /// A description of `N` words, if the title passes one.

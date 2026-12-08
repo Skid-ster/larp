@@ -971,11 +971,14 @@ struct Built {
     offset: u64,
     /// A transient table's, for a build from the list of the fill before
     /// at this root slot ([`State::stand`]): whether a list stood here when
-    /// the fill now bound was bound ([`State::set_table`]), and by entry the
-    /// 32 bytes of the record its word was found from (none past the heap's
-    /// end).
+    /// the fill now bound was bound ([`State::set_table`]), and by slot of
+    /// the table (`k`, never by entry) what its word was found from: for a
+    /// staged record its generation key ([`slot_gen_key`], 0 unset), for
+    /// any other record its whole 32 bytes (`slot_records`, none past the
+    /// heap's end).
     prior: bool,
-    records: Vec<Option<[u64; 4]>>,
+    slot_gen: Vec<u64>,
+    slot_records: Vec<Option<[u64; 4]>>,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
     before: Vec<u32>,
@@ -1052,7 +1055,8 @@ impl Built {
         reuse_built_vec(&mut self.at);
         reuse_built_vec(&mut self.words);
         reuse_built_vec(&mut self.bytes);
-        reuse_built_vec(&mut self.records);
+        reuse_built_vec(&mut self.slot_gen);
+        reuse_built_vec(&mut self.slot_records);
         reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
@@ -5518,8 +5522,10 @@ impl State {
                 built.words.resize(count.max(1) as usize, host.title_null());
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
-                built.records.clear();
-                built.records.resize(built.entries.len(), None);
+                built.slot_gen.clear();
+                built.slot_gen.resize(count as usize, 0);
+                built.slot_records.clear();
+                built.slot_records.resize(count as usize, None);
             }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
@@ -5539,10 +5545,16 @@ impl State {
                 let slot = k as TableSlot;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
                 let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
-                // The entry of the list before, if its word was found from
-                // this very record; and whether its word names bytes by
-                // their place (the slots of those are in the entries' order).
-                let before = (from_before && record.is_some() && built.records[i] == record).then(|| built.before[i]);
+                // The entry of the list before at this slot (by `at`, its
+                // place in the entries before plus one: still the old
+                // mapping until this slot is walked), if its word was
+                // found from this very record; and whether its word names
+                // bytes by their place (the slots of those are in the
+                // entries' order).
+                let before = (from_before && slot_carry(&built.slot_gen, &built.slot_records, k, record.as_ref()))
+                    .then(|| built.at.get(k as usize).copied().unwrap_or(0))
+                    .and_then(|at| at.checked_sub(1).and_then(|j| built.before.get(j as usize)).copied())
+                    .filter(|old| same_shape(e, *old));
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -5584,7 +5596,7 @@ impl State {
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
-                built.records[i] = record;
+                slot_remember(&mut built.slot_gen, &mut built.slot_records, k, record.as_ref());
                 built.entries[i] = walked(e, &entry);
             }
             built.owe();
@@ -7169,6 +7181,39 @@ fn carryable(old: u32, was_bytes: bool, word: u32) -> bool {
     }
 }
 
+/// The generation key of staged record `record`, if it is one
+/// (`crate::descriptor::staged_gen_key`): generation above, entry index
+/// below, equality only as a kept view answers (`stage::answers`).
+fn slot_gen_key(record: &[u64; 4]) -> Option<u64> {
+    crate::descriptor::staged_gen_key(record)
+}
+
+/// Whether the word a fill found for slot `k` still stands for `record`
+/// (none past the heap's end carries nothing): for a staged record, its
+/// generation key is the one the slot was walked under (the low word, the
+/// entry index, in the key, so another entry at a reused generation is
+/// another record); for any other, title-written record, its whole 32
+/// bytes are. Keyed by slot `k`, never by entry.
+fn slot_carry(slot_gen: &[u64], slot_records: &[Option<[u64; 4]>], k: u32, record: Option<&[u64; 4]>) -> bool {
+    let Some(record) = record else { return false };
+    match slot_gen_key(record) {
+        Some(key) => key != 0 && slot_gen.get(k as usize) == Some(&key),
+        None => slot_records.get(k as usize).is_some_and(|old| old.as_ref() == Some(record)),
+    }
+}
+
+/// Notes, by slot `k`, what a word walked for `record` was found from
+/// (`slot_carry`): its generation key if staged (else 0, unset), and its
+/// whole 32 bytes.
+fn slot_remember(slot_gen: &mut [u64], slot_records: &mut [Option<[u64; 4]>], k: u32, record: Option<&[u64; 4]>) {
+    if let Some(slot) = slot_gen.get_mut(k as usize) {
+        *slot = record.and_then(slot_gen_key).unwrap_or(0);
+    }
+    if let Some(slot) = slot_records.get_mut(k as usize) {
+        *slot = record.copied();
+    }
+}
+
 impl Built {
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
@@ -7680,6 +7725,48 @@ mod tests {
         assert!(same_shape(named(7, 2), named(7, 2)));
         assert!(!same_shape(named(7, 2), named(8, 2)), "another entry of the table");
         assert!(!same_shape(named(7, 2), named(7, 1)), "another class");
+    }
+
+    #[test]
+    fn partial_fill() {
+        // Records as a fill walked them: slots 0, 1 and 3 staged
+        // (layer-tagged, generation in the second word, entry index `i`
+        // above the tag), slot 2 title-written (no generation: its whole
+        // 32 bytes are its identity).
+        let tag = crate::descriptor::VIEW_TAG;
+        let staged = |i: u32, generation: u32, carried: u64| -> [u64; 4] {
+            [u64::from(tag) | u64::from(i) << 32, u64::from(generation) | carried << 32, 0, 0]
+        };
+        let title_written = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 9, 10];
+        let before = [staged(10, 5, 0), staged(11, 7, 0), title_written, staged(12, 9, 0)];
+        let mut slot_gen = vec![0u64; before.len()];
+        let mut slot_records: Vec<Option<[u64; 4]>> = vec![None; before.len()];
+        for (k, record) in before.iter().enumerate() {
+            slot_remember(&mut slot_gen, &mut slot_records, k as u32, Some(record));
+        }
+        assert_eq!(slot_gen[0], u64::from(5u32) << 32 | 10, "staged: generation above, `i` below");
+        assert_eq!(slot_gen[2], 0, "unstaged: no generation key");
+        // A partial fill rewrites slot 1 only (its generation moves); slot
+        // 3's carried words change but its generation key does not.
+        let now = [before[0], staged(11, 8, 0), title_written, staged(12, 9, 1)];
+        let carried: Vec<bool> = now
+            .iter()
+            .enumerate()
+            .map(|(k, record)| slot_carry(&slot_gen, &slot_records, k as u32, Some(record)))
+            .collect();
+        assert_eq!(carried, [true, false, true, true], "only the rewritten slot walks anew");
+        // Generation reuse: another entry at the same generation is not the
+        // record the slot held (the key's low word is the entry index).
+        assert!(!slot_carry(&slot_gen, &slot_records, 0, Some(&staged(99, 5, 0))));
+        // An unstaged slot answers only to its whole 32 bytes.
+        assert!(!slot_carry(
+            &slot_gen,
+            &slot_records,
+            2,
+            Some(&[title_written[0], title_written[1], title_written[2], 11])
+        ));
+        // No title record (past the heap's end) carries nothing.
+        assert!(!slot_carry(&slot_gen, &slot_records, 0, None));
     }
 }
 
