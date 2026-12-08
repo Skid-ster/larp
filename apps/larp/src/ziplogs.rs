@@ -297,14 +297,34 @@ mod profile_redaction_tests {
     }
 }
 
+/// CRC-32 (IEEE 802.3, reflected `0xEDB8_8320`) table, built at compile time:
+/// no dependency and nothing built per archive.
+const CRC32_TABLE: [u32; 256] = crc32_table();
+
+const fn crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+    for &byte in data {
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize];
     }
     !crc
 }
@@ -550,22 +570,84 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
-fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
-    for (dir, prefix) in [
-        (root.join("logs"), "logs"),
-        (bin_dir.join("logs"), "bin/logs"),
-    ] {
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
-                    if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                        add_text_file(entries, format!("{prefix}/{name}"), &p);
-                    }
-                }
+/// Log files one archive keeps. `play.log` and `crashes.log` are always
+/// kept; the caps bound the file count and the source bytes of the rest.
+const MAX_LOG_FILES: usize = 32;
+const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A log to bundle, with the mtime and size that select it.
+struct LogFile {
+    zip_name: String,
+    path: PathBuf,
+    mtime: SystemTime,
+    len: u64,
+    priority: bool,
+}
+
+impl LogFile {
+    /// The log at `path` as `zip_name`, or nothing if it cannot be read.
+    fn at(zip_name: String, path: PathBuf) -> Option<Self> {
+        let meta = fs::metadata(&path).ok()?;
+        Some(Self {
+            priority: is_priority_log_name(&zip_name),
+            zip_name,
+            path,
+            mtime: meta.modified().unwrap_or(UNIX_EPOCH),
+            len: meta.len(),
+        })
+    }
+}
+
+/// The logs a bug report needs most: the main log and the crash log.
+fn is_priority_log_name(zip_name: &str) -> bool {
+    Path::new(zip_name).file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name.eq_ignore_ascii_case("play.log") || name.eq_ignore_ascii_case("crashes.log")
+    })
+}
+
+/// Every `*.log` in `logs/` and `bin/logs/`, under those names in the zip.
+fn collect_logs(root: &Path, bin_dir: &Path) -> Vec<LogFile> {
+    let mut logs = Vec::new();
+    for (dir, prefix) in [(root.join("logs"), "logs"), (bin_dir.join("logs"), "bin/logs")] {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if !path.is_file() || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log")) {
+                continue;
             }
+            let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            logs.extend(LogFile::at(format!("{prefix}/{name}"), path));
         }
     }
+    logs
+}
+
+/// The logs to bundle, newest first: `play.log`/`crashes.log` first and always
+/// kept, then the rest while the file count is under `max_files` and the
+/// source bytes are under `max_bytes`. A priority log can pass the caps; they
+/// bound everything else.
+fn select_logs(mut logs: Vec<LogFile>, max_files: usize, max_bytes: u64) -> Vec<LogFile> {
+    logs.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.mtime.cmp(&a.mtime))
+            .then_with(|| a.zip_name.cmp(&b.zip_name))
+    });
+    let mut kept = Vec::new();
+    let mut bytes = 0u64;
+    for log in logs {
+        if log.priority {
+            bytes = bytes.saturating_add(log.len);
+            kept.push(log);
+        } else if kept.len() < max_files && bytes.saturating_add(log.len) <= max_bytes {
+            bytes += log.len;
+            kept.push(log);
+        }
+    }
+    kept
 }
 
 pub fn run() -> Result<()> {
@@ -573,21 +655,9 @@ pub fn run() -> Result<()> {
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
-    let mut entries = Vec::new();
-    add_logs(&mut entries, root, bin_dir);
-    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
-
-    // 2. options.ini & controls.ini
-    let options = root.join("options.ini");
-    if options.is_file() {
-        add_file("options.ini".to_owned(), &options);
-    }
-    let explicit = std::env::var("LARP_CONTROLS_INI").ok();
-    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
-        add_file("controls.ini".to_owned(), &controls);
-    }
-
-    // 3. data\*\crashes.log & settings.ini
+    // 1. logs: logs\*.log, bin\logs\*.log, and each title's crashes.log.
+    let mut logs = collect_logs(root, bin_dir);
+    let mut data_entries = Vec::new();
     let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
     let env_set = std::env::var_os("LARP_DATA_DIR").is_some_and(|v| !v.is_empty());
     for (prefix, data_dir) in data_dirs(configured, env_set, root) {
@@ -596,16 +666,37 @@ pub fn run() -> Result<()> {
                 let sub = ent.path();
                 if sub.is_dir() {
                     let title_id = sub.file_name().unwrap_or_default().to_string_lossy();
-                    for fname in ["crashes.log", "settings.ini"] {
-                        let p = sub.join(fname);
-                        if p.is_file() {
-                            add_file(format!("{prefix}/{title_id}/{fname}"), &p);
-                        }
+                    let crashes = sub.join("crashes.log");
+                    if crashes.is_file() {
+                        logs.extend(LogFile::at(format!("{prefix}/{title_id}/crashes.log"), crashes));
+                    }
+                    let settings = sub.join("settings.ini");
+                    if settings.is_file() {
+                        add_text_file(&mut data_entries, format!("{prefix}/{title_id}/settings.ini"), &settings);
                     }
                 }
             }
         }
     }
+
+    let mut entries = Vec::new();
+    for log in select_logs(logs, MAX_LOG_FILES, MAX_LOG_BYTES) {
+        let LogFile { zip_name, path, .. } = log;
+        add_text_file(&mut entries, zip_name, &path);
+    }
+
+    // 2. options.ini & controls.ini
+    let options = root.join("options.ini");
+    if options.is_file() {
+        add_text_file(&mut entries, "options.ini".to_owned(), &options);
+    }
+    let explicit = std::env::var("LARP_CONTROLS_INI").ok();
+    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
+        add_text_file(&mut entries, "controls.ini".to_owned(), &controls);
+    }
+
+    // 3. data\*\settings.ini (each title's crashes.log joined the logs above)
+    entries.extend(data_entries);
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -875,14 +966,20 @@ mod encoding_tests {
             std::fs::create_dir_all(dir.join("logs")).unwrap();
             std::fs::write(dir.join("logs/play.log"), data).unwrap();
         }
-        let mut entries = Vec::new();
-        super::add_logs(&mut entries, &root, &bin);
+        let mut logs = super::collect_logs(&root, &bin);
+        logs.sort_by(|a, b| a.zip_name.cmp(&b.zip_name));
+        let kept = super::select_logs(logs, 32, u64::MAX);
+        let mut entries: Vec<(String, String)> = kept
+            .iter()
+            .map(|log| (log.zip_name.clone(), std::fs::read_to_string(&log.path).unwrap()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             entries,
             [
-                ("logs/play.log".into(), b"root".to_vec()),
-                ("bin/logs/play.log".into(), b"bin".to_vec()),
+                ("bin/logs/play.log".to_owned(), "bin".to_owned()),
+                ("logs/play.log".to_owned(), "root".to_owned()),
             ]
         );
     }
@@ -999,5 +1096,86 @@ mod place_tests {
         // The launchers point the variable beside larp: one folder, once.
         assert_eq!(data_dirs(Some(root.join("data")), false, root), vec![("data", root.join("data"))]);
         assert_eq!(data_dirs(None, false, root), vec![("data", root.join("data"))]);
+    }
+}
+
+#[cfg(test)]
+mod ziplogs_tests {
+    use super::{CRC32_TABLE, LogFile, crc32, is_priority_log_name, select_logs};
+    use std::path::PathBuf;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn log(zip_name: &str, mtime_secs: u64, len: u64) -> LogFile {
+        LogFile {
+            zip_name: zip_name.to_owned(),
+            path: PathBuf::from(zip_name),
+            mtime: UNIX_EPOCH + Duration::from_secs(mtime_secs),
+            len,
+            priority: is_priority_log_name(zip_name),
+        }
+    }
+
+    fn names(kept: &[LogFile]) -> Vec<&str> {
+        kept.iter().map(|l| l.zip_name.as_str()).collect()
+    }
+
+    /// Logs are kept newest first.
+    #[test]
+    fn logs_are_selected_newest_first() {
+        let logs = vec![
+            log("logs/a.log", 10, 1),
+            log("logs/b.log", 30, 1),
+            log("logs/c.log", 20, 1),
+        ];
+        assert_eq!(names(&select_logs(logs, 10, u64::MAX)), ["logs/b.log", "logs/c.log", "logs/a.log"]);
+    }
+
+    /// play.log and crashes.log are kept before everything else and are never
+    /// dropped by the caps; the rest is dropped from the oldest when either
+    /// cap is reached.
+    #[test]
+    fn play_and_crashes_are_kept_first_and_the_caps_drop_the_oldest() {
+        let logs = vec![
+            log("logs/old.log", 10, 60),
+            log("logs/new.log", 30, 60),
+            log("logs/mid.log", 20, 60),
+        ];
+        let kept = select_logs(logs, 10, 130);
+        assert_eq!(names(&kept), ["logs/new.log", "logs/mid.log"]);
+
+        let logs = vec![
+            log("logs/old.log", 10, 60),
+            log("logs/new.log", 30, 60),
+            log("logs/mid.log", 20, 60),
+        ];
+        assert_eq!(names(&select_logs(logs, 2, u64::MAX)), ["logs/new.log", "logs/mid.log"]);
+
+        let logs = vec![
+            log("logs/other.log", 300, 100),
+            log("logs/play.log", 200, 100),
+            log("data/7952987A/crashes.log", 100, 100),
+        ];
+        let kept = select_logs(logs, 1, 50);
+        assert_eq!(names(&kept), ["logs/play.log", "data/7952987A/crashes.log"]);
+    }
+
+    /// The standard CRC-32 known answers, from the table and from bytes.
+    #[test]
+    fn crc32_matches_the_standard_known_answers() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b"hello"), 0x3610_A686);
+        assert_eq!(
+            crc32(b"The quick brown fox jumps over the lazy dog"),
+            0x414F_A339
+        );
+    }
+
+    #[test]
+    fn the_crc_table_holds_the_standard_reflected_polynomial_entries() {
+        assert_eq!(CRC32_TABLE[0], 0);
+        assert_eq!(CRC32_TABLE[1], 0x7707_3096);
+        assert_eq!(CRC32_TABLE[2], 0xEE0E_612C);
+        assert_eq!(CRC32_TABLE[255], 0x2D02_EF8D);
     }
 }
