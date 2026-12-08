@@ -381,8 +381,47 @@ fn truncated_marker() -> String {
     )
 }
 
-/// The last `max_bytes` of the log at `path`, and whether it was cut: reads
-/// the whole file when it fits, otherwise seeks to `len - max_bytes` first.
+/// The encodings a log can start with, as [`read_log_tail`] must repair a
+/// tail cut out of the middle of the file for [`decode_text`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl TextEncoding {
+    /// The encoding a file starts with, from its first up to three bytes.
+    fn of(head: &[u8]) -> Self {
+        match head {
+            [0xFF, 0xFE, ..] => Self::Utf16Le,
+            [0xFE, 0xFF, ..] => Self::Utf16Be,
+            [0xEF, 0xBB, 0xBF, ..] => Self::Utf8Bom,
+            _ => Self::Utf8,
+        }
+    }
+
+    /// The byte order mark [`decode_text`] recognises this encoding by.
+    fn bom(self) -> &'static [u8] {
+        match self {
+            Self::Utf16Le => &[0xFF, 0xFE],
+            Self::Utf16Be => &[0xFE, 0xFF],
+            Self::Utf8Bom => &[0xEF, 0xBB, 0xBF],
+            Self::Utf8 => &[],
+        }
+    }
+
+    fn is_utf16(self) -> bool {
+        matches!(self, Self::Utf16Le | Self::Utf16Be)
+    }
+}
+
+/// The last `max_bytes` of the log at `path` prepared for [`decode_text`],
+/// and whether it was cut: reads the whole file when it fits, otherwise
+/// seeks first. A cut UTF-16 log keeps its byte order mark, on a code-unit
+/// boundary, so its tail does not decode to NUL-interleaved text; a cut
+/// UTF-8 log starts after its first line break, dropping a partial line.
 fn read_log_tail(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
     let mut file = fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -391,23 +430,55 @@ fn read_log_tail(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
         file.read_to_end(&mut bytes)?;
         return Ok((bytes, false));
     }
-    file.seek(SeekFrom::Start(len - max_bytes))?;
+    let mut head = Vec::with_capacity(3);
+    (&mut file).take(3).read_to_end(&mut head)?;
+    let encoding = TextEncoding::of(&head);
+    let mut offset = len - max_bytes;
+    if encoding.is_utf16() {
+        // A UTF-16 code unit is two bytes: start the tail on one so the byte
+        // order mark prepended below decodes it. At most one byte is lost.
+        offset += offset % 2;
+    }
+    file.seek(SeekFrom::Start(offset))?;
     let mut tail = Vec::new();
-    (&mut file).take(max_bytes).read_to_end(&mut tail)?;
+    (&mut file).take(len - offset).read_to_end(&mut tail)?;
+    if encoding.is_utf16() {
+        let mut with_bom = encoding.bom().to_vec();
+        with_bom.extend_from_slice(&tail);
+        return Ok((with_bom, true));
+    }
+    // Drop the first, partial line. A tail that is one long line has no line
+    // after that break to keep: keep it whole rather than bundle nothing.
+    if let Some(break_at) = tail.iter().position(|&byte| byte == b'\n') {
+        if break_at + 1 < tail.len() {
+            tail.drain(..=break_at);
+        }
+    }
     Ok((tail, true))
 }
 
 /// Adds a priority log to `entries`, decoded and redacted like any text
-/// entry but read tail-bounded ([`read_log_tail`], [`PRIORITY_MAX_BYTES`]):
-/// a truncated one is marked first. A file that cannot be read is left out.
-fn add_priority_log(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
-    if let Ok((bytes, truncated)) = read_log_tail(path, PRIORITY_MAX_BYTES) {
+/// entry but read tail-bounded ([`read_log_tail`], `max_bytes`): a truncated
+/// one is marked first. A file that cannot be read is left out. The limit is
+/// a parameter so tests can cut a small log.
+fn add_priority_log_with(
+    entries: &mut Vec<(String, Vec<u8>)>,
+    zip_name: String,
+    path: &Path,
+    max_bytes: u64,
+) {
+    if let Ok((bytes, truncated)) = read_log_tail(path, max_bytes) {
         let mut clean = redact(&decode_text(&bytes), own_profile());
         if truncated {
             clean.insert_str(0, &truncated_marker());
         }
         entries.push((zip_name, clean.into_bytes()));
     }
+}
+
+/// [`add_priority_log_with`] at the real priority limit.
+fn add_priority_log(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
+    add_priority_log_with(entries, zip_name, path, PRIORITY_MAX_BYTES);
 }
 
 /// Chooses a fresh archive name without replacing an earlier diagnostic bundle.
@@ -1093,7 +1164,7 @@ mod encoding_tests {
 
 #[cfg(test)]
 mod priority_read_tests {
-    use super::{PRIORITY_MAX_BYTES, add_priority_log, truncated_marker};
+    use super::{PRIORITY_MAX_BYTES, add_priority_log, add_priority_log_with, truncated_marker};
     use std::io::Write;
     use std::path::PathBuf;
 
@@ -1165,6 +1236,92 @@ mod priority_read_tests {
             "{:?}",
             &got[got.len() - 64..]
         );
+    }
+
+    /// A UTF-16 LE priority log cut mid-file keeps its byte order mark and
+    /// starts on a code-unit boundary: the tail decodes to text, not NUL
+    /// between every character, so the profile path in it is still redacted.
+    #[test]
+    fn an_oversized_utf16le_tail_keeps_its_bom_and_redaction() {
+        // Odd on purpose: the tail must round up to an even file offset.
+        const LIMIT: u64 = 511;
+        let mut text = String::from("HEAD-ONLY line that must not survive\r\n");
+        text.push_str(&"x".repeat(600));
+        text.push_str("\r\nTAIL-CONTENT C:\\Users\\Example Name\\crash.dmp\r\n");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let dir = scratch("priority-utf16le");
+        let path = dir.join("play.log");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut entries = Vec::new();
+        add_priority_log_with(&mut entries, "logs/play.log".to_owned(), &path, LIMIT);
+        let (tail, cut) = super::read_log_tail(&path, LIMIT).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(cut);
+        assert_eq!(&tail[..2], [0xFF, 0xFE], "the byte order mark is kept");
+        assert!(
+            super::decode_text(&tail[2..]).contains('\0'),
+            "without the mark the same tail would be NUL-interleaved"
+        );
+        assert_eq!(entries.len(), 1);
+        let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
+        assert!(got.starts_with(&truncated_marker()), "{got}");
+        assert!(!got.contains("HEAD-ONLY"), "the head is not bundled");
+        assert!(got.contains("TAIL-CONTENT"), "the tail is bundled");
+        assert!(got.contains("C:\\Users\\<user>\\crash.dmp"), "{got}");
+        assert!(
+            !got[truncated_marker().len()..].contains('\0'),
+            "no NUL-interleaved UTF-16 garbage: {got}"
+        );
+    }
+
+    /// The same for a UTF-16 BE log.
+    #[test]
+    fn an_oversized_utf16be_tail_keeps_its_bom_and_redaction() {
+        const LIMIT: u64 = 512;
+        let mut text = String::from("HEAD-ONLY line that must not survive\r\n");
+        text.push_str(&"x".repeat(600));
+        text.push_str("\r\nTAIL-CONTENT C:\\Users\\Example Name\\crash.dmp\r\n");
+        let mut bytes = vec![0xFE, 0xFF];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        let dir = scratch("priority-utf16be");
+        let path = dir.join("play.log");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut entries = Vec::new();
+        add_priority_log_with(&mut entries, "logs/play.log".to_owned(), &path, LIMIT);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1);
+        let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
+        assert!(got.starts_with(&truncated_marker()), "{got}");
+        assert!(!got.contains("HEAD-ONLY"), "the head is not bundled");
+        assert!(got.contains("TAIL-CONTENT"), "the tail is bundled");
+        assert!(got.contains("C:\\Users\\<user>\\crash.dmp"), "{got}");
+        assert!(
+            !got[truncated_marker().len()..].contains('\0'),
+            "no NUL-interleaved UTF-16 garbage: {got}"
+        );
+    }
+
+    /// A cut UTF-8 log starts after the first line break in the tail, so the
+    /// entry does not begin with half a line.
+    #[test]
+    fn a_utf8_tail_starts_at_a_line_boundary() {
+        const LIMIT: u64 = 100;
+        let text: String = (0..100).map(|i| format!("line-{i:03}\n")).collect();
+        assert_eq!(text.len(), 900);
+        let dir = scratch("priority-utf8-lines");
+        let path = dir.join("play.log");
+        std::fs::write(&path, &text).unwrap();
+        let mut entries = Vec::new();
+        add_priority_log_with(&mut entries, "logs/play.log".to_owned(), &path, LIMIT);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1);
+        let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
+        assert!(got.starts_with(&truncated_marker()), "{got}");
+        let body = &got[truncated_marker().len()..];
+        // The 100-byte tail starts at byte 800, 8 bytes into line 88.
+        assert!(body.starts_with("line-089\n"), "{body:?}");
+        assert!(body.ends_with("line-099\n"), "{body:?}");
     }
 }
 
