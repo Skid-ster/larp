@@ -114,6 +114,25 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         interval,
     )
 }
+
+/// Final spin-wait tail for sub-millisecond frame pacing, avoiding coarse
+/// `std::thread::sleep` quantum overshoots near frame tick edges.
+const PACE_SPIN_TAIL: Duration = Duration::from_micros(1_500);
+
+fn sleep_precise(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + dur;
+    if let Some(coarse) = dur.checked_sub(PACE_SPIN_TAIL)
+        && !coarse.is_zero()
+    {
+        std::thread::sleep(coarse);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -151,7 +170,15 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        #[cfg(feature = "diagnostics")]
+        let pace_deadline = Instant::now() + wait;
+        sleep_precise(wait);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::pace_late(
+            Instant::now()
+                .saturating_duration_since(pace_deadline)
+                .as_micros() as u64,
+        );
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -202,4 +229,21 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_precise_handles_zero_and_hits_short_deadline() {
+        let t0 = Instant::now();
+        sleep_precise(Duration::ZERO);
+        assert!(t0.elapsed() < Duration::from_millis(5));
+
+        let target = Duration::from_millis(4);
+        let t1 = Instant::now();
+        sleep_precise(target);
+        assert!(t1.elapsed() >= target);
+    }
 }

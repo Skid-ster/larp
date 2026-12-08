@@ -65,6 +65,10 @@ pub(crate) enum C {
     /// over all its threads.
     PaceWaits,
     PaceUs,
+    /// Blocking frame waits (`frame::wait`) returning past their tick
+    /// deadline: microseconds late, summed; the p99 is reported from the
+    /// samples [`pace_late`] keeps.
+    PaceLate,
     /// After a present: until the title's first list call and until its
     /// first submission; and from its last submission to its next present.
     UntilRecordUs,
@@ -145,6 +149,29 @@ pub(crate) fn add(c: C, n: u64) {
 /// Counter `c` since the last [`log`] took it (for the profiler's plots).
 pub(crate) fn count(c: C) -> u64 {
     COUNT[c as usize].load(Relaxed)
+}
+
+/// Late blocking frame waits since the last line: each wait's overshoot
+/// past its deadline, microseconds, for the p99 in [`log`]. Bounded until
+/// a line takes them; past the cap the first samples stand for the rest.
+static PACE_LATE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+const PACE_LATE_CAP: usize = 8192;
+
+/// One blocking frame wait returned `us` microseconds past its deadline.
+pub(crate) fn pace_late(us: u64) {
+    add(C::PaceLate, us);
+    let mut late = PACE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    if late.len() < PACE_LATE_CAP {
+        late.push(us.min(u64::from(u32::MAX)) as u32);
+    }
+}
+
+fn pace_late_p99_us(samples: &mut Vec<u32>) -> u64 {
+    if samples.is_empty() {
+        return 0;
+    }
+    samples.sort_unstable();
+    u64::from(samples[((samples.len() - 1) as f64 * 0.99) as usize])
 }
 
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
@@ -1156,13 +1183,17 @@ pub(crate) fn log(frames: f64) {
         c[C::Fallbacks as usize],
         c[C::GuardFaults as usize],
     );
+    let pace_late_p99_ms = pace_late_p99_us(
+        &mut std::mem::take(&mut *PACE_LATE.lock().unwrap_or_else(|e| e.into_inner())),
+    ) as f64
+        / 1e3;
     tracing::debug!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} runs asked, {:.0} \
          refused, {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
          {:.1} submissions, snapshots {:.1} ms, {:.1} MB compared back; sparse reads {:.1} ms; \
          guards {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \
-         sleeping {:.1} ms (all threads); ranges of shaders that cannot store to buffers: \
+         sleeping {:.1} ms (all threads), pace late p99 {:.3} ms; ranges of shaders that cannot store to buffers: \
          {:.0} steps {:.1} MB left out",
         c[C::RecordCalls as usize],
         c[C::RecordNs as usize] / 1e6,
@@ -1180,6 +1211,7 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::WholeBytes as usize]),
         c[C::PaceWaits as usize],
         ms(c[C::PaceUs as usize]),
+        pace_late_p99_ms,
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
