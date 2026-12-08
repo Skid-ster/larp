@@ -326,6 +326,8 @@ fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
 
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
+    // `open` runs at the start of `run` and `translate`, which stop on its
+    // error; no program is translated before it.
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 

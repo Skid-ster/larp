@@ -302,6 +302,9 @@ pub fn not_reserved(len: usize) {
     );
 }
 
+/// The title's places, set by [`install`] from the front end before the title
+/// runs (`stream_pager` in `apps/larp` installs it, and the title's pager init
+/// then calls [`open`]): no pager entry point runs before it.
 fn title() -> &'static Title {
     TITLE.get().expect("the allocator is installed before the title runs")
 }
@@ -702,17 +705,8 @@ impl State {
     /// page if one has them; a new page adds 64 KiB to the title's count,
     /// unless it stands at the budget.
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
-        if n <= 15 {
-            let found = (n as usize..=16)
-                .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
-                .min();
-            if let Some(page) = found {
-                let mut s = self.small[&page];
-                let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
-                s.used |= (((1u32 << n) - 1) as u16) << slot;
-                self.set_small(page, s);
-                return Some(self.address(page) + slot as usize * SLOT);
-            }
+        if let Some((page, slot)) = self.small_slots(n, gpu) {
+            return Some(self.address(page) + slot as usize * SLOT);
         }
         let asked = u64::from(n) * SLOT as u64;
         if t.used() == t.budget() {
@@ -734,6 +728,42 @@ impl State {
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
+    }
+
+    /// `n` slots (1 to 15) from an existing small page of the class, if one
+    /// has them: its page and the first run that fits. A page the runs index
+    /// names whose bitmap has no such run is reindexed from the bitmap (said)
+    /// and not used, and one it names that is not held any more is dropped
+    /// from it (said): the caller takes a new page instead of panicking.
+    fn small_slots(&mut self, n: u32, gpu: bool) -> Option<(u32, u32)> {
+        if n > 15 {
+            return None;
+        }
+        let class = usize::from(gpu);
+        let (page, run) = (n as usize..=16)
+            .filter_map(|run| self.runs[class][run].first().copied().map(|page| (page, run)))
+            .min_by_key(|&(page, _)| page)?;
+        let Some(mut s) = self.small.get(&page).copied() else {
+            self.runs[class][run].remove(&page);
+            tracing::warn!(
+                "streamed memory: a small page is indexed but not held (page {page}); it is dropped from the \
+                 index and a new page is taken"
+            );
+            return None;
+        };
+        let Some(slot) = first_fit(s.used, n) else {
+            tracing::warn!(
+                "streamed memory: a small page indexed with room for {n} slots has none free (page {page}, used \
+                 {:#06x}); its index is rebuilt from the bitmap and a new page is taken",
+                s.used
+            );
+            self.runs[class][run].remove(&page);
+            self.set_small(page, s);
+            return None;
+        };
+        s.used |= (((1u32 << n) - 1) as u16) << slot;
+        self.set_small(page, s);
+        Some((page, slot))
     }
 
     /// Gives back `n` slots from `address` (the title's
@@ -1283,6 +1313,25 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn a_stale_small_page_index_declines_instead_of_panicking() {
+        // The runs index names a page whose bitmap has no run of 4: the fit
+        // declines (the caller takes a new page) and the index is rebuilt.
+        let mut st = State::new(0, 1);
+        st.small.insert(0, Small { gpu: false, used: 0b1111_1111_1111_1000 });
+        st.runs[0][4].insert(0);
+        assert_eq!(st.small_slots(4, false), None);
+        assert!(!st.runs[0][4].contains(&0));
+        assert!(st.runs[0][3].contains(&0));
+
+        // The runs index names a page that is not a small page any more: it
+        // declines and the page is dropped from the index.
+        let mut st = State::new(0, 1);
+        st.runs[0][4].insert(7);
+        assert_eq!(st.small_slots(4, false), None);
+        assert!(!st.runs[0][4].contains(&7));
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

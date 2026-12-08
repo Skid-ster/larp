@@ -186,6 +186,8 @@ impl Staging {
     /// A piece of `piece` bytes (on 16) from the current arena, which has
     /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
+        // `cut` and `cut_with` make an arena with room the current one before
+        // calling this, and `trim` never drops the current arena: it is set.
         let i = self.current.expect("an arena with room is current");
         let a = self.arenas[i].as_mut().unwrap();
         let at = a.used;
