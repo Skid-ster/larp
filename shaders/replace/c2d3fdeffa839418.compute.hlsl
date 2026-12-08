@@ -1902,7 +1902,7 @@ void comp_main()
                         precise float _877 = 1.5f * _875;
                         _884 = (_542 && (_544 && (sqrt(_874) > _877))) ? 4294967295u : 0u;
                     }
-                    bool _889 = countbits(WaveActiveBallot(4294967295u == _884).x) > 16u;
+                    bool _889 = WaveActiveCountBits(4294967295u == _884) > 16u;
                     _892 = uint(_889);
                     _893 = _889 ? 1u : 2u;
                 }
@@ -3693,7 +3693,7 @@ void comp_main()
                 uint _15435;
                 bool _66742;
                 bool _69630;
-                if (countbits(WaveActiveBallot((0.0f == _3120) ? (!(0.0f >= _3125)) : true).x) != 0u)
+                if (WaveActiveAnyTrue((0.0f == _3120) ? (!(0.0f >= _3125)) : true))
                 {
                     precise float _3142 = _2262 * asfloat(_3078);
                     bool _3145 = 0.0f < _3120;
@@ -6991,7 +6991,7 @@ void comp_main()
                         uint _29988;
                         bool _66779;
                         bool _69646;
-                        if (countbits(WaveActiveBallot(_223 ? (_15448 ? false : _17872) : (_15448 ? false : (_15531 && _17872))).x) != 0u)
+                        if (WaveActiveAnyTrue(_223 ? (_15448 ? false : _17872) : (_15448 ? false : (_15531 && _17872))))
                         {
                             precise float _17882 = _16949 * asfloat(_17859);
                             bool _17884 = 0.0f < _17862;
@@ -8367,7 +8367,7 @@ void comp_main()
                             float _29990 = asfloat(_29984);
                             precise float _29991 = _15463 * _29990;
                             uint _29997 = _29989 ? asuint(((_15463 == 0.0f) || (_29990 == 0.0f)) ? 0.0f : _29991) : _29981;
-                            _68318 = _29989 ? uint(_15531 ? false : (uint(countbits(WaveActiveBallot(_15531 ? false : (asfloat(_29983) > asfloat(_29989 ? asuint((((1028443341u | _29997) & 2147483647u) == 0u) ? asfloat(1028443341u & _29997) : max(0.0500000007450580596923828125f, asfloat(_29997))) : _29981))).x) != 0u) != 0u)) : _15538;
+                            _68318 = _29989 ? uint(_15531 ? false : (uint(WaveActiveAnyTrue(_15531 ? false : (asfloat(_29983) > asfloat(_29989 ? asuint((((1028443341u | _29997) & 2147483647u) == 0u) ? asfloat(1028443341u & _29997) : max(0.0500000007450580596923828125f, asfloat(_29997))) : _29981)))) != 0u)) : _15538;
                             _68319 = _29982;
                             _68320 = _29985;
                             _68321 = _29986;
@@ -9256,7 +9256,7 @@ void comp_main()
                         uint _32058;
                         uint _32059;
                         uint _32060;
-                        if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_32037)) == _32043)).x) != 0u)
+                        if (WaveActiveAnyTrue(!(asfloat(WaveReadLaneFirst(_32037)) == _32043)))
                         {
                             _32058 = 0u;
                             _32059 = 0u;
@@ -9276,9 +9276,9 @@ void comp_main()
                         {
                             bool _32086 = !(!(0.0f <= _15464));
                             uint _68295;
-                            if (countbits(WaveActiveBallot(_32086).x) != 0u)
+                            if (WaveActiveAnyTrue(_32086))
                             {
-                                _68295 = (((countbits(WaveActiveBallot(_15438 ? false : _32086).x) != 0u) ? 0u : 1u) != 0u) ? 16u : 0u;
+                                _68295 = (((WaveActiveAnyTrue(_15438 ? false : _32086)) ? 0u : 1u) != 0u) ? 16u : 0u;
                             }
                             else
                             {
@@ -9506,7 +9506,7 @@ void comp_main()
                         precise float _32533 = 1.5f * _32531;
                         _32538 = (_32216 && (_32218 && (sqrt(_32530) > _32533))) ? 4294967295u : 0u;
                     }
-                    bool _32543 = countbits(WaveActiveBallot(4294967295u == _32538).x) > 16u;
+                    bool _32543 = WaveActiveCountBits(4294967295u == _32538) > 16u;
                     _32546 = uint(_32543);
                     _32547 = _32543 ? 1u : 2u;
                 }
@@ -11227,7 +11227,7 @@ void comp_main()
                 uint _46785;
                 bool _66813;
                 bool _69666;
-                if (countbits(WaveActiveBallot((0.0f == _34656) ? (!(0.0f >= _34661)) : true).x) != 0u)
+                if (WaveActiveAnyTrue((0.0f == _34656) ? (!(0.0f >= _34661)) : true))
                 {
                     precise float _34679 = _33834 * asfloat(_34617);
                     bool _34681 = 0.0f < _34656;
@@ -14369,7 +14369,7 @@ void comp_main()
                         uint _61143;
                         bool _66855;
                         bool _69682;
-                        if (countbits(WaveActiveBallot(_223 ? (_46798 ? false : _49222) : (_46798 ? false : (_46877 && _49222))).x) != 0u)
+                        if (WaveActiveAnyTrue(_223 ? (_46798 ? false : _49222) : (_46798 ? false : (_46877 && _49222))))
                         {
                             precise float _49232 = _48294 * asfloat(_49208);
                             bool _49234 = 0.0f < _49212;
@@ -15635,7 +15635,7 @@ void comp_main()
                             float _61145 = asfloat(_61143);
                             precise float _61146 = _46813 * _61145;
                             uint _61152 = _61144 ? asuint(((_46813 == 0.0f) || (_61145 == 0.0f)) ? 0.0f : _61146) : _61139;
-                            _67245 = _61144 ? uint(_46877 ? false : (uint(countbits(WaveActiveBallot(_46877 ? false : (asfloat(_61142) > asfloat(_61144 ? asuint((((1028443341u | _61152) & 2147483647u) == 0u) ? asfloat(1028443341u & _61152) : max(0.0500000007450580596923828125f, asfloat(_61152))) : _61140))).x) != 0u) != 0u)) : _46884;
+                            _67245 = _61144 ? uint(_46877 ? false : (uint(WaveActiveAnyTrue(_46877 ? false : (asfloat(_61142) > asfloat(_61144 ? asuint((((1028443341u | _61152) & 2147483647u) == 0u) ? asfloat(1028443341u & _61152) : max(0.0500000007450580596923828125f, asfloat(_61152))) : _61140)))) != 0u)) : _46884;
                             _67246 = _61141;
                             _69734 = true;
                         }
@@ -16458,7 +16458,7 @@ void comp_main()
                         uint _63182;
                         uint _63183;
                         uint _63184;
-                        if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_63161)) == _63167)).x) != 0u)
+                        if (WaveActiveAnyTrue(!(asfloat(WaveReadLaneFirst(_63161)) == _63167)))
                         {
                             _63182 = 0u;
                             _63183 = 0u;
@@ -16478,9 +16478,9 @@ void comp_main()
                         {
                             bool _63210 = !(!(0.0f <= _46814));
                             uint _67231;
-                            if (countbits(WaveActiveBallot(_63210).x) != 0u)
+                            if (WaveActiveAnyTrue(_63210))
                             {
-                                _67231 = (((countbits(WaveActiveBallot(_46788 ? false : _63210).x) != 0u) ? 0u : 1u) != 0u) ? 16u : 0u;
+                                _67231 = (((WaveActiveAnyTrue(_46788 ? false : _63210)) ? 0u : 1u) != 0u) ? 16u : 0u;
                             }
                             else
                             {

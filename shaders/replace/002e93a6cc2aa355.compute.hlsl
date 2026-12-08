@@ -4264,22 +4264,22 @@ void comp_main()
         }
         uint _17487 = uint(asfloat(_17481));
         uint _17513;
-        if (countbits(WaveActiveBallot(!(WaveReadLaneFirst(_17485) == _17485)).x) != 0u)
+        if (WaveActiveAnyTrue(!(WaveReadLaneFirst(_17485) == _17485)))
         {
             _17513 = 0u;
         }
         else
         {
-            _17513 = ((_17487 == _17485) && (((countbits(WaveActiveBallot(!(WaveReadLaneFirst(_17487) == _17487)).x) != 0u) ? 0u : 1u) != 0u)) ? 4294967295u : 0u;
+            _17513 = ((_17487 == _17485) && (((WaveActiveAnyTrue(!(WaveReadLaneFirst(_17487) == _17487))) ? 0u : 1u) != 0u)) ? 4294967295u : 0u;
         }
         uint _17539;
-        if (countbits(WaveActiveBallot(!(WaveReadLaneFirst(_17483) == _17483)).x) != 0u)
+        if (WaveActiveAnyTrue(!(WaveReadLaneFirst(_17483) == _17483)))
         {
             _17539 = 0u;
         }
         else
         {
-            _17539 = ((_17480 == _17483) && (((countbits(WaveActiveBallot(!(WaveReadLaneFirst(_17480) == _17480)).x) != 0u) ? 0u : 1u) != 0u)) ? 4294967295u : 0u;
+            _17539 = ((_17480 == _17483) && (((WaveActiveAnyTrue(!(WaveReadLaneFirst(_17480) == _17480))) ? 0u : 1u) != 0u)) ? 4294967295u : 0u;
         }
         uint _17546 = WaveActiveMin((_17483 < _17480) ? _17483 : _17480);
         float _17548 = WaveActiveSum(asfloat(_17484));

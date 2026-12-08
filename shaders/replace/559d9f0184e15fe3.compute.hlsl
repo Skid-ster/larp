@@ -1682,7 +1682,7 @@ void comp_main()
             uint _6462;
             uint _6463;
             uint _6464;
-            if (countbits(WaveActiveBallot(!_1917).x) != 0u)
+            if (WaveActiveAnyTrue(!_1917))
             {
                 uint _1925 = _233 + 496u;
                 uint _1932 = min(asuint(asfloat(_47.Load<uint>((_133 >> 2u) * 4 + 0))), NULL_SLOT);
@@ -1921,14 +1921,14 @@ void comp_main()
     precise float _5286 = _5285 + 0.5f;
     uint _5290 = uint(_5286);
     uint _5309;
-    if (countbits(WaveActiveBallot(!(WaveReadLaneFirst(_5290) == _5290)).x) != 0u)
+    if (WaveActiveAnyTrue(!(WaveReadLaneFirst(_5290) == _5290)))
     {
         _5309 = 0u;
     }
     else
     {
         uint _6461;
-        if (countbits(WaveActiveBallot(!(asfloat(WaveReadLaneFirst(_5277)) == _5276)).x) != 0u)
+        if (WaveActiveAnyTrue(!(asfloat(WaveReadLaneFirst(_5277)) == _5276)))
         {
             _6461 = 0u;
         }

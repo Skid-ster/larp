@@ -2845,7 +2845,7 @@ void comp_main()
             _3108 = 0u;
         }
         uint _3106 = _3105 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _3108).x) != 0u) && (_3106 < 4096u))
+        if ((WaveActiveAnyTrue(0u != _3108)) && (_3106 < 4096u))
         {
             _3105 = _3106;
             _3107 = _3108;

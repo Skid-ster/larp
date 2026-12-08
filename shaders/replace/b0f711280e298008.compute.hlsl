@@ -286,7 +286,7 @@ void comp_main()
         bool _538 = 4294967295u == _537;
         uint _15517;
         bool _16414;
-        if (countbits(WaveActiveBallot(!_538).x) != 0u)
+        if (WaveActiveAnyTrue(!_538))
         {
             float4 _557 = heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_87 + 960u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_305, _302), 0u));
             float _559 = _557.w;
@@ -667,7 +667,7 @@ void comp_main()
                     float4 _791 = heap_Buffer_float4(_785).Load(min(_778, 134217727u));
                     float4 _796 = heap_Buffer_float4(_785).Load(min((1u | _778), 134217727u));
                     _810 = (_791.x < _770) && ((_791.y < _768) && ((_723 > _791.z) && ((_796.x > _767) && ((_796.y > _766) && (_722 < _796.z)))));
-                    _814 = countbits(WaveActiveBallot(_810).x) != 0u;
+                    _814 = WaveActiveAnyTrue(_810);
                     _816 = WaveActiveBallot(true).x;
                     if (_814)
                     {

@@ -11818,7 +11818,7 @@ void comp_main()
             _37530 = 0u;
         }
         uint _37528 = _37527 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _37530).x) != 0u) && (_37528 < 4096u))
+        if ((WaveActiveAnyTrue(0u != _37530)) && (_37528 < 4096u))
         {
             _37527 = _37528;
             _37529 = _37530;
@@ -11863,7 +11863,7 @@ void comp_main()
             _37591 = 0u;
         }
         uint _37589 = _37588 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _37591).x) != 0u) && (_37589 < 4096u))
+        if ((WaveActiveAnyTrue(0u != _37591)) && (_37589 < 4096u))
         {
             _37588 = _37589;
             _37590 = _37591;
