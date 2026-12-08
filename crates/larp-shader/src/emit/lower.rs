@@ -12077,14 +12077,15 @@ impl<'a> Lower<'a> {
             }
             "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let p = match name {
-                    "v_max_i32" => pred::SGT,
-                    "v_min_i32" => pred::SLT,
-                    "v_max_u32" => pred::IUGT,
-                    _ => pred::IULT,
+                // DXIL's IMax, IMin, UMax, UMin.
+                let op = match name {
+                    "v_max_i32" => 37,
+                    "v_min_i32" => 38,
+                    "v_max_u32" => 39,
+                    _ => 40,
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                self.s.m.select(c, t, a, b)
+                self.s
+                    .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, op, &[a, b])
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -12144,29 +12145,27 @@ impl<'a> Lower<'a> {
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                // DXIL's IMin and IMax, or UMin and UMax.
+                let (min, max) = if signed { (38, 37) } else { (40, 39) };
+                let pick = |l: &mut Self, op, x, y| {
+                    let i32t = l.s.t.i32;
+                    l.s.op(c, "binary.i32", Attr::ReadNone, i32t, op, &[x, y])
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = pick(self, min, a, b);
+                        pick(self, min, t, d)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = pick(self, max, a, b);
+                        pick(self, max, t, d)
                     }
                     _ => {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
+                        // max(min(a, b), min(max(a, b), d))
+                        let lo = pick(self, min, a, b);
+                        let hi = pick(self, max, a, b);
+                        let t = pick(self, min, hi, d);
+                        pick(self, max, lo, t)
                     }
                 }
             }
@@ -12290,19 +12289,20 @@ impl<'a> Lower<'a> {
                     let low = self.s.m.cmp(c, pred::IULT, lane, k32);
                     self.s.m.select(c, low, z, t)
                 };
-                // A program that declares WaveSize(32) and keeps the console's
-                // lanes (no exchange) runs the lanes 0 to 31: `below` is under
-                // 32, so an all-ones mask counts the lane itself, and the mask,
-                // its compare and its select are left out. With an exchange the
-                // console's wave of 64 spans two host waves, whose upper one is
-                // at console lanes 32 to 63, where the count is 32; without it a
-                // host wave may be one of 64 lanes. Both keep the mask.
-                let lane32 = self.mask_data == MaskData::Console
-                    && self.exchange.is_none()
-                    && self.s.wave_size == Some(32);
+                // An all-ones mask counts the lanes below: the high half's
+                // `below` is the lanes from 32 on, under 32 for every lane of
+                // the console's wave of 64, and the low half's is the lane,
+                // clamped to 32 (a wave of 64 has 32 lanes in each half). The
+                // mask, its shift, its compare and its select are left out.
                 let all_ones = self.s.m.int_k(a) == Some((32, u64::from(u32::MAX)));
-                let n = if lane32 && all_ones {
-                    below
+                let n = if all_ones {
+                    if name == "v_mbcnt_lo_u32_b32" {
+                        let k32 = k(self, 32);
+                        let full = self.s.m.cmp(c, pred::IUGE, below, k32);
+                        self.s.m.select(c, full, k32, below)
+                    } else {
+                        below
+                    }
                 } else {
                     // (1 << below) - 1, all ones from 32 on.
                     let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
@@ -15659,6 +15659,57 @@ mod int_image_load_tests {
         ands
     }
 
+    /// The `icmp` instructions of the emitted function.
+    fn dxil_icmps(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _| {
+            // FUNCTION_BLOCK INST_ICMP: [lhs, rhs, predicate]
+            if blk == Some(12) && code == 28 {
+                n += 1;
+            }
+        });
+        n
+    }
+
+    /// The `select` instructions of the emitted function.
+    fn dxil_selects(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _| {
+            // FUNCTION_BLOCK INST_SELECT: [true, false, condition]
+            if blk == Some(12) && code == 29 {
+                n += 1;
+            }
+        });
+        n
+    }
+
+    /// The integer constants of the emitted module.
+    fn dxil_int_constants(dxil: &[u8]) -> Vec<i64> {
+        let mut ks = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            // CONSTANTS_BLOCK INTEGER: [value], LLVM's signed VBR
+            // (magnitude shifted left, sign in the low bit).
+            if blk == Some(11) && code == 4 && !ops.is_empty() {
+                let v = ops[0] as i64;
+                let k = v >> 1;
+                ks.push(if v & 1 == 1 { -k } else { k });
+            }
+        });
+        ks
+    }
+
+    /// The DXIL binary opcodes (IMax 37, IMin 38, UMax 39, UMin 40) among the
+    /// module's constants: the ones its `dx.op.binary.i32` calls are made with.
+    fn dxil_binary_opcodes(dxil: &[u8]) -> Vec<i64> {
+        let mut ops: Vec<i64> = dxil_int_constants(dxil)
+            .into_iter()
+            .filter(|k| (37..=40).contains(k))
+            .collect();
+        ops.sort_unstable();
+        ops.dedup();
+        ops
+    }
+
     /// A pixel program that writes its lane's own number to its target, as a
     /// console wave of 32 or of 64 lanes: the count of all lanes below this one
     /// in the wave's low half (`lo`), in its high half (`hi`), or in both, which
@@ -15882,12 +15933,19 @@ mod int_image_load_tests {
     /// pair of `v_mbcnt` of an all-ones mask, low half then high) and stores it,
     /// as a console wave of 32 or of 64 lanes in a group of `threads` threads.
     fn emit_mbcnt_cs(wave64: bool, threads: [u32; 3]) -> Vec<u8> {
+        // (v_mbcnt_lo_u32_b32 v6, -1, 0) (v_mbcnt_hi_u32_b32 v6, -1, v6)
+        let mut body = Vec::new();
+        body.extend_from_slice(&vop3(0x365, 6, 193, 128, 128));
+        body.extend_from_slice(&vop3(0x366, 6, 193, 256 + 6, 128));
+        body.push(vop1(0x001, 0, 256 + 6));
+        emit_mbcnt_body_cs(wave64, threads, &body)
+    }
+
+    /// The same program with `body` after the root constants load (v0 stored).
+    fn emit_mbcnt_body_cs(wave64: bool, threads: [u32; 3], body: &[u32]) -> Vec<u8> {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
-        // (v_mbcnt_lo_u32_b32 v6, -1, 0) (v_mbcnt_hi_u32_b32 v6, -1, v6)
-        words.extend_from_slice(&vop3(0x365, 6, 193, 128, 128));
-        words.extend_from_slice(&vop3(0x366, 6, 193, 256 + 6, 128));
-        words.push(vop1(0x001, 0, 256 + 6));
+        words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
         let native = NativeProgram {
@@ -15950,17 +16008,74 @@ mod int_image_load_tests {
 
     #[test]
     fn wave32_compute_lane_number_folds_the_all_ones_mask() {
+        // The harness's own compare and select, without a bit count.
+        let base = emit_mbcnt_body_cs(true, [64, 1, 1], &[vop1(0x001, 0, 256 + 1)]);
+        let (base_icmps, base_selects) = (dxil_icmps(&base), dxil_selects(&base));
         // A program that declares WaveSize(32) and keeps the console's lanes runs
-        // lanes 0 to 31: the all-ones mask counts the lane itself, so the mask,
-        // its compare and its select are left out (no bit count).
-        let names = dxil_names(&emit_mbcnt_cs(false, [32, 1, 1]));
-        assert!(names.iter().any(|n| n == "dx.op.waveGetLaneIndex"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "dx.op.unaryBits.i32"), "{names:?}");
-        // A console wave of 64 lanes runs as one wave of 64 (the count stops at
-        // 32 in its upper half) or as two host waves of 32 that exchange lanes
-        // (the upper one is at console lanes 32 to 63): the mask stays.
-        let names = dxil_names(&emit_mbcnt_cs(true, [64, 1, 1]));
-        assert!(names.iter().any(|n| n == "dx.op.unaryBits.i32"), "{names:?}");
+        // lanes 0 to 31, and a console wave of 64 runs as one wave of 64 or as
+        // two host waves of 32 that exchange lanes: an all-ones mask counts the
+        // lanes below in each. The high half counts the lanes from 32 on, under
+        // 32 in every layout, and the low half the lane clamped to 32
+        // (min(lane, 32)): no bit count, and one compare and one select each.
+        for (wave64, threads) in [(false, [32, 1, 1]), (true, [64, 1, 1])] {
+            let dxil = emit_mbcnt_cs(wave64, threads);
+            let names = dxil_names(&dxil);
+            assert!(names.iter().any(|n| n == "dx.op.waveGetLaneIndex"), "{names:?}");
+            assert!(!names.iter().any(|n| n == "dx.op.unaryBits.i32"), "{names:?}");
+            assert_eq!(
+                dxil_icmps(&dxil),
+                base_icmps + 2,
+                "the low half's min and the high half's max"
+            );
+            assert_eq!(
+                dxil_selects(&dxil),
+                base_selects + 2,
+                "the low half's min and the high half's max"
+            );
+        }
+    }
+
+    #[test]
+    fn int_min_max_and_median_lower_to_native_binary_ops() {
+        // The harness's own compare and select, without a min or max, and the
+        // binary opcodes it already uses (UMin bounds the load's index).
+        let base = emit_image_load_cs(&[vop1(0x001, 0, 256 + 1)]);
+        let (base_icmps, base_selects) = (dxil_icmps(&base), dxil_selects(&base));
+        let base_ops = dxil_binary_opcodes(&base);
+        // The native dx.op.binary.i32 forms, with no compare and select added:
+        // IMax 37, IMin 38, UMax 39, UMin 40, as dxc lowers HLSL max/min.
+        let pairs: [(u8, &str, &[i64]); 4] = [
+            (0x011, "v_min_i32", &[38]),
+            (0x012, "v_max_i32", &[37]),
+            (0x013, "v_min_u32", &[]),
+            (0x014, "v_max_u32", &[39]),
+        ];
+        for (op, name, ops) in pairs {
+            // v_... v0, v1, v2
+            let dxil = emit_image_load_cs(&[vop2(op, 0, 2, 256 + 1)]);
+            let mut new = dxil_binary_opcodes(&dxil);
+            new.retain(|k| !base_ops.contains(k));
+            assert_eq!(new, ops, "{name}");
+            assert_eq!(dxil_icmps(&dxil), base_icmps, "{name}");
+            assert_eq!(dxil_selects(&dxil), base_selects, "{name}");
+        }
+        let triples: [(u16, &str, &[i64]); 6] = [
+            (0x152, "v_min3_i32", &[38]),
+            (0x153, "v_min3_u32", &[]),
+            (0x155, "v_max3_i32", &[37]),
+            (0x156, "v_max3_u32", &[39]),
+            (0x158, "v_med3_i32", &[37, 38]),
+            (0x159, "v_med3_u32", &[39]),
+        ];
+        for (op, name, ops) in triples {
+            // v_... v0, v1, v2, v3
+            let dxil = emit_image_load_cs(&vop3(op, 0, 256 + 1, 256 + 2, 256 + 3));
+            let mut new = dxil_binary_opcodes(&dxil);
+            new.retain(|k| !base_ops.contains(k));
+            assert_eq!(new, ops, "{name}");
+            assert_eq!(dxil_icmps(&dxil), base_icmps, "{name}");
+            assert_eq!(dxil_selects(&dxil), base_selects, "{name}");
+        }
     }
 }
 
