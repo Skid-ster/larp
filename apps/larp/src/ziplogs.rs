@@ -8,26 +8,176 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+/// Redacts the profile roots and the username from `input`.
 fn sanitize_text(input: &str) -> String {
-    let mut out = input.to_owned();
-    if let Ok(user) = std::env::var("USERNAME") {
-        if user.len() >= 2 {
-            out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
-            out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
-            out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
+    let user = std::env::var("USERNAME").ok().filter(|user| !user.is_empty());
+    let userprofile = std::env::var_os("USERPROFILE").map(|value| value.to_string_lossy().into_owned());
+    let home = std::env::var_os("HOME").map(|value| value.to_string_lossy().into_owned());
+    let roots = profile_roots(userprofile.as_deref(), home.as_deref(), user.as_deref());
+    sanitize_with(input, &roots, user.as_deref())
+}
+
+/// The profile roots whose paths are stripped from logs: `USERPROFILE`,
+/// `HOME`, and the Wine (`Z:\home\<user>`) and Unix (`/home/<user>`) homes.
+/// Trailing separators are dropped and the same path in any case or separator
+/// is kept once.
+fn profile_roots(userprofile: Option<&str>, home: Option<&str>, user: Option<&str>) -> Vec<String> {
+    fn push(roots: &mut Vec<String>, value: &str) {
+        let value = value.trim_end_matches(['\\', '/']);
+        if value.is_empty() || roots.iter().any(|root| same_path(root, value)) {
+            return;
         }
+        roots.push(value.to_owned());
     }
+    let mut roots = Vec::new();
+    for value in [userprofile, home].into_iter().flatten() {
+        push(&mut roots, value);
+    }
+    if let Some(user) = user.filter(|user| !user.is_empty()) {
+        push(&mut roots, &format!("Z:\\home\\{user}"));
+        push(&mut roots, &format!("/home/{user}"));
+    }
+    roots
+}
+
+/// `a` and `b` are the same path: ASCII case and `\`/`/` do not matter.
+fn same_path(a: &str, b: &str) -> bool {
+    fn norm(b: u8) -> u8 {
+        if b == b'/' { b'\\' } else { b.to_ascii_lowercase() }
+    }
+    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(a, b)| norm(a) == norm(b))
+}
+
+/// Redacts `roots` (each whole, as `<user>`) and then `user`: a long,
+/// uncommon name wherever it stands as a token, a short or common one
+/// (`user`, `pc`, `admin`, `me`, `12`, or one character) only as a path
+/// component. One pass, matching in place without per-variant allocations.
+fn sanitize_with(input: &str, roots: &[String], user: Option<&str>) -> String {
+    // Longest first: a root that contains another wins at its position.
+    let mut roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+    roots.sort_by(|a, b| b.len().cmp(&a.len()));
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut copied = 0;
+    while i < bytes.len() {
+        let root = roots.iter().find(|root| {
+            match_root(bytes, i, root.as_bytes()) && path_name_boundary(bytes, i, root.len())
+        });
+        if let Some(root) = root {
+            out.push_str(&input[copied..i]);
+            out.push_str("<user>");
+            i += root.len();
+            copied = i;
+            continue;
+        }
+        if let Some(user) = user {
+            if !user.is_empty()
+                && token_boundary(bytes, i, user.len())
+                && match_name(bytes, i, user.as_bytes())
+                && (can_replace_bare(user) || path_context(bytes, i, user.len()))
+            {
+                out.push_str(&input[copied..i]);
+                out.push_str("<user>");
+                i += user.len();
+                copied = i;
+                continue;
+            }
+        }
+        i += input[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out.push_str(&input[copied..]);
     out
+}
+
+/// A name distinctive enough to redact wherever it stands; short and common
+/// ones are only redacted as path components.
+fn can_replace_bare(user: &str) -> bool {
+    const COMMON: [&str; 5] = ["user", "pc", "admin", "me", "12"];
+    user.chars().count() >= 2 && !COMMON.iter().any(|name| user.eq_ignore_ascii_case(name))
+}
+
+/// `needle` matches at `at` ignoring ASCII case.
+fn match_name(hay: &[u8], at: usize, needle: &[u8]) -> bool {
+    hay.len() - at >= needle.len()
+        && hay[at..at + needle.len()]
+            .iter()
+            .zip(needle)
+            .all(|(h, n)| h.eq_ignore_ascii_case(n))
+}
+
+/// `needle` matches at `at` as a path: ASCII case does not matter, `\` and `/`
+/// match each other, and a drive letter matches any letter.
+fn match_root(hay: &[u8], at: usize, needle: &[u8]) -> bool {
+    hay.len() - at >= needle.len()
+        && needle.iter().enumerate().all(|(k, &n)| {
+            let h = hay[at + k];
+            if k == 0 && needle.get(1) == Some(&b':') {
+                h.is_ascii_alphabetic()
+            } else if n == b'\\' || n == b'/' {
+                h == b'\\' || h == b'/'
+            } else {
+                h.eq_ignore_ascii_case(&n)
+            }
+        })
+}
+
+/// The token at `at..at+len` is not part of a longer word.
+fn token_boundary(hay: &[u8], at: usize, len: usize) -> bool {
+    let before = at.checked_sub(1).map(|i| hay[i]);
+    let after = hay.get(at + len).copied();
+    !before.is_some_and(|b| b.is_ascii_alphanumeric())
+        && !after.is_some_and(|b| b.is_ascii_alphanumeric())
+}
+
+/// A path name does not continue into a longer name (`.` `-` `_` digits).
+fn path_name_boundary(hay: &[u8], at: usize, len: usize) -> bool {
+    fn name_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+    }
+    let before = at.checked_sub(1).map(|i| hay[i]);
+    let after = hay.get(at + len).copied();
+    !before.is_some_and(name_byte) && !after.is_some_and(name_byte)
+}
+
+/// The name is a path component: after a separator or drive, or before one.
+fn path_context(hay: &[u8], at: usize, len: usize) -> bool {
+    fn separator(b: u8) -> bool {
+        b == b'\\' || b == b'/'
+    }
+    let before = at.checked_sub(1).map(|i| hay[i]);
+    let after = hay.get(at + len).copied();
+    before.is_some_and(|b| separator(b) || b == b':') || after.is_some_and(separator)
+}
+
+/// CRC-32 (IEEE 802.3, reflected `0xEDB8_8320`) table, built at compile time:
+/// no dependency and nothing built per archive.
+const CRC32_TABLE: [u32; 256] = crc32_table();
+
+const fn crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
 }
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+    for &byte in data {
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize];
     }
     !crc
 }
@@ -273,22 +423,84 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
-fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
-    for (dir, prefix) in [
-        (root.join("logs"), "logs"),
-        (bin_dir.join("logs"), "bin/logs"),
-    ] {
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
-                    if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                        add_text_file(entries, format!("{prefix}/{name}"), &p);
-                    }
-                }
+/// Log files one archive keeps. `play.log` and `crashes.log` are always
+/// kept; the caps bound the file count and the source bytes of the rest.
+const MAX_LOG_FILES: usize = 32;
+const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A log to bundle, with the mtime and size that select it.
+struct LogFile {
+    zip_name: String,
+    path: PathBuf,
+    mtime: SystemTime,
+    len: u64,
+    priority: bool,
+}
+
+impl LogFile {
+    /// The log at `path` as `zip_name`, or nothing if it cannot be read.
+    fn at(zip_name: String, path: PathBuf) -> Option<Self> {
+        let meta = fs::metadata(&path).ok()?;
+        Some(Self {
+            priority: is_priority_log_name(&zip_name),
+            zip_name,
+            path,
+            mtime: meta.modified().unwrap_or(UNIX_EPOCH),
+            len: meta.len(),
+        })
+    }
+}
+
+/// The logs a bug report needs most: the main log and the crash log.
+fn is_priority_log_name(zip_name: &str) -> bool {
+    Path::new(zip_name).file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name.eq_ignore_ascii_case("play.log") || name.eq_ignore_ascii_case("crashes.log")
+    })
+}
+
+/// Every `*.log` in `logs/` and `bin/logs/`, under those names in the zip.
+fn collect_logs(root: &Path, bin_dir: &Path) -> Vec<LogFile> {
+    let mut logs = Vec::new();
+    for (dir, prefix) in [(root.join("logs"), "logs"), (bin_dir.join("logs"), "bin/logs")] {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if !path.is_file() || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log")) {
+                continue;
             }
+            let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            logs.extend(LogFile::at(format!("{prefix}/{name}"), path));
         }
     }
+    logs
+}
+
+/// The logs to bundle, newest first: `play.log`/`crashes.log` first and always
+/// kept, then the rest while the file count is under `max_files` and the
+/// source bytes are under `max_bytes`. A priority log can pass the caps; they
+/// bound everything else.
+fn select_logs(mut logs: Vec<LogFile>, max_files: usize, max_bytes: u64) -> Vec<LogFile> {
+    logs.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.mtime.cmp(&a.mtime))
+            .then_with(|| a.zip_name.cmp(&b.zip_name))
+    });
+    let mut kept = Vec::new();
+    let mut bytes = 0u64;
+    for log in logs {
+        if log.priority {
+            bytes = bytes.saturating_add(log.len);
+            kept.push(log);
+        } else if kept.len() < max_files && bytes.saturating_add(log.len) <= max_bytes {
+            bytes += log.len;
+            kept.push(log);
+        }
+    }
+    kept
 }
 
 pub fn run() -> Result<()> {
@@ -296,21 +508,9 @@ pub fn run() -> Result<()> {
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
-    let mut entries = Vec::new();
-    add_logs(&mut entries, root, bin_dir);
-    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
-
-    // 2. options.ini & controls.ini
-    let options = root.join("options.ini");
-    if options.is_file() {
-        add_file("options.ini".to_owned(), &options);
-    }
-    let explicit = std::env::var("LARP_CONTROLS_INI").ok();
-    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
-        add_file("controls.ini".to_owned(), &controls);
-    }
-
-    // 3. data\*\crashes.log & settings.ini
+    // 1. logs: logs\*.log, bin\logs\*.log, and each title's crashes.log.
+    let mut logs = collect_logs(root, bin_dir);
+    let mut data_entries = Vec::new();
     let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
     let env_set = std::env::var_os("LARP_DATA_DIR").is_some_and(|v| !v.is_empty());
     for (prefix, data_dir) in data_dirs(configured, env_set, root) {
@@ -319,16 +519,37 @@ pub fn run() -> Result<()> {
                 let sub = ent.path();
                 if sub.is_dir() {
                     let title_id = sub.file_name().unwrap_or_default().to_string_lossy();
-                    for fname in ["crashes.log", "settings.ini"] {
-                        let p = sub.join(fname);
-                        if p.is_file() {
-                            add_file(format!("{prefix}/{title_id}/{fname}"), &p);
-                        }
+                    let crashes = sub.join("crashes.log");
+                    if crashes.is_file() {
+                        logs.extend(LogFile::at(format!("{prefix}/{title_id}/crashes.log"), crashes));
+                    }
+                    let settings = sub.join("settings.ini");
+                    if settings.is_file() {
+                        add_text_file(&mut data_entries, format!("{prefix}/{title_id}/settings.ini"), &settings);
                     }
                 }
             }
         }
     }
+
+    let mut entries = Vec::new();
+    for log in select_logs(logs, MAX_LOG_FILES, MAX_LOG_BYTES) {
+        let LogFile { zip_name, path, .. } = log;
+        add_text_file(&mut entries, zip_name, &path);
+    }
+
+    // 2. options.ini & controls.ini
+    let options = root.join("options.ini");
+    if options.is_file() {
+        add_text_file(&mut entries, "options.ini".to_owned(), &options);
+    }
+    let explicit = std::env::var("LARP_CONTROLS_INI").ok();
+    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
+        add_text_file(&mut entries, "controls.ini".to_owned(), &controls);
+    }
+
+    // 3. data\*\settings.ini (each title's crashes.log joined the logs above)
+    entries.extend(data_entries);
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -600,14 +821,20 @@ mod encoding_tests {
             std::fs::create_dir_all(dir.join("logs")).unwrap();
             std::fs::write(dir.join("logs/play.log"), data).unwrap();
         }
-        let mut entries = Vec::new();
-        super::add_logs(&mut entries, &root, &bin);
+        let mut logs = super::collect_logs(&root, &bin);
+        logs.sort_by(|a, b| a.zip_name.cmp(&b.zip_name));
+        let kept = super::select_logs(logs, 32, u64::MAX);
+        let mut entries: Vec<(String, String)> = kept
+            .iter()
+            .map(|log| (log.zip_name.clone(), std::fs::read_to_string(&log.path).unwrap()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             entries,
             [
-                ("logs/play.log".into(), b"root".to_vec()),
-                ("bin/logs/play.log".into(), b"bin".to_vec()),
+                ("bin/logs/play.log".to_owned(), "bin".to_owned()),
+                ("logs/play.log".to_owned(), "root".to_owned()),
             ]
         );
     }
@@ -618,7 +845,7 @@ mod encoding_tests {
     #[test]
     fn a_utf16_play_log_is_included_and_redacted() {
         let user = std::env::var("USERNAME").expect("USERNAME, which the redaction reads");
-        assert!(user.len() >= 2, "a USERNAME the redaction acts on");
+        assert!(!user.is_empty(), "a USERNAME the redaction acts on");
         let text = format!(r"INFO mods: C:\Users\{user}\Larp\bin\larp.exe")
             + "\r\nERROR device removed\r\n";
         let mut bytes = vec![0xFF, 0xFE];
@@ -634,7 +861,7 @@ mod encoding_tests {
         let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
         assert_eq!(
             got,
-            r"INFO mods: C:\Users\<user>\Larp\bin\larp.exe".to_owned()
+            r"INFO mods: <user>\Larp\bin\larp.exe".to_owned()
                 + "\r\nERROR device removed\r\n"
         );
     }
@@ -726,5 +953,217 @@ mod place_tests {
         // The launchers point the variable beside larp: one folder, once.
         assert_eq!(data_dirs(Some(root.join("data")), false, root), vec![("data", root.join("data"))]);
         assert_eq!(data_dirs(None, false, root), vec![("data", root.join("data"))]);
+    }
+}
+
+#[cfg(test)]
+mod ziplogs_tests {
+    use super::{
+        CRC32_TABLE, LogFile, crc32, is_priority_log_name, profile_roots, sanitize_with,
+        select_logs,
+    };
+    use std::path::PathBuf;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn roots(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    fn log(zip_name: &str, mtime_secs: u64, len: u64) -> LogFile {
+        LogFile {
+            zip_name: zip_name.to_owned(),
+            path: PathBuf::from(zip_name),
+            mtime: UNIX_EPOCH + Duration::from_secs(mtime_secs),
+            len,
+            priority: is_priority_log_name(zip_name),
+        }
+    }
+
+    fn names(kept: &[LogFile]) -> Vec<&str> {
+        kept.iter().map(|l| l.zip_name.as_str()).collect()
+    }
+
+    /// USERPROFILE, HOME and the Wine and Unix homes are all roots, with
+    /// trailing separators dropped and duplicates (same path in any case or
+    /// separator) kept once.
+    #[test]
+    fn profile_roots_cover_the_profile_home_and_wine_homes() {
+        // `/home/Jane` derived from the username is `/home/jane`, already there.
+        assert_eq!(
+            profile_roots(Some(r"C:\Users\Jane"), Some("/home/jane"), Some("Jane")),
+            roots(&[
+                r"C:\Users\Jane",
+                "/home/jane",
+                r"Z:\home\Jane",
+            ])
+        );
+        // Trailing separators do not make a root a second one.
+        assert_eq!(
+            profile_roots(Some(r"C:\Users\Jane\"), Some(r"c:/users/jane"), Some("Jane")),
+            roots(&[
+                r"C:\Users\Jane",
+                r"Z:\home\Jane",
+                "/home/Jane",
+            ])
+        );
+        // Without a username there are no derived homes.
+        assert_eq!(profile_roots(Some("D:/me"), None, None), roots(&["D:/me"]));
+        assert_eq!(profile_roots(None, None, Some("jane")), roots(&[r"Z:\home\jane", "/home/jane"]));
+    }
+
+    /// A profile root is matched case-insensitively, on any drive letter and
+    /// with either separator, and replaced as a whole.
+    #[test]
+    fn a_custom_drive_profile_root_is_redacted() {
+        let roots = roots(&[r"D:\Profiles\CaseUser"]);
+        assert_eq!(
+            sanitize_with(
+                r"open d:/profiles/caseuser/Larp/bin and D:\PROFILES\CASEUSER\save",
+                &roots,
+                None
+            ),
+            r"open <user>/Larp/bin and <user>\save"
+        );
+    }
+
+    /// `c:/Users/<User>` in mixed case, a Unix `/home/<user>`, and a Wine
+    /// `Z:\home\<user>` are each redacted.
+    #[test]
+    fn mixed_case_and_foreign_home_roots_are_redacted() {
+        assert_eq!(
+            sanitize_with(
+                "C:/Users/MixedCase/AppData/Local",
+                &roots(&[r"c:\users\mixedcase"]),
+                Some("MixedCase")
+            ),
+            "<user>/AppData/Local"
+        );
+        assert_eq!(
+            sanitize_with("/home/jane/.local/share/larp", &roots(&["/home/jane"]), Some("jane")),
+            "<user>/.local/share/larp"
+        );
+        assert_eq!(
+            sanitize_with(r"Z:/home/JANE/AppData", &roots(&[r"z:\HOME\jane"]), Some("jane")),
+            "<user>/AppData"
+        );
+    }
+
+    /// A shorter root that is a prefix of the real path must not win: the
+    /// longest root matching at a position is the one redacted.
+    #[test]
+    fn the_longest_profile_root_wins() {
+        let roots = roots(&[r"C:\Users\jane", r"C:\Users\jane\AppData"]);
+        assert_eq!(
+            sanitize_with(r"C:\Users\jane\AppData\Local\Temp", &roots, Some("jane")),
+            r"<user>\Local\Temp"
+        );
+    }
+
+    /// A root that is only a name prefix (`...\jan` against `...\jane`) does
+    /// not match, and a root repeated twice is redacted both times.
+    #[test]
+    fn roots_need_a_name_boundary_and_are_redacted_everywhere() {
+        let roots = roots(&[r"C:\Users\jane"]);
+        assert_eq!(sanitize_with(r"C:\Users\janex", &roots, None), r"C:\Users\janex");
+        assert_eq!(
+            sanitize_with(r"C:\Users\jane and c:/users/JANE", &roots, Some("jane")),
+            r"<user> and <user>"
+        );
+    }
+
+    /// A short or common username (`user`, `pc`, `admin`, `me`, `12`, or one
+    /// character) is only redacted where it is a path component: prose keeps it.
+    #[test]
+    fn short_and_common_names_are_only_redacted_in_paths() {
+        let none: Vec<String> = Vec::new();
+        assert_eq!(sanitize_with("the user clicked the button", &none, Some("user")), "the user clicked the button");
+        assert_eq!(sanitize_with(r"C:\games\user\save.dat", &none, Some("user")), r"C:\games\<user>\save.dat");
+        assert_eq!(sanitize_with(r"user\file.txt", &none, Some("user")), r"<user>\file.txt");
+        assert_eq!(sanitize_with("the pc crashed", &none, Some("pc")), "the pc crashed");
+        assert_eq!(sanitize_with(r"D:\pc", &none, Some("pc")), r"D:\<user>");
+        assert_eq!(sanitize_with(r"C:\admin\x", &none, Some("admin")), r"C:\<user>\x");
+        assert_eq!(sanitize_with("call me later", &none, Some("me")), "call me later");
+        assert_eq!(sanitize_with(r"\me\cfg", &none, Some("me")), r"\<user>\cfg");
+        assert_eq!(sanitize_with("12 angry men", &none, Some("12")), "12 angry men");
+        assert_eq!(sanitize_with(r"C:\12\save", &none, Some("12")), r"C:\<user>\save");
+        // One-character names are never redacted bare, only as a path part.
+        assert_eq!(sanitize_with("x marks the spot", &none, Some("x")), "x marks the spot");
+        assert_eq!(sanitize_with(r"C:\x\file", &none, Some("x")), r"C:\<user>\file");
+    }
+
+    /// A long, uncommon username is redacted wherever it appears as a token,
+    /// in any case; inside a longer word it is left alone.
+    #[test]
+    fn long_unique_names_are_redacted_bare_but_not_inside_words() {
+        let none: Vec<String> = Vec::new();
+        assert_eq!(sanitize_with("hi jayzachar!", &none, Some("jayzachar")), "hi <user>!");
+        assert_eq!(
+            sanitize_with("mail jayzachar@example.com", &none, Some("jayzachar")),
+            "mail <user>@example.com"
+        );
+        assert_eq!(sanitize_with("JAYZACHAR logs", &none, Some("jayzachar")), "<user> logs");
+        assert_eq!(sanitize_with("xjayzachary", &none, Some("jayzachar")), "xjayzachary");
+        // No username known: no bare redaction.
+        assert_eq!(sanitize_with("hi jayzachar!", &none, None), "hi jayzachar!");
+    }
+
+    /// Logs are kept newest first.
+    #[test]
+    fn logs_are_selected_newest_first() {
+        let logs = vec![
+            log("logs/a.log", 10, 1),
+            log("logs/b.log", 30, 1),
+            log("logs/c.log", 20, 1),
+        ];
+        assert_eq!(names(&select_logs(logs, 10, u64::MAX)), ["logs/b.log", "logs/c.log", "logs/a.log"]);
+    }
+
+    /// play.log and crashes.log are kept before everything else and are never
+    /// dropped by the caps; the rest is dropped from the oldest when either
+    /// cap is reached.
+    #[test]
+    fn play_and_crashes_are_kept_first_and_the_caps_drop_the_oldest() {
+        let logs = vec![
+            log("logs/old.log", 10, 60),
+            log("logs/new.log", 30, 60),
+            log("logs/mid.log", 20, 60),
+        ];
+        let kept = select_logs(logs, 10, 130);
+        assert_eq!(names(&kept), ["logs/new.log", "logs/mid.log"]);
+
+        let logs = vec![
+            log("logs/old.log", 10, 60),
+            log("logs/new.log", 30, 60),
+            log("logs/mid.log", 20, 60),
+        ];
+        assert_eq!(names(&select_logs(logs, 2, u64::MAX)), ["logs/new.log", "logs/mid.log"]);
+
+        let logs = vec![
+            log("logs/other.log", 300, 100),
+            log("logs/play.log", 200, 100),
+            log("data/7952987A/crashes.log", 100, 100),
+        ];
+        let kept = select_logs(logs, 1, 50);
+        assert_eq!(names(&kept), ["logs/play.log", "data/7952987A/crashes.log"]);
+    }
+
+    /// The standard CRC-32 known answers, from the table and from bytes.
+    #[test]
+    fn crc32_matches_the_standard_known_answers() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b"hello"), 0x3610_A686);
+        assert_eq!(
+            crc32(b"The quick brown fox jumps over the lazy dog"),
+            0x414F_A339
+        );
+    }
+
+    #[test]
+    fn the_crc_table_holds_the_standard_reflected_polynomial_entries() {
+        assert_eq!(CRC32_TABLE[0], 0);
+        assert_eq!(CRC32_TABLE[1], 0x7707_3096);
+        assert_eq!(CRC32_TABLE[2], 0xEE0E_612C);
+        assert_eq!(CRC32_TABLE[255], 0x2D02_EF8D);
     }
 }
