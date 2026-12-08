@@ -6032,34 +6032,82 @@ fn touches_other(
 }
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
+/// `ranges` is sorted and joined before the call (the line's `written` is
+/// kept so; an empty `ranges` qualifies). Only the appended run is sorted,
+/// the two sorted runs are merged in place by block rotation (walking
+/// either direction into this same buffer would overwrite an unread run),
+/// and the result is compacted in place: no new buffer.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    let joined = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges[joined..].sort_unstable();
+    // `[0, merged)` is merged; the rest of the joined run is
+    // `[merged, rest)` and the rest of the new run `[rest, len)`, both sorted.
+    let (mut merged, mut rest) = (0, joined);
+    while merged < rest && rest < ranges.len() {
+        let head = ranges[merged];
+        if ranges[rest] < head {
+            let block_end = rest + ranges[rest..].partition_point(|r| *r < head);
+            let block = block_end - rest;
+            ranges[merged..block_end].rotate_right(block);
+            merged += block;
+            rest = block_end;
+        } else {
+            merged += 1;
         }
     }
-    *ranges = out;
+    let mut write = 0;
+    for read in 0..ranges.len() {
+        let (from, to) = ranges[read];
+        if write > 0 && from <= ranges[write - 1].1 {
+            if to > ranges[write - 1].1 {
+                ranges[write - 1].1 = to;
+            }
+        } else {
+            ranges[write] = (from, to);
+            write += 1;
+        }
+    }
+    ranges.truncate(write);
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
+/// As [`join_ranges`]: `ranges` is sorted and joined per owner before the
+/// call, only the appended run is sorted, and the merge and compaction are
+/// in place.
 fn join_copy_ranges(
     ranges: &mut Vec<(usize, usize, usize)>,
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
+    let joined = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    ranges[joined..].sort_unstable();
+    let (mut merged, mut rest) = (0, joined);
+    while merged < rest && rest < ranges.len() {
+        let head = ranges[merged];
+        if ranges[rest] < head {
+            let block_end = rest + ranges[rest..].partition_point(|r| *r < head);
+            let block = block_end - rest;
+            ranges[merged..block_end].rotate_right(block);
+            merged += block;
+            rest = block_end;
+        } else {
+            merged += 1;
         }
     }
-    *ranges = out;
+    let mut write = 0;
+    for read in 0..ranges.len() {
+        let (owner, from, to) = ranges[read];
+        if write > 0 && ranges[write - 1].0 == owner && from <= ranges[write - 1].2 {
+            if to > ranges[write - 1].2 {
+                ranges[write - 1].2 = to;
+            }
+        } else {
+            ranges[write] = (owner, from, to);
+            write += 1;
+        }
+    }
+    ranges.truncate(write);
 }
 
 /// Whether anything is in the air.
@@ -17448,5 +17496,103 @@ mod differs_ring_tests {
         ring.free_plan(p3);
         ring.free_plan(p4);
         assert_eq!(ring.used(), 0);
+    }
+}
+
+#[cfg(test)]
+mod reuse_c_join_tests {
+    use super::{join_copy_ranges, join_ranges};
+
+    // The allocating implementation at HEAD, kept as the oracle.
+    fn reference_join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+        ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+        ranges.sort_unstable();
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for &(from, to) in ranges.iter() {
+            match out.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => out.push((from, to)),
+            }
+        }
+        *ranges = out;
+    }
+
+    fn reference_join_copy_ranges(
+        ranges: &mut Vec<(usize, usize, usize)>,
+        more: impl IntoIterator<Item = (usize, usize, usize)>,
+    ) {
+        ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
+        ranges.sort_unstable();
+        let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
+        for &(owner, from, to) in ranges.iter() {
+            match out.last_mut() {
+                Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
+                _ => out.push((owner, from, to)),
+            }
+        }
+        *ranges = out;
+    }
+
+    fn next_rand(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    fn join_ranges_matches_naive_over_lcg_rounds() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for case in 0..500 {
+            let mut actual: Vec<(usize, usize)> = Vec::new();
+            let mut expected: Vec<(usize, usize)> = Vec::new();
+            let mut actual_copies: Vec<(usize, usize, usize)> = Vec::new();
+            let mut expected_copies: Vec<(usize, usize, usize)> = Vec::new();
+            for round in 0..4 {
+                let n = (next_rand(&mut state) % 13) as usize;
+                let batch: Vec<(usize, usize)> = (0..n)
+                    .map(|_| {
+                        let from = (next_rand(&mut state) % 240) as usize;
+                        let len = (next_rand(&mut state) % 48) as usize;
+                        (from, from + len)
+                    })
+                    .collect();
+                join_ranges(&mut actual, batch.iter().copied());
+                reference_join_ranges(&mut expected, batch.iter().copied());
+                assert_eq!(actual, expected, "join_ranges case {case} round {round} batch {batch:?}");
+
+                let batch_copies: Vec<(usize, usize, usize)> = batch
+                    .iter()
+                    .map(|&(from, to)| ((next_rand(&mut state) % 4) as usize, from, to))
+                    .collect();
+                join_copy_ranges(&mut actual_copies, batch_copies.iter().copied());
+                reference_join_copy_ranges(&mut expected_copies, batch_copies.iter().copied());
+                assert_eq!(
+                    actual_copies, expected_copies,
+                    "join_copy_ranges case {case} round {round} batch {batch_copies:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn join_ranges_reuses_its_allocation() {
+        let mut ranges = vec![(0, 10), (20, 30), (40, 50)];
+        ranges.reserve(64);
+        let ptr = ranges.as_ptr();
+        let capacity = ranges.capacity();
+        join_ranges(&mut ranges, [(5, 25), (35, 45), (60, 60)]);
+        assert_eq!(ranges, vec![(0, 30), (35, 50)]);
+        assert_eq!(ranges.as_ptr(), ptr, "join_ranges allocated a new buffer instead of merging in place");
+        assert!(ranges.capacity() >= capacity);
+
+        let mut copies = vec![(1, 0, 10), (1, 20, 30), (2, 0, 5)];
+        copies.reserve(64);
+        let ptr = copies.as_ptr();
+        let capacity = copies.capacity();
+        join_copy_ranges(&mut copies, [(1, 5, 25), (2, 3, 4), (3, 9, 9)]);
+        assert_eq!(copies, vec![(1, 0, 30), (2, 0, 5)]);
+        assert_eq!(copies.as_ptr(), ptr, "join_copy_ranges allocated a new buffer instead of merging in place");
+        assert!(copies.capacity() >= capacity);
     }
 }
