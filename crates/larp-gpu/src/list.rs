@@ -669,16 +669,25 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// otherwise the second naming is dropped (logged once).
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
-    // The lists taken: where its host lists are (entry, places), or none
-    // for a list with a wait.
-    let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
+    // The lists taken, by identity: where its host lists are (entry, its
+    // places in `places`), or none for a list with a wait.
+    let mut seen: crate::host::FastMap<This, Option<(usize, usize, usize)>> =
+        crate::host::FastMap::default();
+    seen.reserve(lists.len());
+    // Each taken list's places, one range after another: `start..start + len`.
+    let mut places: Vec<usize> = Vec::new();
+    // The host lists of one list, put into `parts` one at a time (kept for
+    // the next list).
+    let mut pieces: Vec<(Vec<ValueWait>, Detached)> = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
+        if let Some(&at) = seen.get(&this) {
             match at {
-                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
+                Some((entry, start, len)) if entry + 1 == parts.len() => {
+                    parts[entry].2.extend_from_slice(&places[start..start + len])
+                }
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -707,19 +716,17 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: None,
-                    },
-                )
-            })
-            .collect();
+        pieces.clear();
+        pieces.extend(earlier.into_iter().map(|part| {
+            (
+                part.waits,
+                Detached {
+                    host: part.host,
+                    _uploads: Vec::new(),
+                    _state: None,
+                },
+            )
+        }));
         pieces.push((
             gate,
             Detached {
@@ -728,8 +735,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 _state: Some(state),
             },
         ));
-        let mut places = Vec::new();
-        for (waits, detached) in pieces {
+        let start = places.len();
+        for (waits, detached) in pieces.drain(..) {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
             }
@@ -740,7 +747,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             taken.push(detached);
             places.push(place);
         }
-        seen.push((this, single.then(|| (parts.len() - 1, places))));
+        let len = places.len() - start;
+        seen.insert(this, single.then_some((parts.len() - 1, start, len)));
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -775,15 +783,17 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<Detached> = Vec::new();
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
+    // The lists taken, by identity: the first place of their host lists in
+    // `taken`, and how many (they are pushed one after another).
+    let mut seen: crate::host::FastMap<This, (usize, usize)> = crate::host::FastMap::default();
+    seen.reserve(lists.len());
     let mut order = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
+        if let Some(&(start, len)) = seen.get(&this) {
+            order.extend(start..start + len);
             continue;
         }
         let Some(fresh) = spare_list() else {
@@ -800,23 +810,22 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let mut places = Vec::with_capacity(earlier.len() + 1);
+        let start = taken.len();
         for part in earlier {
-            places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
                 _uploads: Vec::new(),
                 _state: None,
             });
         }
-        places.push(taken.len());
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
         });
-        order.extend_from_slice(&places);
-        seen.push((this, places));
+        let len = taken.len() - start;
+        order.extend(start..start + len);
+        seen.insert(this, (start, len));
     }
     (taken, order)
 }
@@ -3205,5 +3214,187 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+#[cfg(test)]
+mod detach_tests {
+    use super::*;
+    use crate::host::pix_test_support::mock_host_list;
+
+    /// The idle host lists are shared by the whole test binary: these tests
+    /// use them one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Puts `count` mock host lists where [`spare_list`] takes them.
+    fn prime(count: usize) {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..count {
+            let (host, _) = mock_host_list();
+            idle.0.push(Idle(host, 0));
+        }
+    }
+
+    /// Takes back what a test left in [`IDLE`].
+    fn unprime() {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.0.clear();
+        idle.1 = 0;
+    }
+
+    fn test_list(host: Option<crate::host::HostList>, tag: u8) -> Box<List> {
+        Box::new(List {
+            object: Object::new(&NEWER_LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: std::sync::Mutex::new(if tag == 0 { Vec::new() } else { vec![vec![tag]] }),
+            host,
+            state: Default::default(),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            taken: std::sync::atomic::AtomicBool::new(false),
+            worked: std::sync::atomic::AtomicBool::new(false),
+            syncs: std::sync::atomic::AtomicU32::new(0),
+            open_events: std::sync::Mutex::new(OpenEvents::default()),
+        })
+    }
+
+    fn part(waits: Vec<ValueWait>) -> Part {
+        Part {
+            waits,
+            host: mock_host_list().0,
+        }
+    }
+
+    fn wait(address: u64) -> ValueWait {
+        ValueWait {
+            address,
+            comparison: 3,
+            reference: 1,
+            mask: None,
+        }
+    }
+
+    fn this(list: &mut Box<List>) -> This {
+        std::ptr::from_mut::<List>(&mut **list).cast()
+    }
+
+    /// The tag a taken host list's [`Detached`] carries (its upload memory).
+    fn tag(detached: &Detached) -> Option<u8> {
+        detached._uploads.first().map(|bytes| bytes[0])
+    }
+
+    #[test]
+    fn detach_takes_each_list_once_in_submission_order() {
+        let _serial = serial();
+        unprime();
+        prime(3);
+        let mut a = test_list(Some(mock_host_list().0), 10);
+        a.earlier = vec![part(Vec::new()), part(Vec::new())];
+        let mut b = test_list(Some(mock_host_list().0), 20);
+        let mut c = test_list(Some(mock_host_list().0), 30);
+        c.earlier = vec![part(Vec::new())];
+        let (ta, tb, tc) = (this(&mut a), this(&mut b), this(&mut c));
+        let null: This = std::ptr::null();
+        let (taken, order) = detach(&[ta, null, tb, ta, tb, tc, ta]);
+        assert_eq!(taken.len(), 6);
+        // Every naming repeats the places of the first (there is no wait in
+        // `detach` that could stop an entry being the last).
+        assert_eq!(order, vec![0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2]);
+        assert_eq!(
+            taken.iter().map(tag).collect::<Vec<_>>(),
+            vec![None, None, Some(10), Some(20), None, Some(30)]
+        );
+        assert!(a.host.is_some() && b.host.is_some() && c.host.is_some());
+        unprime();
+    }
+
+    #[test]
+    fn detach_of_nothing_takes_nothing() {
+        let _serial = serial();
+        let (taken, order) = detach(&[]);
+        assert!(taken.is_empty() && order.is_empty());
+        let (taken, order) = detach(&[std::ptr::null()]);
+        assert!(taken.is_empty() && order.is_empty());
+    }
+
+    #[test]
+    fn detach_parts_of_nothing_is_empty() {
+        let _serial = serial();
+        assert!(detach_parts(&[]).is_empty());
+        assert!(detach_parts(&[std::ptr::null()]).is_empty());
+    }
+
+    #[test]
+    fn detach_parts_splits_at_waits_in_order() {
+        let _serial = serial();
+        unprime();
+        prime(1);
+        let mut a = test_list(Some(mock_host_list().0), 10);
+        a.earlier = vec![part(Vec::new()), part(vec![wait(1)]), part(Vec::new())];
+        a.gate = vec![wait(2)];
+        let ta = this(&mut a);
+        let parts = detach_parts(&[ta]);
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0].0.is_empty());
+        assert_eq!(parts[0].1.len(), 1);
+        assert_eq!(parts[0].2, vec![0]);
+        assert_eq!(parts[1].0.len(), 1);
+        assert_eq!(parts[1].1.len(), 2);
+        assert_eq!(parts[1].2, vec![0, 1]);
+        assert_eq!(parts[2].0.len(), 1);
+        assert_eq!(parts[2].1.len(), 1);
+        assert_eq!(parts[2].2, vec![0]);
+        assert_eq!(tag(&parts[1].1[0]), None);
+        assert_eq!(tag(&parts[2].1[0]), Some(10));
+        unprime();
+    }
+
+    #[test]
+    fn detach_parts_repeats_a_list_only_into_its_last_entry() {
+        let _serial = serial();
+        unprime();
+        prime(2);
+        let mut a = test_list(Some(mock_host_list().0), 10);
+        a.earlier = vec![part(Vec::new())];
+        let mut b = test_list(Some(mock_host_list().0), 20);
+        b.gate = vec![wait(1)];
+        let (ta, tb) = (this(&mut a), this(&mut b));
+        let parts = detach_parts(&[ta, ta, tb, ta]);
+        assert_eq!(parts.len(), 2);
+        // A's host lists run again when it is named again before B.
+        assert_eq!(parts[0].1.len(), 2);
+        assert_eq!(parts[0].2, vec![0, 1, 0, 1]);
+        // B's entry is not A's: the last naming of A is dropped.
+        assert_eq!(parts[1].1.len(), 1);
+        assert_eq!(parts[1].2, vec![0]);
+        assert_eq!(tag(&parts[1].1[0]), Some(20));
+        unprime();
+    }
+
+    #[test]
+    fn detach_parts_drops_a_second_naming_of_a_list_with_waits() {
+        let _serial = serial();
+        unprime();
+        prime(1);
+        let mut a = test_list(Some(mock_host_list().0), 10);
+        a.gate = vec![wait(1)];
+        let ta = this(&mut a);
+        let parts = detach_parts(&[ta, ta]);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].0.len(), 1);
+        assert_eq!(parts[0].1.len(), 1);
+        assert_eq!(parts[0].2, vec![0]);
+        assert_eq!(tag(&parts[0].1[0]), Some(10));
+        unprime();
     }
 }
