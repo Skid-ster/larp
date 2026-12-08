@@ -2514,7 +2514,7 @@ void comp_main()
                     uint _3102 = asuint(_3101);
                     precise float _3103 = _3089 * _3095;
                     uint _3104 = asuint(_3103);
-                    precise float _3105 = 1.0f / sqrt(_3094);
+                    precise float _3105 = rsqrt(_3094);
                     precise float _3107 = _3080 * _3095;
                     uint _3108 = asuint(_3107);
                     precise float _3109 = ((((_3072 | 953267991u) & 2147483647u) == 0u) ? asfloat(_3072 & 953267991u) : max(_3070, 9.9999997473787516355514526367188e-05f)) * _3105;
@@ -6678,7 +6678,7 @@ void comp_main()
                             float _20603 = rsqrt(_20602);
                             precise float _20604 = 0.001000000047497451305389404296875f * _19823;
                             precise float _20605 = _20604 + 0.001000000047497451305389404296875f;
-                            precise float _20606 = 1.0f / sqrt(_20595);
+                            precise float _20606 = rsqrt(_20595);
                             float _20607 = sqrt(_20602);
                             precise float _20608 = _20596 * _20603;
                             uint _20609 = asuint(_20608);

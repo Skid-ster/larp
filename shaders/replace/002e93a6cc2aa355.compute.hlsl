@@ -2307,7 +2307,7 @@ void comp_main()
                     precise float _2720 = _2719 * _2719;
                     precise float _2721 = _2720 + _2717;
                     float _2722 = rsqrt(_2721);
-                    precise float _2723 = 1.0f / sqrt(_2714);
+                    precise float _2723 = rsqrt(_2714);
                     float _2724 = sqrt(_2721);
                     precise float _2725 = _2715 * _2722;
                     precise float _2727 = _2707 * _2722;
@@ -3422,7 +3422,7 @@ void comp_main()
         float2 _15342 = spvUnpackHalf2x16((_15311 >> 16u) & 65535u);
         float _15343 = _15342.x;
         uint _15344 = asuint(_15343);
-        precise float _15345 = 1.0f / sqrt(_15334);
+        precise float _15345 = rsqrt(_15334);
         float _15352 = (((_15340 | _15344) & 2147483647u) == 0u) ? asfloat(_15340 & _15344) : max(_15339, _15343);
         uint _15354 = asuint(_15352);
         float _15365 = asfloat(_15282);

@@ -2340,7 +2340,7 @@ void comp_main()
                     float _2760 = rsqrt(_2759);
                     precise float _2761 = 0.001000000047497451305389404296875f * _2069;
                     precise float _2763 = _2761 + 0.001000000047497451305389404296875f;
-                    precise float _2765 = 1.0f / sqrt(_2752);
+                    precise float _2765 = rsqrt(_2752);
                     float _2766 = sqrt(_2759);
                     precise float _2767 = _2753 * _2760;
                     uint _2768 = asuint(_2767);
@@ -3453,7 +3453,7 @@ void comp_main()
         precise float _13553 = _13552 + _13551;
         uint _13568 = asuint(asfloat(heap_srv_raw(_13544).Load<uint>(shifted(_13544, (min(_13549, 2147483584u) >> 2u) * 4 + 0))));
         uint4 _13586 = asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_126 >> 2u) * 4 + 0))), 12u));
-        precise float _13589 = 1.0f / sqrt(_13553);
+        precise float _13589 = rsqrt(_13553);
         float2 _13592 = spvUnpackHalf2x16(_13568 & 65535u);
         float _13593 = _13592.x;
         uint _13594 = asuint(_13593);
