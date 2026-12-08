@@ -3677,8 +3677,39 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
 /// the whole object goes up from title memory to its copy, ordered before
 /// the next submission ([`owned_sends`]); before its first use nothing
-/// does (that use reads title memory).
+/// does (that use reads title memory). This is also the use of an object
+/// under an open lock at a submission (`crate::host`), where the writes are
+/// not known to lie in one lock's range.
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
+    object_upload(object, object.start as u64, object.start as u64 + object.len as u64)
+}
+
+/// A write lock `[from, to)` on the buffer object `object` closed: only the
+/// locked range of the object goes up from title memory to its copy,
+/// ordered as [`object_written`]'s. The title writes an object only inside
+/// write locks, so the copy keeps every byte: the whole object went up at
+/// its first use, and each close sends its own lock's bytes; a later send
+/// holds later bytes, and the copy queue keeps their order
+/// (`crate::host::copy_runs`). Overlapping locks send overlapping ranges,
+/// which that planner leaves out or orders.
+pub(crate) fn object_written_range(
+    object: &Arc<crate::bufobj::Object>,
+    from: usize,
+    to: usize,
+) -> crate::bufobj::Closed {
+    object_upload(object, from as u64, to as u64)
+}
+
+/// The part of `[from, to)` inside a copy at `[start, start + len)`, as
+/// (at, len) in the copy; the whole copy where they meet in nothing (a lock
+/// seen on another buffer: sent whole, as before).
+fn upload_range(start: u64, len: u64, from: u64, to: u64) -> (u64, u64) {
+    let lo = from.max(start);
+    let hi = to.min(start.saturating_add(len));
+    if lo >= hi { (0, len) } else { (lo - start, hi - lo) }
+}
+
+fn object_upload(object: &Arc<crate::bufobj::Object>, from: u64, to: u64) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
@@ -3689,7 +3720,8 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
+            let (at, len) = upload_range(shadow.start, shadow.len, from, to);
+            owned_upload_range(&shadow, at, len, Upload::Written);
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
@@ -3794,6 +3826,8 @@ pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
+    /// Where in `copy.buffer` the bytes go (0: from its start).
+    pub(crate) at: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
@@ -3884,12 +3918,19 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    owned_upload_range(shadow, 0, shadow.len, why)
+}
+
+/// [`owned_upload`] of `len` bytes at `at` in the copy: a write lock's range
+/// of a buffer object; the whole copy at a first use and for taken buffers
+/// and readback objects.
+fn owned_upload_range(shadow: &Arc<Shadow>, at: u64, len: u64, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        match sends.staging.cut_from(shadow.len, &mut made) {
+        match sends.staging.cut_from(len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held(sends, piece, shadow, why, at, len);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -3923,16 +3964,18 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
-/// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
-/// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
+/// [`owned_upload_range`] with [`OWNED_SENDS`] held already (`sends`) and
+/// the piece of upload memory cut in that same section (`piece`, of `len`
+/// bytes at least): `len` bytes of title memory at `at` in `shadow` read
+/// into it, and the send queued.
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
+    at: u64,
+    len: u64,
 ) {
-    let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
@@ -3942,20 +3985,23 @@ fn owned_upload_held(
                 Upload::First => crate::bufobj::Sent::First,
                 Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
             };
-            // Diagnostics builds' check hashes what goes up: read beside,
-            // not from the upload memory (write-combined).
+            // Diagnostics builds' check hashes the whole object: read beside,
+            // not from the upload memory (write-combined). The check keeps
+            // its meaning - a write outside the locks still differs at the
+            // sweep - while the range's bytes alone go up.
             #[cfg(feature = "diagnostics")]
             {
-                let mut beside = vec![0u8; len as usize];
+                let mut beside = vec![0u8; shadow.len as usize];
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
-                into.copy_from_slice(&beside);
+                let from = at as usize;
+                into.copy_from_slice(&beside[from..from + len as usize]);
                 crate::bufobj::sent(object, why, &beside);
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
+                if !crate::host::read_title((shadow.start + at) as *const u8, into) {
                     into.fill(0);
                 }
                 crate::bufobj::sent(object, why, into);
@@ -3982,7 +4028,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4610,7 +4656,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First, 0, copy.len),
                 None if first => no_upload(&copy),
                 None => {}
             }
@@ -4955,6 +5001,25 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_range_is_the_locked_part_of_the_copy() {
+        let (start, len) = (0x1000u64, 0x1000u64);
+        // A lock on a subrange: exactly its bytes at its offset.
+        assert_eq!(upload_range(start, len, 0x1200, 0x1300), (0x200, 0x100));
+        // A lock over the whole copy.
+        assert_eq!(upload_range(start, len, 0x1000, 0x2000), (0, 0x1000));
+        // A lock reaching outside on both sides: cut to the copy.
+        assert_eq!(upload_range(start, len, 0x800, 0x1800), (0, 0x800));
+        // A lock meeting nothing: the whole copy, as before.
+        assert_eq!(upload_range(start, len, 0x2000, 0x2100), (0, 0x1000));
+        // Two objects at once: the second's lock sends its own range there,
+        let second = 0x3000u64;
+        assert_eq!(upload_range(second, 0x800, 0x3100, 0x3200), (0x100, 0x100));
+        // and a lock that meets a copy in nothing (seen on another buffer)
+        // sends it whole, as before.
+        assert_eq!(upload_range(start, len, 0x3100, 0x3200), (0, 0x1000));
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
