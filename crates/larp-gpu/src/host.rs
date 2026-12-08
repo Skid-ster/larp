@@ -6529,6 +6529,17 @@ struct RelayFetch {
     buffer: Option<(ID3D12Resource, usize, u64)>,
 }
 
+/// The line's flights in order (their host queue and fence value; `None`
+/// for a write or signal), refilling `fences` in place so the relay loop
+/// reuses its buffer.
+fn flight_fences(line: &[Late], fences: &mut Vec<Option<(usize, u64)>>) {
+    fences.clear();
+    fences.extend(line.iter().map(|l| match l {
+        Late::Run(flight) => Some((flight.queue, flight.fence)),
+        _ => None,
+    }));
+}
+
 /// The thread that lands flights ([`late`]): as soon as the card has run
 /// the first flights of the line it takes them, with what follows them,
 /// and does what they left to do ([`Host::relay_land`]); else it waits for
@@ -6551,6 +6562,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut fences: Vec<Option<(usize, u64)>> = Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -6560,14 +6572,7 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                flight_fences(&line.line, &mut fences);
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 let n = landable(&fences, completed);
@@ -6577,13 +6582,11 @@ fn relay_worker() {
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
+                line.in_hand.clear();
+                line.in_hand.extend(items.iter().filter_map(|l| match l {
+                    Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+                    _ => None,
+                }));
                 break Ok(items);
             }
         };
@@ -17676,5 +17679,55 @@ mod reuse_c_late_blocked_tests {
         assert_eq!(after_empty.0, seed2_written);
         assert_eq!(after_empty.1, seed2_by_copy);
         assert!(after_empty.2 >= second.2 && after_empty.3 >= second.3);
+    }
+}
+
+#[cfg(test)]
+mod reuse_c_relay_tests {
+    use super::{Flight, Late, flight_fences};
+
+    fn flight(queue: usize, fence: u64) -> Late {
+        Late::Run(Flight {
+            number: 1,
+            queue,
+            fence,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            closed: Vec::new(),
+            backs: Vec::new(),
+            touch: None,
+            layers: Vec::new(),
+            sent_at: Default::default(),
+        })
+    }
+
+    #[test]
+    fn flight_fences_maps_the_line_and_reuses_its_buffer() {
+        let line = vec![
+            flight(0, 10),
+            Late::Write(0x1000, crate::queue::Written::Value(3), 8, 0),
+            Late::Signal(0x2000, 5),
+            flight(1, 7),
+        ];
+        let mut fences: Vec<Option<(usize, u64)>> = vec![Some((9, 9)); 8];
+        fences.reserve(16);
+        let ptr = fences.as_ptr();
+        let capacity = fences.capacity();
+
+        flight_fences(&line, &mut fences);
+        assert_eq!(fences, vec![Some((0, 10)), None, None, Some((1, 7))]);
+        assert_eq!(fences.as_ptr(), ptr, "flight_fences allocated a new buffer");
+        assert!(fences.capacity() >= capacity);
+
+        flight_fences(&line[..1], &mut fences);
+        assert_eq!(fences, vec![Some((0, 10))]);
+        assert_eq!(fences.as_ptr(), ptr);
+        assert!(fences.capacity() >= capacity);
+
+        flight_fences(&[], &mut fences);
+        assert!(fences.is_empty());
+        assert_eq!(fences.as_ptr(), ptr);
     }
 }
