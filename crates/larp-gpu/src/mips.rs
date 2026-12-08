@@ -544,6 +544,18 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Prepends unprocessed ops back to the front of `OPS` in their original FIFO
+/// order when `Host::mips_send` defers the rest of a streaming burst to the
+/// next frame.
+pub(crate) fn put_back(mut rest: Vec<Op>) {
+    if rest.is_empty() {
+        return;
+    }
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    rest.append(&mut *queued);
+    *queued = rest;
+}
+
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
