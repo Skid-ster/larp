@@ -23,8 +23,11 @@
 //!   fed by a channel, to a temporary name and renamed when complete: a
 //!   file under an entry's name is always whole. The one lock shared with
 //!   creation is the map of blobs still queued, held for a lookup, an
-//!   insert or a removal and never over a disk call. What the queue holds
-//!   when the process is killed is lost and compiled again by the next run.
+//!   insert or a removal and never over a disk call. The queue is bounded
+//!   by the bytes it holds (`LARP_PIPELINE_BLOBS_QUEUE_MB`): an entry that
+//!   would take it over the cap is dropped and compiled again by the next
+//!   run. What the queue holds when the process is killed is lost and
+//!   compiled again by the next run.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
 //!   build (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
 //!   also for a blob it finds damaged) or of another description
@@ -91,7 +94,52 @@ enum Scope<'a> {
     Wine { pix: bool, vkd3d: Option<&'a str> },
 }
 
-type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
+/// The blobs in the writer's queue: by name, with the bytes they hold (each
+/// entry's blob counted once, so the queue's size is known without walking
+/// it).
+#[derive(Default)]
+struct Queued {
+    map: HashMap<String, Arc<[u8]>>,
+    bytes: u64,
+}
+
+impl Queued {
+    /// Adds `blob` under `name` if the queue holds at most `cap` bytes with
+    /// it: whether it did. A blob already under `name` is freed first, and
+    /// one that would take the queue over `cap` (a cap of 0 takes none) is
+    /// not added, the one under its name staying.
+    fn push(&mut self, name: &str, blob: Arc<[u8]>, cap: u64) -> bool {
+        let old = self.map.get(name).map_or(0, |b| b.len() as u64);
+        let len = blob.len() as u64;
+        if cap == 0 || self.bytes - old + len > cap {
+            return false;
+        }
+        self.bytes = self.bytes - old + len;
+        self.map.insert(name.to_owned(), blob);
+        true
+    }
+
+    fn get(&self, name: &str) -> Option<&Arc<[u8]>> {
+        self.map.get(name)
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        self.map.contains_key(name)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Removes the entry under `name`, if any, and its bytes with it.
+    fn remove(&mut self, name: &str) -> Option<Arc<[u8]>> {
+        let blob = self.map.remove(name)?;
+        self.bytes -= blob.len() as u64;
+        Some(blob)
+    }
+}
+
+type Pending = Mutex<Queued>;
 
 struct Store {
     entries: Option<PathBuf>,
@@ -106,6 +154,9 @@ struct Store {
     /// for the run's store, given outright by tests so that none of them
     /// depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the environment.
     retained_cap: u64,
+    /// The most bytes the writer's queue holds ([`queued_cap`]): a blob past
+    /// it is dropped and compiled again by the next run.
+    queue_cap: u64,
 }
 
 /// The blobs retained in process with no folder for them ([`retain`]):
@@ -133,6 +184,27 @@ fn retained_cap(value: Option<&str>) -> u64 {
 fn retained_cap_now() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
     *CAP.get_or_init(|| retained_cap(std::env::var("LARP_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
+}
+
+/// What the writer's queue holds at most when `LARP_PIPELINE_BLOBS_QUEUE_MB`
+/// is not set.
+const QUEUED_MB_DEFAULT: u64 = 512;
+
+/// What the blobs in the writer's queue may take, in bytes
+/// (`LARP_PIPELINE_BLOBS_QUEUE_MB`, [`QUEUED_MB_DEFAULT`] if unset or not a
+/// number; 0 queues none). Unbounded, a warmup at the menu queued the blobs
+/// of 102,687 pipelines (17 GB read), and the queue grew with every pipeline
+/// the title made while the writer fell behind.
+fn queued_cap(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(QUEUED_MB_DEFAULT)
+        .saturating_mul(1 << 20)
+}
+
+fn queued_cap_now() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| queued_cap(std::env::var("LARP_PIPELINE_BLOBS_QUEUE_MB").ok().as_deref()))
 }
 
 /// Retains `blob` under `name` in `map` for this process, the oldest
@@ -163,6 +235,10 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
 
 impl Store {
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
+        Self::with_caps(root, scope, retained_cap, queued_cap_now())
+    }
+
+    fn with_caps(root: &Path, scope: Scope<'_>, retained_cap: u64, queue_cap: u64) -> Self {
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
@@ -174,7 +250,7 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap, queue_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
@@ -614,6 +690,8 @@ struct Counts {
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    /// Entries dropped because the queue held its cap ([`queued_cap`]).
+    queue_dropped: AtomicU64,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -638,6 +716,7 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    queue_dropped: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -814,10 +893,20 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
-        retain(&mut pending, &mut retained, name, blob, store.retained_cap);
+        retain(&mut pending.map, &mut retained, name, blob, store.retained_cap);
         return;
     };
-    pending.insert(name.to_owned(), blob.clone());
+    if !pending.push(name, blob.clone(), store.queue_cap) {
+        let dropped = COUNTS.queue_dropped.fetch_add(1, Relaxed) + 1;
+        if dropped == 1 {
+            tracing::warn!(
+                cap_mb = store.queue_cap >> 20,
+                "pipeline blobs: the writer's queue holds its cap (LARP_PIPELINE_BLOBS_QUEUE_MB), this entry \
+                 is not kept; each dropped blob is compiled again by the next run"
+            );
+        }
+        return;
+    }
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
@@ -987,6 +1076,7 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_dropped = COUNTS.queue_dropped.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),
@@ -995,8 +1085,9 @@ fn say(at: &str) {
         blob_mb = %blob_mb,
         "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
          on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
-         thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
-         with a blob and without by kind, and the MB of the blobs created with by kind"
+         thread and their MB, its queue now and at most, the entries dropped past its cap, and the times: \
+         writes, GetCachedBlob, reads, creation with a blob and without by kind, and the MB of the blobs \
+         created with by kind"
     );
 }
 
@@ -1004,4 +1095,108 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+/// The byte cap of the writer's queue ([`Queued`], [`queued_cap`]): stores
+/// here are given their cap outright ([`Store::with_caps`]), so none of these
+/// depends on `LARP_PIPELINE_BLOBS_QUEUE_MB` in the environment.
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    const IDENTITY: WindowsIdentity = WindowsIdentity { adapter: [0xA1; 32], driver: 10, pix: false };
+
+    fn scratch(what: &str) -> PathBuf {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("larp-blobs-queue-{}-{what}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn bytes(len: usize) -> Arc<[u8]> {
+        vec![0xAB; len].into()
+    }
+
+    /// The queue counts the bytes of the blobs it holds and takes one only
+    /// while they stay within the cap: one over it is not added (the one
+    /// under its name staying), a replaced one is counted once, and a
+    /// removal frees its bytes.
+    #[test]
+    fn queued_blobs_are_bounded_by_their_bytes() {
+        let mut queued = Queued::default();
+        assert!(queued.is_empty());
+        assert!(queued.push("a", bytes(4), 10));
+        assert_eq!(queued.bytes, 4);
+        assert!(!queued.push("b", bytes(7), 10), "4 + 7 is over 10");
+        assert!(!queued.contains_key("b"));
+        assert_eq!(queued.bytes, 4);
+        assert!(queued.push("a", bytes(6), 10), "a replacement frees the old first");
+        assert_eq!(queued.bytes, 6);
+        assert_eq!(queued.get("a").unwrap().len(), 6);
+        assert!(!queued.push("c", bytes(5), 10), "6 + 5 is over 10");
+        assert!(queued.push("c", bytes(4), 10), "exactly at the cap stays");
+        assert_eq!(queued.bytes, 10);
+        assert_eq!(queued.remove("a").unwrap().len(), 6);
+        assert_eq!(queued.bytes, 4);
+        assert!(queued.remove("nothing").is_none());
+        // One blob over the cap from empty is not queued either.
+        let mut empty = Queued::default();
+        assert!(!empty.push("big", bytes(11), 10));
+        assert!(empty.is_empty());
+        assert_eq!(empty.bytes, 0);
+        // A cap of 0 queues nothing.
+        assert!(!empty.push("none", bytes(0), 0));
+        assert_eq!(empty.bytes, 0);
+    }
+
+    #[test]
+    fn queued_cap_reads_megabytes_with_a_default() {
+        assert_eq!(queued_cap(None), QUEUED_MB_DEFAULT << 20);
+        assert_eq!(queued_cap(Some("not a number")), QUEUED_MB_DEFAULT << 20);
+        assert_eq!(queued_cap(Some(" 16 ")), 16 << 20);
+        assert_eq!(queued_cap(Some("0")), 0);
+        assert_eq!(queued_cap(Some(&u64::MAX.to_string())), u64::MAX);
+    }
+
+    /// Past the cap an entry is dropped (its blob is a cache: the pipeline was
+    /// made and is returned all the same), the queue's bytes stay within the
+    /// cap, and the writer still drains what was accepted, freeing room for
+    /// the next.
+    #[test]
+    fn keep_drops_past_the_queue_cap_and_the_writer_frees_the_room() {
+        let root = scratch("keep");
+        let store = Store::with_caps(&root, Scope::NativeWindows(Some(IDENTITY)), RETAINED_MB_DEFAULT << 20, 64);
+        let dropped_before = COUNTS.queue_dropped.load(Relaxed);
+
+        keep(&store, "big", bytes(1000), false);
+        {
+            let queued = store.pending.lock().unwrap();
+            assert!(queued.is_empty(), "a blob over the cap is not queued");
+            assert_eq!(queued.bytes, 0);
+        }
+        assert_eq!(COUNTS.queue_dropped.load(Relaxed), dropped_before + 1);
+
+        keep(&store, "small", bytes(32), false);
+        assert!(store.pending.lock().unwrap().bytes <= 64);
+
+        // The writer writes it, and `forget` frees its bytes.
+        let began = Instant::now();
+        loop {
+            let queued = store.pending.lock().unwrap();
+            if queued.is_empty() {
+                assert_eq!(queued.bytes, 0);
+                break;
+            }
+            drop(queued);
+            assert!(began.elapsed() < Duration::from_secs(5), "the writer did not drain the queue");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        keep(&store, "again", bytes(32), false);
+        assert_eq!(COUNTS.queue_dropped.load(Relaxed), dropped_before + 1, "room freed: not dropped");
+        assert!(store.pending.lock().unwrap().bytes <= 64);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
