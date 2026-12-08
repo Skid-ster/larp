@@ -5489,6 +5489,19 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
     }
 }
 
+/// Takes a card copy reading `from` and writing `to` into the card-copy
+/// list's buffers, unless one of them is already written there, a source
+/// is the destination, or the destination is already read there. Same
+/// decisions as the `Vec` membership it replaced, by set membership.
+fn card_take(reads: &mut FastSet<usize>, writes: &mut FastSet<usize>, from: &[usize], to: usize) -> bool {
+    if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
+        return false;
+    }
+    reads.extend(from.iter().copied());
+    writes.insert(to);
+    true
+}
+
 /// Before a submission sent ahead is checked against the flights: which of
 /// its steps the card can do in queue order instead ([`copy_late`],
 /// [`refresh_late`]); and, with [`fill_late`], counts its fills that meet
@@ -5597,16 +5610,8 @@ fn plan_card_order(runs: &[&HostList]) {
     let mut plan: FastMap<usize, Planned> = PLANNED.with(|p| std::mem::take(&mut *p.borrow_mut()));
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
-    fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
-        if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
-            return false;
-        }
-        reads.extend(from.iter().copied());
-        writes.push(to);
-        true
-    }
+    let mut reads: FastSet<usize> = FastSet::default();
+    let mut writes: FastSet<usize> = FastSet::default();
     for (n, t) in items.iter().enumerate() {
         match t.kind {
             1 if fill_late() => {
@@ -5705,7 +5710,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         return Err("its copies meet another card copy of the list");
                     }
                     for &to in &tos {
-                        take(&mut reads, &mut writes, &[key(&source)], to);
+                        card_take(&mut reads, &mut writes, &[key(&source)], to);
                     }
                     Ok(Planned::Copy(source, dest, src, len, extra))
                 })();
@@ -5759,7 +5764,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         sources.push(o);
                         pieces.push((source, a, b));
                     }
-                    if !take(&mut reads, &mut writes, &sources, mine) {
+                    if !card_take(&mut reads, &mut writes, &sources, mine) {
                         return Err("its copies meet another card copy of the list");
                     }
                     Ok(Planned::Refresh(pieces))
@@ -17171,5 +17176,74 @@ mod waits_bucket_tests {
         fill_waits_buckets(&mut buckets, &FastMap::default(), 3);
         assert_eq!(buckets.len(), 3);
         assert!(buckets.iter().all(|b| b.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod plan_card_take_tests {
+    use super::{FastSet, card_take};
+
+    // The decision the `Vec` version made, kept as the reference.
+    fn vec_take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
+        if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
+            return false;
+        }
+        reads.extend(from.iter().copied());
+        writes.push(to);
+        true
+    }
+
+    fn sorted(mut values: Vec<usize>) -> Vec<usize> {
+        values.sort_unstable();
+        values.dedup();
+        values
+    }
+
+    #[test]
+    fn plan_card_take_fastset_matches_vec_reference() {
+        let mut fast_reads: FastSet<usize> = FastSet::default();
+        let mut fast_writes: FastSet<usize> = FastSet::default();
+        let mut vec_reads: Vec<usize> = Vec::new();
+        let mut vec_writes: Vec<usize> = Vec::new();
+        let fixed: Vec<(Vec<usize>, usize)> = vec![
+            (vec![1, 2], 3),
+            (vec![1], 3),
+            (vec![3], 4),
+            (vec![4, 4], 5),
+            (Vec::new(), 1),
+            (vec![2, 6], 6),
+            (vec![7], 8),
+            (vec![8], 7),
+            (vec![6], 2),
+            (vec![9], 9),
+        ];
+        let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
+        let mut next = || -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let fuzz: Vec<(Vec<usize>, usize)> = (0..500)
+            .map(|_| {
+                let from: Vec<usize> = (0..next() % 3).map(|_| 1 + next() % 9).collect();
+                (from, 1 + next() % 9)
+            })
+            .collect();
+        for (n, (from, to)) in fixed.into_iter().chain(fuzz).enumerate() {
+            let got = card_take(&mut fast_reads, &mut fast_writes, &from, to);
+            let want = vec_take(&mut vec_reads, &mut vec_writes, &from, to);
+            assert_eq!(got, want, "step {n}: from {from:?}, to {to}");
+            assert_eq!(
+                sorted(fast_reads.iter().copied().collect()),
+                sorted(vec_reads.clone()),
+                "reads at step {n}"
+            );
+            assert_eq!(
+                sorted(fast_writes.iter().copied().collect()),
+                sorted(vec_writes.clone()),
+                "writes at step {n}"
+            );
+        }
     }
 }
