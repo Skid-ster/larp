@@ -5425,6 +5425,11 @@ thread_local! {
     /// The submitting thread's plan for the submission it prepares.
     static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
         std::cell::RefCell::new(FastMap::default());
+    /// The plan's waits bucketed by list index in the submission they are
+    /// waited for before: reused across submissions on this thread, sized
+    /// to the submission's runs each time ([`fill_waits_buckets`]).
+    static WAITS_BUCKETS: std::cell::RefCell<Vec<Vec<(usize, usize)>>> =
+        std::cell::RefCell::new(Vec::new());
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -5433,6 +5438,29 @@ fn planned(step: &Step) -> bool {
         let p = p.borrow();
         !p.is_empty() && p.contains_key(&(step as *const Step as usize))
     })
+}
+
+/// Buckets `planned`'s waits by their list in one pass over its values,
+/// sized to `runs_len` (inner buckets cleared; a wait whose list is past
+/// the submission's runs is dropped). Order within a bucket follows the
+/// map, as the per-run `filter_map` it replaces did; the wait that reads
+/// a bucket only asks `any`, which does not depend on that order.
+fn fill_waits_buckets(buckets: &mut Vec<Vec<(usize, usize)>>, planned: &FastMap<usize, Planned>, runs_len: usize) {
+    if buckets.len() < runs_len {
+        buckets.resize_with(runs_len, Vec::new);
+    } else {
+        buckets.truncate(runs_len);
+    }
+    for bucket in buckets.iter_mut() {
+        bucket.clear();
+    }
+    for wait in planned.values() {
+        if let Planned::Wait(list, from, to) = wait
+            && *list < runs_len
+        {
+            buckets[*list].push((*from, *to));
+        }
+    }
 }
 
 /// Since the last frame-rate line: title buffer copies done on the card
@@ -10167,18 +10195,23 @@ impl Host {
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        // The plan's waits in one pass into this thread's reused buckets,
+        // taken out for the loop (and put back after it) so no thread-local
+        // borrow is held across a wait.
+        let mut buckets = WAITS_BUCKETS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        if any_waits {
+            PLANNED.with(|p| {
+                let planned = p.borrow();
+                fill_waits_buckets(&mut buckets, &planned, runs.len());
+            });
+        }
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
             if any_waits {
-                let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                    p.borrow().values().filter_map(|v| match v {
-                        &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                        _ => None,
-                    }).collect()
-                });
+                let waits = &buckets[i];
                 if !waits.is_empty() {
                     let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                     if met(&line()) {
@@ -10234,6 +10267,7 @@ impl Host {
                 ends.push(lists.len());
             }
         }
+        WAITS_BUCKETS.with(|b| *b.borrow_mut() = buckets);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
@@ -17048,5 +17082,94 @@ mod nvidia_driver_version_tests {
             Host::nvidia_driver_version_from_umd(0x0020_0000_0010_0680),
             61_664
         );
+    }
+}
+
+#[cfg(test)]
+mod waits_bucket_tests {
+    use super::{FastMap, Line, Planned, fill_waits_buckets, touches};
+
+    fn planned_with_waits() -> FastMap<usize, Planned> {
+        let mut planned: FastMap<usize, Planned> = FastMap::default();
+        for (n, wait) in [
+            (0usize, 0x100usize, 0x140usize),
+            (0, 0x180, 0x1a0),
+            (1, 0x120, 0x160),
+            (2, 0x300, 0x340),
+            (2, 0x100, 0x140),
+            (3, 0x200, 0x240),
+            (4, 0x400, 0x440),
+            (99, 0x500, 0x540),
+        ]
+        .iter()
+        .enumerate()
+        {
+            planned.insert(0x1000 + n * 16, Planned::Wait(wait.0, wait.1, wait.2));
+        }
+        planned
+    }
+
+    fn sorted(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        ranges.sort_unstable();
+        ranges
+    }
+
+    #[test]
+    fn waits_bucket_matches_filter_map_and_met_over_written_grid() {
+        let planned = planned_with_waits();
+        let runs_len = 4;
+        let mut buckets: Vec<Vec<(usize, usize)>> = vec![vec![(999, 1000)], vec![(888, 889), (777, 778)]];
+        fill_waits_buckets(&mut buckets, &planned, runs_len);
+        assert_eq!(buckets.len(), runs_len);
+        for i in 0..runs_len {
+            let expected: Vec<(usize, usize)> = planned
+                .values()
+                .filter_map(|v| match v {
+                    &Planned::Wait(l, a, b) if l == i => Some((a, b)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sorted(buckets[i].clone()), sorted(expected), "run {i}");
+        }
+        let written_grid: Vec<Vec<(usize, usize)>> = vec![
+            Vec::new(),
+            vec![(0x100, 0x140)],
+            vec![(0x140, 0x180)],
+            vec![(0x120, 0x1a0)],
+            vec![(0x200, 0x240), (0x300, 0x340)],
+            vec![(0x0, 0x1000)],
+        ];
+        for written in &written_grid {
+            let line = Line {
+                line: Vec::new(),
+                written: written.clone(),
+                by_copy: Vec::new(),
+                lists: 0,
+                settling: false,
+                poke: false,
+                landed: Vec::new(),
+                in_hand: Vec::new(),
+            };
+            for i in 0..runs_len {
+                let met_bucket = buckets[i].iter().any(|&(a, b)| touches(&line.written, a, b));
+                let expected: Vec<(usize, usize)> = planned
+                    .values()
+                    .filter_map(|v| match v {
+                        &Planned::Wait(l, a, b) if l == i => Some((a, b)),
+                        _ => None,
+                    })
+                    .collect();
+                let met_expected = expected.iter().any(|&(a, b)| touches(&line.written, a, b));
+                assert_eq!(met_bucket, met_expected, "run {i} written {written:?}");
+            }
+        }
+        fill_waits_buckets(&mut buckets, &planned, runs_len);
+        assert_eq!(sorted(buckets[0].clone()), vec![(0x100, 0x140), (0x180, 0x1a0)]);
+        fill_waits_buckets(&mut buckets, &planned, 2);
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(sorted(buckets[1].clone()), vec![(0x120, 0x160)]);
+        fill_waits_buckets(&mut buckets, &FastMap::default(), 3);
+        assert_eq!(buckets.len(), 3);
+        assert!(buckets.iter().all(|b| b.is_empty()));
     }
 }
