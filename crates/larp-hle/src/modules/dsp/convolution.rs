@@ -31,6 +31,8 @@ pub(super) struct ConvolutionState {
     num_partitions: usize,
     ring: Vec<Spectrum>,
     ring_head: usize,
+    quiet: usize,
+    ir_silent: bool,
     fft_buf: Box<Spectrum>,
 }
 
@@ -61,13 +63,29 @@ impl ConvolutionState {
         if num_partitions == 0 {
             return None;
         }
+        // Trailing all-zero IR partitions contribute nothing; trimming them skips wasted MACs.
+        while num_partitions > 1
+            && ir_slice[(num_partitions - 1) * FFT_SIZE..num_partitions * FFT_SIZE]
+                .iter()
+                .all(|&v| v == 0.0)
+        {
+            num_partitions -= 1;
+        }
         let mut ir_partitions = Vec::with_capacity(num_partitions);
+        let mut ir_silent = true;
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
             let mut spec = Spectrum::ZERO;
             for b in 0..HALF_BINS {
-                spec.re[b] = part[2 * b];
-                spec.im[b] = part[2 * b + 1];
+                let re = part[2 * b];
+                let im = part[2 * b + 1];
+                let re = if re.is_finite() { re } else { 0.0 };
+                let im = if im.is_finite() { im } else { 0.0 };
+                if re != 0.0 || im != 0.0 {
+                    ir_silent = false;
+                }
+                spec.re[b] = re;
+                spec.im[b] = im;
             }
             ir_partitions.push(spec);
         }
@@ -76,18 +94,46 @@ impl ConvolutionState {
             num_partitions,
             ring: vec![Spectrum::ZERO; num_partitions],
             ring_head: 0,
+            quiet: usize::MAX,
+            ir_silent,
             fft_buf: Box::new(Spectrum::ZERO),
         })
     }
 
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        if self.ir_silent {
+            output[..BLOCK_SIZE].fill(0.0);
+            return;
+        }
         let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
         let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
 
+        let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
+        self.quiet = if silent {
+            self.quiet.saturating_add(1)
+        } else {
+            0
+        };
         let plan = fft_plan();
-        pack_zero_padded_input(input, &mut self.fft_buf, plan);
-        fft1024::<false, true>(&mut self.fft_buf, plan);
-        r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
+        if silent {
+            self.ring[self.ring_head] = Spectrum::ZERO;
+            if self.quiet >= self.num_partitions {
+                self.ring_head = ring_next(self.ring_head, self.num_partitions);
+                output.fill(0.0);
+                return;
+            }
+        } else {
+            let sanitized;
+            let clean = if input.iter().any(|v| !v.is_finite()) {
+                sanitized = input.map(|v| if v.is_finite() { v } else { 0.0 });
+                &sanitized
+            } else {
+                input
+            };
+            pack_zero_padded_input(clean, &mut self.fft_buf, plan);
+            fft1024::<false, true>(&mut self.fft_buf, plan);
+            r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
+        }
 
         let n = self.num_partitions;
         let head = self.ring_head;
@@ -186,6 +232,38 @@ mod tests {
         only_sentinel[0] = f32::from_bits(IR_SENTINEL);
         let empty_desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &only_sentinel);
         assert!(ConvolutionState::from_desc(&empty_desc).is_none());
+    }
+
+    #[test]
+    fn convolution_trims_trailing_zero_ir_partitions_and_guards_silence_and_nans() {
+        let mut ir = vec![0.0f32; FFT_SIZE * 4];
+        ir[2 * 4] = 1.0;
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut conv = ConvolutionState::from_desc(&desc).expect("trimmed convolution");
+        assert_eq!(conv.num_partitions, 1);
+        assert!(!conv.ir_silent);
+
+        let silent_ir = vec![f32::NAN; FFT_SIZE * 2];
+        let silent_desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &silent_ir);
+        let mut silent_conv = ConvolutionState::from_desc(&silent_desc).expect("silent IR");
+        assert!(silent_conv.ir_silent);
+        let mut out = vec![123.0f32; BLOCK_SIZE];
+        silent_conv.process(&vec![1.0f32; BLOCK_SIZE], &mut out, [1.0, 1.0]);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        // Non-finite inputs sanitize to 0 and still return finite outputs.
+        let mut noisy = vec![0.0f32; BLOCK_SIZE];
+        noisy[0] = f32::NAN;
+        noisy[1] = f32::INFINITY;
+        noisy[2] = 0.5;
+        conv.process(&noisy, &mut out, [1.0, 1.0]);
+        assert!(out.iter().all(|s| s.is_finite()));
+
+        // Consecutive silent input blocks clear the delay ring and enter bypass cleanly.
+        let zeros = vec![0.0f32; BLOCK_SIZE];
+        conv.process(&zeros, &mut out, [1.0, 1.0]);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert!(conv.quiet >= conv.num_partitions);
     }
 
     #[test]
