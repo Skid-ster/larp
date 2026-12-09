@@ -281,7 +281,75 @@ impl Spans {
     }
 }
 
+#[cfg(test)]
+mod constants_tests;
 mod copy_stream;
+
+/// The GPU state of the list constants buffer ([`HostList::card_constants_at`]),
+/// as the recording list last left it: `Unknown` before its first copy (the
+/// buffer starts in COMMON, which needs no transition into COPY_DEST).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConstantsState {
+    Unknown,
+    Readable,
+    CopyDest,
+}
+
+/// The constants buffer's copy window across one bind: copies in one bind
+/// share a single transition in and a single flip back at bind end.
+struct ConstantsWindow {
+    used: u64,
+    state: ConstantsState,
+    /// A UAV barrier is owed before the next copy: at creation, after a
+    /// flip back to readable, after a reset, and after work that may have
+    /// written a copy's source.
+    barrier: bool,
+}
+
+impl ConstantsWindow {
+    fn new() -> Self {
+        Self {
+            used: 0,
+            state: ConstantsState::Unknown,
+            barrier: true,
+        }
+    }
+
+    /// `(transition_in, uav)` the next copy owes.
+    fn before_copy(&self) -> (bool, bool) {
+        (self.state == ConstantsState::Readable, self.barrier)
+    }
+
+    fn copied(&mut self) {
+        self.state = ConstantsState::CopyDest;
+        self.barrier = false;
+    }
+
+    /// Flip COPY_DEST back to a read state, once: true if it flipped.
+    fn bind_end(&mut self) -> bool {
+        if self.state == ConstantsState::CopyDest {
+            self.state = ConstantsState::Readable;
+            self.barrier = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unknown GPU work may have written the next copy's source: the next
+    /// copy pays the UAV barrier again.
+    fn maybe_wrote_source(&mut self) {
+        self.barrier = true;
+    }
+}
+
+/// Every read state a shader's constant buffer takes: as a root view and
+/// through a raw view (a table's constants).
+const CONSTANTS_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
+);
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -2657,7 +2725,7 @@ pub(crate) struct HostList {
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
-    card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    card_constants: Mutex<Option<(ID3D12Resource, ConstantsWindow)>>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -11410,9 +11478,12 @@ impl HostList {
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
+            // Every submission of the list has run: the buffer is free. Its
+            // GPU state is the recording's, not this list's to reset: keep
+            // it, and only forget where the next bind's copies start (the
+            // UAV barrier is owed again).
+            c.1.used = 0;
+            c.1.barrier = true;
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
@@ -12010,40 +12081,65 @@ impl HostList {
         if c.is_none() {
             let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
             name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0, false));
+            *c = Some((buffer, ConstantsWindow::new()));
         }
-        let (buffer, used, readable) = c.as_mut()?;
+        let (buffer, window) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
-        if *used + room > SIZE {
+        if window.used + room > SIZE {
             return None;
         }
-        let at = *used;
-        *used += room;
-        // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let at = window.used;
+        window.used += room;
+        let (transition_in, uav) = window.before_copy();
         // SAFETY: an open list; both buffers are live and the ranges inside
-        // them (checked above).
+        // them (checked above). No trailing transition: the flip back to a
+        // read state is bind end's ([`Self::card_constants_bind_end`]), so
+        // copies within one bind share it.
         unsafe {
-            if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            if transition_in {
+                self.list
+                    .ResourceBarrier(&[transition(buffer, CONSTANTS_READ, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            if uav {
+                // What shaders of this list wrote to the copy before, first.
+                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
+            }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
-            *readable = true;
+            window.copied();
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
                 address as usize,
                 (address + len) as usize,
             ));
             Some((buffer.clone(), at))
+        }
+    }
+
+    /// Flip the constants buffer out of COPY_DEST at bind end, once: what
+    /// draws and dispatches read it in. A bind with no copy flips nothing.
+    pub(crate) fn card_constants_bind_end(&self) {
+        let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((buffer, window)) = c.as_mut() {
+            if window.bind_end() {
+                let buffer: &ID3D12Resource = buffer;
+                // SAFETY: an open list and a live buffer left in COPY_DEST by
+                // this bind's copies.
+                unsafe {
+                    self.list
+                        .ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, CONSTANTS_READ)]);
+                }
+            }
+        }
+    }
+
+    /// Re-arm the constants copy's UAV barrier: GPU work whose writes to a
+    /// later copy's source are not ruled out has been recorded.
+    pub(crate) fn card_constants_maybe_wrote_source(&self) {
+        if let Some((_, window)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            window.maybe_wrote_source();
         }
     }
 

@@ -814,6 +814,17 @@ struct UploadBlock {
 #[cfg(feature = "diagnostics")]
 static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// At bind scope: every exit of `bind` (the `true` and each `return false`)
+/// flips the list constants buffer out of COPY_DEST, so no later draw reads
+/// it as a copy destination.
+struct ConstantsBind<'a>(&'a HostList);
+
+impl Drop for ConstantsBind<'_> {
+    fn drop(&mut self) {
+        self.0.card_constants_bind_end();
+    }
+}
+
 impl Drop for State {
     fn drop(&mut self) {
         for &(heap, first, n) in &self.dynamic {
@@ -3195,6 +3206,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _constants = ConstantsBind(list);
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -3327,6 +3339,8 @@ impl State {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
+                // What memory_ready recorded may write a later copy's source.
+                list.card_constants_maybe_wrote_source();
                 Some(ready)
             } else {
                 None
