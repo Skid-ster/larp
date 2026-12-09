@@ -5534,6 +5534,7 @@ impl State {
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
+                built.owed_clear();
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
                 built.slot_gen.clear();
@@ -5571,6 +5572,17 @@ impl State {
                     .filter(|old| same_shape(e, *old));
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
+                // The entry the aggregate still counts at this slot: the
+                // list before's at it, or this fresh entry where none was.
+                let was = built
+                    .at
+                    .get(k as usize)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_sub(1)
+                    .and_then(|j| built.before.get(j as usize))
+                    .copied()
+                    .unwrap_or(e);
                 // Carried: a staged view's slot or the null slot, bytes'
                 // place, the place of constants the card reads in place.
                 let carries = |old: u32| carryable(old, was_bytes, built.words[k as usize]);
@@ -5583,6 +5595,7 @@ impl State {
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
                         };
+                        built.owed_note(old, built.entries[i]);
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -5612,8 +5625,9 @@ impl State {
                 built.at[k as usize] = i as u16 + 1;
                 slot_remember(&mut built.slot_gen, &mut built.slot_records, k, record.as_ref());
                 built.entries[i] = walked(e, &entry);
+                built.owed_note(was, built.entries[i]);
             }
-            built.owe();
+            debug_assert!(built.owed_consistent());
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -5639,6 +5653,7 @@ impl State {
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
+            let mut pending = Vec::new();
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
@@ -5658,9 +5673,16 @@ impl State {
                 };
                 changed |= entry.word != *word;
                 *word = entry.word;
+                let was = *e;
                 *e = walked(*e, &entry);
+                if (was & OWED != 0) != (*e & OWED != 0) {
+                    pending.push((was, *e));
+                }
             }
-            built.owe();
+            for (was, now) in pending {
+                built.owed_note(was, now);
+            }
+            debug_assert!(built.owed_consistent());
             if changed {
                 let Some(place) = self.put(list, heap_key, host, &built.words) else {
                     built.made = false;
@@ -5682,14 +5704,22 @@ impl State {
             if opened {
                 tablefill::add(N::Opened, 1);
             }
+            let mut pending = Vec::new();
             for e in &mut built.entries {
+                let was = *e;
                 match Lasts::of(*e) {
                     Lasts::Counts if emptied => *e |= OWED,
                     Lasts::Opening if opened => *e |= OWED,
                     _ => {}
                 }
+                if (was & OWED != 0) != (*e & OWED != 0) {
+                    pending.push((was, *e));
+                }
             }
-            built.owe();
+            for (was, now) in pending {
+                built.owed_note(was, now);
+            }
+            debug_assert!(built.owed_consistent());
             built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
@@ -5709,9 +5739,9 @@ impl State {
             let e = built.entries[i];
             worked += 1;
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
-                built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
-                built.owed -= 1;
-                built.owing[k as usize / 64] &= !(1 << (k % 64));
+                let cleared = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                built.entries[i] = cleared;
+                built.owed_note(e, cleared);
             }
         };
         for at in 0..built.owing.len().min(reads.bits.len()) {
@@ -7228,19 +7258,55 @@ fn slot_remember(slot_gen: &mut [u64], slot_records: &mut [Option<[u64; 4]>], k:
     }
 }
 
+#[cfg(test)]
+mod draw_tests;
+
 impl Built {
-    /// Sets `owed` and `owing` by the entries that are [`OWED`].
-    fn owe(&mut self) {
+    /// Empties the owed aggregate: `owed` and every word of `owing`, sized
+    /// by `words` as a recompute's were.
+    fn owed_clear(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+    }
+
+    /// Notes one entry's edit `was` -> `now` in the owed aggregate: owed
+    /// after and not before sets its slot's bit and adds one; owed before
+    /// and not after clears the bit and drops one. No change: no note.
+    fn owed_note(&mut self, was: u32, now: u32) {
+        let owed_was = was & OWED != 0;
+        let owed_now = now & OWED != 0;
+        if owed_was == owed_now {
+            return;
+        }
+        let k = (now & crate::tablefill::INDEX) as usize;
+        if owed_now {
+            self.owing[k / 64] |= 1 << (k % 64);
+            self.owed += 1;
+        } else {
+            debug_assert!(self.owed > 0);
+            self.owing[k / 64] &= !(1 << (k % 64));
+            self.owed -= 1;
+        }
+    }
+
+    /// Whether `owed` and `owing` say exactly the entries that are
+    /// [`OWED`]: the oracle at a recompute's former sites, reached only
+    /// through `debug_assert!` there, so it costs nothing in release.
+    fn owed_consistent(&self) -> bool {
+        if self.owing.len() != self.words.len().div_ceil(64) {
+            return false;
+        }
+        let mut owed = 0u32;
         for &e in &self.entries {
             if e & OWED != 0 {
-                let k = (e & crate::tablefill::INDEX) as usize;
-                self.owing[k / 64] |= 1 << (k % 64);
-                self.owed += 1;
+                owed += 1;
+                if !self.owes(e & crate::tablefill::INDEX) {
+                    return false;
+                }
             }
         }
+        owed == self.owed && self.owing.iter().map(|w| w.count_ones()).sum::<u32>() == self.owed
     }
 
     /// Whether the entry at slot `k` of the table is owed.
