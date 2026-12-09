@@ -1679,7 +1679,7 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyboardState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1870,26 +1870,12 @@ mod host {
         if !focused() {
             return Vec::new();
         }
-        // One snapshot for the whole scan instead of a query per virtual key.
-        let mut state = [0u8; 256];
-        // SAFETY: `state` is the 256-byte buffer the call fills, one byte per vk.
-        if unsafe { GetKeyboardState(state.as_mut_ptr()) } == 0 {
-            return Vec::new();
-        }
-        key_states(held_keys(&state))
-    }
-
-    /// Held virtual keys in a [`GetKeyboardState`] snapshot, in ascending vk order.
-    ///
-    /// A byte's high bit (0x80) is down. That is the same bit the old
-    /// `GetAsyncKeyState(vk) < 0` scan tested: the sign bit of its return is
-    /// the key-down bit, so `state[vk] & 0x80 != 0` keeps exactly the keys the
-    /// old filter kept, in the same range, exclusion and order.
-    fn held_keys(state: &[u8; 256]) -> impl Iterator<Item = u8> + '_ {
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        (0x08..=0xFE_u8).filter(move |&vk| {
-            !(0x10..=0x12).contains(&vk) && state[usize::from(vk)] & 0x80 != 0
-        })
+        let held = (0x08..=0xFE_u8)
+            .filter(|vk| !(0x10..=0x12).contains(vk))
+            // SAFETY: plain queries.
+            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
+        key_states(held)
     }
 
     #[cfg(test)]
@@ -1905,27 +1891,6 @@ mod host {
                 [b'A', b'B', b'Z']
             );
             assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
-        }
-
-        #[test]
-        fn held_keys_from_keyboard_state_keep_range_exclusions_and_order() {
-            let mut state = [0u8; 256];
-            // Down = high bit (0x80) set, mirroring the old `GetAsyncKeyState(vk) < 0`
-            // sign test; the low 0x01 bit alone ("pressed since last call") is not down.
-            state[0x07] = 0x80; // below the scanned range: excluded
-            state[0x08] = 0x80; // first scanned vk
-            state[0x10] = 0x80; // generic modifiers: excluded
-            state[0x11] = 0x80;
-            state[0x12] = 0x80;
-            state[0x13] = 0x80; // included right after the exclusion
-            state[b'B' as usize] = 0x81; // down (high bit set, low bit ignored)
-            state[b'A' as usize] = 0x80;
-            state[b'C' as usize] = 0x01; // low bit only: not down
-            state[0xFE] = 0x80; // last scanned vk
-            state[0xFF] = 0x80; // above the scanned range: excluded
-
-            let held: Vec<u8> = held_keys(&state).collect();
-            assert_eq!(held, [0x08, 0x13, b'A', b'B', 0xFE]);
         }
     }
 
