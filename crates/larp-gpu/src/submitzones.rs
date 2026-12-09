@@ -13,10 +13,13 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
+#[repr(usize)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -70,6 +73,79 @@ pub(crate) enum Place {
     Wait,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
+}
+
+/// How many [`Place`]s there are.
+const PLACES: usize = Place::FrameWait as usize + 1;
+
+/// Microseconds timed in each place since the last report.
+static PLACE_US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+/// Stretches timed in each place since the last report.
+static PLACE_STRETCHES: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+/// Each [`Place`]'s name in [`places_text`], in enum order.
+const NAMES: [&str; PLACES] = [
+    "lock",
+    "plan",
+    "blocked",
+    "sweep",
+    "begin",
+    "ask once",
+    "steps",
+    "preludes",
+    "flush",
+    "snapshots",
+    "pieces send",
+    "texture send",
+    "small send",
+    "card before",
+    "execute",
+    "after",
+    "sync",
+    "queue",
+    "join",
+    "most",
+    "land",
+    "release",
+    "present",
+    "signal",
+    "wait",
+    "frame wait",
+];
+
+thread_local! {
+    /// The places and stages this thread is in, innermost last: each with
+    /// when it began.
+    static TIMED: RefCell<Vec<(Place, Instant)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether places and stages are timed here (behind the report of the
+/// card's time, [`crate::cardzones::times`]).
+fn timing() -> bool {
+    crate::cardzones::times()
+}
+
+/// This thread enters `place`.
+fn begin(place: Place) {
+    if timing() {
+        TIMED.with(|timed| timed.borrow_mut().push((place, Instant::now())));
+    }
+}
+
+/// This thread leaves the innermost place or stage it is in.
+fn end() {
+    if timing() {
+        let ended = TIMED.with(|timed| timed.borrow_mut().pop());
+        if let Some((place, start)) = ended {
+            took(place, start.elapsed().as_micros() as u64);
+        }
+    }
+}
+
+/// `us` microseconds were spent in `place`, in one stretch of it.
+fn took(place: Place, us: u64) {
+    PLACE_US[place as usize].fetch_add(us, Relaxed);
+    PLACE_STRETCHES[place as usize].fetch_add(1, Relaxed);
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -133,6 +209,7 @@ pub(crate) struct Opened {
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    begin(place);
     if !larp_tracy::ON {
         return Opened { zone: None, outer: None };
     }
@@ -143,6 +220,7 @@ pub(crate) fn enter(place: Place) -> Opened {
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    begin(Place::Lock);
     if !larp_tracy::ON {
         return Opened { zone: None, outer: None };
     }
@@ -153,6 +231,7 @@ pub(crate) fn submission() -> Opened {
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        end();
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +246,8 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    end();
+    begin(place);
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +273,91 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+/// The places timed since the last report, heaviest first, each as ms a
+/// frame and stretches a frame over `frames`; a place with no stretch is
+/// left out. Taking the text resets the sums.
+fn places_text(frames: f64) -> String {
+    let mut rows: Vec<(usize, u64, u64)> = Vec::new();
+    for i in 0..PLACES {
+        let us = PLACE_US[i].swap(0, Relaxed);
+        let stretches = PLACE_STRETCHES[i].swap(0, Relaxed);
+        if stretches > 0 {
+            rows.push((i, us, stretches));
+        }
+    }
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    rows.iter()
+        .map(|&(i, us, stretches)| {
+            format!("{} {:.3} ({:.1})", NAMES[i], us as f64 / 1e3 / frames, stretches as f64 / frames)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Behind the report of the card's time (`LARP_CARD_TIMES`): the submit
+/// path's places since the last report, `frames` being the frames of that
+/// time.
+pub(crate) fn report(frames: f64) {
+    let text = places_text(frames);
+    if !text.is_empty() {
+        tracing::info!(
+            "the submit path's places (LARP_CARD_TIMES), per frame over {frames:.0} frames, heaviest first as ms a \
+             frame (stretches a frame): {text}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    #[test]
+    fn the_places_time_is_summed_by_place_and_shown_heaviest_first() {
+        took(Place::Lock, 1500);
+        took(Place::Lock, 500);
+        took(Place::Sweep, 250);
+        let text = places_text(1.0);
+        assert!(text.contains("lock 2.000 (2.0)"), "{text}");
+        assert!(text.contains("sweep 0.250 (1.0)"), "{text}");
+        assert!(text.find("lock").unwrap() < text.find("sweep").unwrap(), "{text}");
+        assert!(places_text(1.0).is_empty());
+    }
+
+    #[test]
+    fn names_are_in_place_order() {
+        assert_eq!(
+            NAMES,
+            [
+                "lock",
+                "plan",
+                "blocked",
+                "sweep",
+                "begin",
+                "ask once",
+                "steps",
+                "preludes",
+                "flush",
+                "snapshots",
+                "pieces send",
+                "texture send",
+                "small send",
+                "card before",
+                "execute",
+                "after",
+                "sync",
+                "queue",
+                "join",
+                "most",
+                "land",
+                "release",
+                "present",
+                "signal",
+                "wait",
+                "frame wait",
+            ]
+        );
+        assert_eq!(NAMES.len(), PLACES);
+    }
 }

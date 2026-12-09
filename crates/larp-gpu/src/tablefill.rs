@@ -347,6 +347,10 @@ pub(crate) enum N {
     RootConstantsSame,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
+    /// Microseconds a bind of a standing list took ([`bind_time`]).
+    BindUs,
+    /// Binds of a standing list timed ([`bind_time`]).
+    Binds,
     /// Fills whose layout has +10 or +12 set.
     OddLayouts,
 }
@@ -368,6 +372,25 @@ thread_local! {
 
 /// A thread's counts go to the total after this many additions.
 const TOGETHER: u32 = 256;
+
+/// The time a bind of a standing list takes (`crate::draw`'s
+/// `State::stand`: [`bind_time`]), until the guard goes.
+pub(crate) struct BindTime(Option<std::time::Instant>);
+
+/// A bind starting now, timed only where a report is printed (with the
+/// card's time, `crate::cardzones::times`).
+pub(crate) fn bind_time() -> BindTime {
+    BindTime(crate::cardzones::times().then(std::time::Instant::now))
+}
+
+impl Drop for BindTime {
+    fn drop(&mut self) {
+        if let Some(start) = self.0 {
+            add(N::BindUs, start.elapsed().as_micros() as u64);
+            add(N::Binds, 1);
+        }
+    }
+}
 
 /// Counts `by` of `n`. The recording threads count at every bind of every
 /// table, so each counts for itself and adds to the total [`TOGETHER`] at a
@@ -425,7 +448,8 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
+         {:.1} binds of a standing list taking {:.2} ms a frame{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -452,6 +476,8 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        at(N::Binds),
+        at(N::BindUs) / 1e3,
         carry_check_text(v),
     )
 }
@@ -485,4 +511,18 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod bind_time_tests {
+    use super::*;
+
+    #[test]
+    fn the_time_binding_a_table_is_summed_into_the_tables_report() {
+        let mut v = [0.0; COUNTS];
+        v[N::Binds as usize] = 3.0;
+        v[N::BindUs as usize] = 6000.0;
+        let text = text(&v);
+        assert!(text.contains("3.0 binds of a standing list taking 6.00 ms a frame"), "{text}");
+    }
 }

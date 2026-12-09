@@ -5487,6 +5487,7 @@ impl State {
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
+        let _bind = tablefill::bind_time();
         let writes = match described {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
