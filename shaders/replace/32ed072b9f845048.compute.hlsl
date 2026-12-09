@@ -82,7 +82,8 @@ void comp_main()
     if (0u != (asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min(((_64 >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((_67 >> 5u), 134217727u)).x) & (1u << (_67 & 31u))))
     {
         uint _108 = min((((_51.x + 160u) >> 5u) << 2u), 2147483584u);
-        uint _113 = asuint(asfloat(table_lists.Load<uint>((_108 >> 2u) * 4 + 0)));
+        uint __hlsl7_0 = asuint(asfloat(table_lists.Load<uint>((_108 >> 2u) * 4 + 0)));
+        uint _113 = __hlsl7_0;
         uint _114 = min(_113, NULL_SLOT);
         uint _125 = asuint(asfloat(view_shifts.Load<uint>((min((min(_113, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint _126 = _67 * 512u;
@@ -95,7 +96,7 @@ void comp_main()
         float2 _156 = spvUnpackHalf2x16((asuint(_145.w) >> 16u) & 65535u);
         float _157 = _156.x;
         uint _159 = _126 + 20u;
-        uint _165 = asuint(asfloat(table_lists.Load<uint>((_108 >> 2u) * 4 + 0)));
+        uint _165 = __hlsl7_0;
         uint _173 = asuint(asfloat(view_shifts.Load<uint>((min((min(_165, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint _174 = _159 + _173;
         uint _177 = min(_165, NULL_SLOT);

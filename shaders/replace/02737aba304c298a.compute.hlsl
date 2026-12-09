@@ -94,7 +94,8 @@ void comp_main()
     uint _64 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint _73 = _59.x;
     uint _81 = min((((_73 + 864u) >> 5u) << 2u), 2147483584u);
-    uint _88 = asuint(asfloat(table_lists.Load<uint>((_81 >> 2u) * 4 + 0)));
+    uint __hlsl7_0 = asuint(asfloat(table_lists.Load<uint>((_81 >> 2u) * 4 + 0)));
+    uint _88 = __hlsl7_0;
     uint _89 = min(_88, NULL_SLOT);
     uint _101 = asuint(asfloat(view_shifts.Load<uint>((min((min(_88, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _103 = ((gl_WorkGroupID.x + _59.z) << 5u) + ((gl_LocalInvocationIndex % 32u));
@@ -118,7 +119,7 @@ void comp_main()
     }
     else
     {
-        uint _148 = asuint(asfloat(table_lists.Load<uint>((_81 >> 2u) * 4 + 0)));
+        uint _148 = __hlsl7_0;
         uint _156 = asuint(asfloat(view_shifts.Load<uint>((min((min(_148, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint _157 = _108 + _156;
         uint _160 = min(_148, NULL_SLOT);
@@ -209,7 +210,7 @@ void comp_main()
         for (;;)
         {
             uint _295 = _108 + 104u;
-            uint _301 = asuint(asfloat(table_lists.Load<uint>((_81 >> 2u) * 4 + 0)));
+            uint _301 = __hlsl7_0;
             uint _309 = asuint(asfloat(view_shifts.Load<uint>((min((min(_301, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
             uint _310 = _295 + _309;
             uint _313 = min(_301, NULL_SLOT);
@@ -245,7 +246,7 @@ void comp_main()
             if (_399)
             {
                 uint _400 = _108 + 40u;
-                uint _406 = asuint(asfloat(table_lists.Load<uint>((_81 >> 2u) * 4 + 0)));
+                uint _406 = __hlsl7_0;
                 uint _414 = asuint(asfloat(view_shifts.Load<uint>((min((min(_406, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                 uint _415 = _400 + _414;
                 uint _418 = min(_406, NULL_SLOT);
