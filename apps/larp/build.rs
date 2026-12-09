@@ -6,7 +6,8 @@
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source, any include (`*.hlsli`, `*.h`
-//! under `shaders/`), or the compiler; and a `.views` or `.interface` file
+//! under `shaders/`), or the compiler (`dxc.exe` and its sibling `dxil.dll`,
+//! which determines the emitted DXIL with it); and a `.views` or `.interface` file
 //! beside a source of the same name is copied beside the output. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build.
@@ -21,7 +22,7 @@
 //! outputs byte-for-byte identical).
 //!
 //! The script runs again when anything under `shaders/` changes, when the
-//! resolved dxc.exe does, and when the output folder does: a compiled file
+//! resolved dxc.exe or its sibling dxil.dll does, and when the output folder does: a compiled file
 //! taken out of it (to see a fault go with a replacement) is put back by the
 //! next build. A build that wrote into that folder is therefore followed by
 //! one more run of the script, which writes nothing.
@@ -35,6 +36,10 @@ use std::time::SystemTime;
 #[path = "build_support/shader_sources.rs"]
 mod shader_sources;
 use shader_sources::source_files;
+
+#[path = "build_support/compiler_inputs.rs"]
+mod compiler_inputs;
+use compiler_inputs::{compiler_newest, dxil_dll_path, up_to_date};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -168,13 +173,18 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
-    // The compiler is an input too: a newer dxc can emit different DXIL, and
-    // an output kept from the old one would never be rebuilt. A resolved
-    // compiler file is watched; `DXC` itself is watched above, and a bare
+    // The compiler is an input too: a newer dxc.exe — or the dxil.dll beside
+    // it, which determines the emitted DXIL with it — can emit different DXIL,
+    // and an output kept from the old one would never be rebuilt. Resolved
+    // compiler files are watched; `DXC` itself is watched above, and a bare
     // `dxc` from PATH cannot be watched by cargo.
     let compiler = dxc();
     if compiler.is_file() {
         println!("cargo:rerun-if-changed={}", compiler.display());
+    }
+    let compiler_dll = dxil_dll_path(&compiler);
+    if compiler_dll.is_file() {
+        println!("cargo:rerun-if-changed={}", compiler_dll.display());
     }
     let mut files = source_files(&sources).unwrap_or_else(|e| {
         panic!(
@@ -195,11 +205,10 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     shader_inputs(&shaders, &mut include);
-    // The compiler is an input like an include: an output older than the
-    // compiler is rebuilt, so a dxc update does not keep stale DXIL.
-    if compiler.is_file() {
-        include = include.max(modified(&compiler));
-    }
+    // The compiler is an input like an include: an output older than either
+    // dxc.exe or its sibling dxil.dll is rebuilt, so a compiler update does
+    // not keep stale DXIL.
+    include = include.max(compiler_newest(&compiler));
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
     for path in &files {
@@ -254,7 +263,7 @@ fn replacements() {
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            if up_to_date(modified(&to), from, include) {
                 continue;
             }
             jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
