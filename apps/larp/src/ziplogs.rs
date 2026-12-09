@@ -769,26 +769,71 @@ fn collect_logs(root: &Path, bin_dir: &Path) -> Vec<LogFile> {
     logs
 }
 
-/// The logs to bundle, newest first: `play.log`/`crashes.log` first and always
-/// kept (each read tail-bounded, see [`PRIORITY_MAX_BYTES`]), then the rest
-/// while the non-priority file count is under `max_files` and their source
-/// bytes are under `max_bytes`. The caps never count a priority log, so an
-/// oversized `play.log` cannot crowd out the small auxiliary logs.
+/// Global budget over *all* priority payloads combined (`play.log`/
+/// `crashes.log`, top-level and per-title): at most this many files and this
+/// many retained bytes (each file tail-bounded to [`PRIORITY_MAX_BYTES`], so
+/// charged at `min(len, PRIORITY_MAX_BYTES)`), bounding the memory `entries`
+/// holds before ZIP writing no matter how many title directories exist.
+/// The top-level logs directly under a log directory are reserved first:
+/// they are always kept and charged to this budget before any per-title
+/// `crashes.log`, which is kept only while count and bytes remain.
+const MAX_PRIORITY_FILES: usize = 16;
+const MAX_PRIORITY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether `zip_name` is a priority log directly under a log directory
+/// (`logs/play.log`, `logs/crashes.log`, `bin/logs/...`) rather than a
+/// per-title `data/<title>/crashes.log`: the reserved ones.
+fn is_reserved_priority_log_name(zip_name: &str) -> bool {
+    if !is_priority_log_name(zip_name) {
+        return false;
+    }
+    let parts: Vec<&str> = zip_name.split('/').collect();
+    matches!(parts.as_slice(), ["logs", _] | ["bin", "logs", _])
+}
+
+/// The logs to bundle, newest first: reserved top-level `play.log`/
+/// `crashes.log` first (always kept, each read tail-bounded, see
+/// [`PRIORITY_MAX_BYTES`]), then the other priority logs while the global
+/// priority budget ([`MAX_PRIORITY_FILES`] / [`MAX_PRIORITY_BYTES`]) allows,
+/// then the rest while the non-priority file count is under `max_files` and
+/// their source bytes are under `max_bytes`. Priority bytes never count
+/// toward the ordinary caps, so an oversized `play.log` cannot crowd out
+/// the small auxiliary logs; ordinary logs never count toward the priority
+/// budget. Drop order beyond the priority budget is the reverse of the
+/// selection order — reserved first, then other priority logs newest-first
+/// with `zip_name` ascending as tiebreak — so the last/oldest per-title
+/// crashes are dropped deterministically (a log that does not fit the
+/// remaining bytes is skipped and a smaller later one may still fit).
 fn select_logs(mut logs: Vec<LogFile>, max_files: usize, max_bytes: u64) -> Vec<LogFile> {
     logs.sort_by(|a, b| {
-        b.priority
-            .cmp(&a.priority)
+        is_reserved_priority_log_name(&b.zip_name)
+            .cmp(&is_reserved_priority_log_name(&a.zip_name))
+            .then_with(|| b.priority.cmp(&a.priority))
             .then_with(|| b.mtime.cmp(&a.mtime))
             .then_with(|| a.zip_name.cmp(&b.zip_name))
     });
     let mut kept = Vec::new();
-    // The caps bound only the non-priority logs: their count and source
-    // bytes are tracked apart from the always-kept priority ones.
+    // The ordinary caps bound only the non-priority logs: their count and
+    // source bytes are tracked apart from the priority ones.
     let mut ordinary = 0usize;
     let mut bytes = 0u64;
+    // The priority budget bounds every priority payload combined. Reserved
+    // top-level logs sort first and are always kept, charged here before
+    // any per-title crash log is considered.
+    let mut priority_count = 0usize;
+    let mut priority_bytes = 0u64;
     for log in logs {
         if log.priority {
-            kept.push(log);
+            let retained = log.len.min(PRIORITY_MAX_BYTES);
+            let reserved = is_reserved_priority_log_name(&log.zip_name);
+            if reserved
+                || (priority_count < MAX_PRIORITY_FILES
+                    && priority_bytes.saturating_add(retained) <= MAX_PRIORITY_BYTES)
+            {
+                priority_count += 1;
+                priority_bytes = priority_bytes.saturating_add(retained);
+                kept.push(log);
+            }
         } else if ordinary < max_files && bytes.saturating_add(log.len) <= max_bytes {
             bytes += log.len;
             ordinary += 1;
@@ -1678,6 +1723,74 @@ mod ziplogs_tests {
         ];
         let kept = select_logs(logs, 1, MAX_LOG_BYTES);
         assert_eq!(names(&kept), ["logs/play.log", "logs/small.log"]);
+    }
+
+    /// Many per-title `crashes.log` files cannot grow the retained priority
+    /// payload without bound: a global priority count/byte budget (16 files /
+    /// 64 MiB of tail-bounded payload) caps them all, while the top-level
+    /// `logs/play.log` and `logs/crashes.log` are always present. Before the
+    /// budget every one of the 20 title logs (4 MiB each) was selected.
+    #[test]
+    fn many_title_crash_logs_are_bounded_by_the_global_priority_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "larp-ziplogs-priority-budget-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::write(root.join("logs/play.log"), b"play\n").unwrap();
+        std::fs::write(root.join("logs/crashes.log"), b"crash\n").unwrap();
+        let mut logs = vec![
+            LogFile::at(
+                "logs/play.log".to_owned(),
+                root.join("logs/play.log"),
+            )
+            .unwrap(),
+            LogFile::at(
+                "logs/crashes.log".to_owned(),
+                root.join("logs/crashes.log"),
+            )
+            .unwrap(),
+        ];
+        let title_payload = vec![b'x'; 4 * 1024 * 1024];
+        for i in 0..20 {
+            let title = format!("TITLE{i:02}");
+            let dir = root.join("data").join(&title);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("crashes.log"), &title_payload).unwrap();
+            logs.push(
+                LogFile::at(
+                    format!("data/{title}/crashes.log"),
+                    dir.join("crashes.log"),
+                )
+                .unwrap(),
+            );
+        }
+        let kept = select_logs(logs, 32, MAX_LOG_BYTES);
+        let kept_names = names(&kept);
+        let priority_count = kept.iter().filter(|log| log.priority).count();
+        let priority_bytes: u64 = kept
+            .iter()
+            .filter(|log| log.priority)
+            .map(|log| log.len.min(super::PRIORITY_MAX_BYTES))
+            .sum();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            kept_names.contains(&"logs/play.log"),
+            "top-level play.log kept: {kept_names:?}"
+        );
+        assert!(
+            kept_names.contains(&"logs/crashes.log"),
+            "top-level crashes.log kept: {kept_names:?}"
+        );
+        assert!(
+            priority_count <= super::MAX_PRIORITY_FILES,
+            "priority count {priority_count} exceeds the global budget"
+        );
+        assert!(
+            priority_bytes <= super::MAX_PRIORITY_BYTES,
+            "priority bytes {priority_bytes} exceed the global budget"
+        );
     }
 
     /// The standard CRC-32 known answers, from the table and from bytes.
