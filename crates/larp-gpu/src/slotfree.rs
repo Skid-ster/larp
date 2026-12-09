@@ -75,6 +75,48 @@ struct Waiting {
     stamp: u64,
 }
 
+/// Slots staged per thread before one [`QUEUE`] lock per flush (spec
+/// option A); also flushed on a frame change so a staged slot waits at most
+/// until the next frame's first free on its thread.
+const BATCH: usize = 64;
+
+struct Staged {
+    entries: Vec<(u64, u64)>,
+    frame: u64,
+}
+
+impl Staged {
+    const fn new() -> Self {
+        Self { entries: Vec::new(), frame: 0 }
+    }
+
+    /// Stages `(slot, frame)`; returns the batch to flush when it fills or
+    /// when entries from an earlier frame are still staged (those flush
+    /// first, the new entry stays staged).
+    fn stage(&mut self, slot: u64, frame: u64) -> Option<Vec<(u64, u64)>> {
+        if !self.entries.is_empty() && frame != self.frame {
+            let batch = std::mem::take(&mut self.entries);
+            self.entries.push((slot, frame));
+            self.frame = frame;
+            return Some(batch);
+        }
+        self.entries.push((slot, frame));
+        self.frame = frame;
+        if self.entries.len() >= BATCH {
+            return Some(std::mem::take(&mut self.entries));
+        }
+        None
+    }
+
+    fn flush(&mut self) -> Option<Vec<(u64, u64)>> {
+        if self.entries.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.entries))
+        }
+    }
+}
+
 struct Queue {
     entries: VecDeque<Waiting>,
     /// Length of the stamped prefix `entries[0..stamped]` whose entries all
@@ -94,6 +136,19 @@ impl Queue {
 
     fn push(&mut self, slot: u64, frame: u64) {
         self.entries.push_back(Waiting { slot, frame, stamp: 0 });
+    }
+
+    fn push_batch(
+        &mut self,
+        batch: &[(u64, u64)],
+        frame: u64,
+        started: u64,
+        finished: u64,
+    ) -> (Vec<u64>, u64, u64) {
+        for &(slot, f) in batch {
+            self.push(slot, f);
+        }
+        self.take_ready(frame, started, finished)
     }
 
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
@@ -172,10 +227,37 @@ pub fn placed(push: usize) {
     PUSH.store(push, Relaxed);
 }
 
-/// The title freed the view slot at `slot` (its record's address), and the
-/// layer has been told: the record reads as no view from here on, and the
-/// slot goes back to the title's pool when no list in flight can name it
-/// (module comment). The slots that can go back now do.
+// The title freed the view slot at `slot` (its record's address), and the
+// layer has been told: the record reads as no view from here on, and the
+// slot goes back to the title's pool when no list in flight can name it
+// (module comment). The slots that can go back now do.
+thread_local! {
+    static STAGED: std::cell::RefCell<Staged> = std::cell::RefCell::new(Staged::new());
+}
+
+/// Flushes one staged batch under one [`QUEUE`] lock.
+fn flush(batch: Vec<(u64, u64)>, push: usize) {
+    let (ready, early, waited_frames) = {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let frame = crate::frame::current();
+        let out = if push != 0 {
+            let (started, finished) = (crate::host::started(), crate::host::finished());
+            q.push_batch(&batch, frame, started, finished)
+        } else {
+            for &(slot, f) in &batch {
+                q.push(slot, f);
+            }
+            (Vec::new(), 0, 0)
+        };
+        MOST.fetch_max(q.entries.len() as u64, Relaxed);
+        HAS_WAITING.store(!q.entries.is_empty(), Release);
+        out
+    };
+    if push != 0 {
+        finish_send(push, ready, early, waited_frames);
+    }
+}
+
 pub fn defer(slot: u64) {
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
@@ -190,22 +272,10 @@ pub fn defer(slot: u64) {
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
-    let (ready, early, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let frame = crate::frame::current();
-        q.push(slot, frame);
-        MOST.fetch_max(q.entries.len() as u64, Relaxed);
-        let out = if push != 0 {
-            let (started, finished) = (crate::host::started(), crate::host::finished());
-            q.take_ready(frame, started, finished)
-        } else {
-            (Vec::new(), 0, 0)
-        };
-        HAS_WAITING.store(!q.entries.is_empty(), Release);
-        out
-    };
-    if push != 0 {
-        finish_send(push, ready, early, waited_frames);
+    let frame = crate::frame::current();
+    let batch = STAGED.with(|staged| staged.borrow_mut().stage(slot, frame));
+    if let Some(batch) = batch {
+        flush(batch, push);
     }
 }
 
@@ -411,19 +481,6 @@ mod tests {
         let mut started = 1u64;
         let mut finished = 0u64;
 
-        let check_invariant = |q: &Queue, r: &VecDeque<Waiting>| {
-            assert_eq!(q.entries.len(), r.len());
-            assert!(q.stamped <= q.entries.len());
-            for (i, (a, b)) in q.entries.iter().zip(r.iter()).enumerate() {
-                assert_eq!((a.slot, a.frame, a.stamp), (b.slot, b.frame, b.stamp));
-                if i < q.stamped {
-                    assert_ne!(a.stamp, 0, "prefix index {i} must be stamped");
-                } else {
-                    assert_eq!(a.stamp, 0, "suffix index {i} must be unstamped");
-                }
-            }
-        };
-
         // Steady-state frames with staggered submissions & finishes.
         for step in 0..400u64 {
             if step % 20 == 0 {
@@ -486,6 +543,78 @@ mod tests {
         assert_eq!(got, exp);
         assert_eq!(got.1, 5);
         assert_eq!(fast.stamped, LIMIT - 5);
+        check_invariant(&fast, &reference);
+    }
+
+    fn check_invariant(q: &Queue, r: &VecDeque<Waiting>) {
+        assert_eq!(q.entries.len(), r.len());
+        assert!(q.stamped <= q.entries.len());
+        for (i, (a, b)) in q.entries.iter().zip(r.iter()).enumerate() {
+            assert_eq!((a.slot, a.frame, a.stamp), (b.slot, b.frame, b.stamp));
+            if i < q.stamped {
+                assert_ne!(a.stamp, 0, "prefix index {i} must be stamped");
+            } else {
+                assert_eq!(a.stamp, 0, "suffix index {i} must be unstamped");
+            }
+        }
+    }
+
+    #[test]
+    fn staged_batches_flush_and_preserves_order() {
+        let mut staged = Staged::new();
+        let mut fast = Queue::new();
+        let mut reference: VecDeque<Waiting> = VecDeque::new();
+        let mut input: Vec<u64> = Vec::new();
+        let mut flushed: Vec<u64> = Vec::new();
+        let mut flushes = 0usize;
+        let mut started = 1u64;
+        let mut finished = 0u64;
+        let mut frame = 1u64;
+        for i in 0..2_800u64 {
+            frame = 1 + i / 934;
+            if i % 11 == 0 {
+                started += 1;
+            }
+            if i % 17 == 0 && finished < started {
+                finished += 1;
+            }
+            let slot = 0x1000u64 + i * 0x20;
+            input.push(slot);
+            if let Some(batch) = staged.stage(slot, frame) {
+                flushes += 1;
+                assert!(!batch.is_empty());
+                flushed.extend(batch.iter().map(|&(s, _)| s));
+                for &(s, f) in &batch {
+                    reference.push_back(Waiting { slot: s, frame: f, stamp: 0 });
+                }
+                let got = fast.push_batch(&batch, frame, started, finished);
+                let exp = ref_take_ready(&mut reference, frame, started, finished);
+                assert_eq!(got, exp);
+                check_invariant(&fast, &reference);
+            }
+        }
+        if let Some(batch) = staged.flush() {
+            flushes += 1;
+            assert!(!batch.is_empty());
+            flushed.extend(batch.iter().map(|&(s, _)| s));
+            for &(s, f) in &batch {
+                reference.push_back(Waiting { slot: s, frame: f, stamp: 0 });
+            }
+            let got = fast.push_batch(&batch, frame, started, finished);
+            let exp = ref_take_ready(&mut reference, frame, started, finished);
+            assert_eq!(got, exp);
+            check_invariant(&fast, &reference);
+        }
+        assert!(flushes <= 47, "flushes={flushes}");
+        assert_eq!(flushed, input);
+        frame += FRAMES + 1;
+        started += 1;
+        finished = started;
+        let got = fast.take_ready(frame, started, finished);
+        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        assert_eq!(got, exp);
+        assert!(fast.entries.is_empty());
+        assert!(reference.is_empty());
         check_invariant(&fast, &reference);
     }
 
