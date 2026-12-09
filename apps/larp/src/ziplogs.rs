@@ -420,8 +420,10 @@ impl TextEncoding {
 /// The last `max_bytes` of the log at `path` prepared for [`decode_text`],
 /// and whether it was cut: reads the whole file when it fits, otherwise
 /// seeks first. A cut log starts after its first line break, dropping a
-/// partial line; a cut UTF-16 log also keeps its byte order mark, on a
-/// code-unit boundary, so its tail does not decode to NUL-interleaved text.
+/// partial line, and a retained tail with no line break at all is omitted
+/// whole (fail closed: its start was cut); a cut UTF-16 log also keeps its
+/// byte order mark, on a code-unit boundary, so its tail does not decode
+/// to NUL-interleaved text.
 fn read_log_tail(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
     let mut file = fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -445,8 +447,10 @@ fn read_log_tail(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
     if encoding.is_utf16() {
         // A cut UTF-16 tail starts mid-line like a UTF-8 one: drop the rest
         // of that line up to its first line break. A tail with no break is
-        // kept whole, as for UTF-8. The mark is prepended after so
-        // [`decode_text`] reads the tail as UTF-16.
+        // a fragment of one long line: omit it, as for UTF-8, rather than
+        // bundle a suffix whose complete profile path was cut away. The
+        // mark is prepended after so [`decode_text`] reads the tail as
+        // UTF-16 (an omitted tail is just the mark).
         let newline: [u8; 2] = match encoding {
             TextEncoding::Utf16Le => [b'\n', 0],
             TextEncoding::Utf16Be => [0, b'\n'],
@@ -457,6 +461,8 @@ fn read_log_tail(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
             if break_at + 2 < tail.len() {
                 tail.drain(..break_at + 2);
             }
+        } else {
+            tail.clear();
         }
         let mut with_bom = encoding.bom().to_vec();
         with_bom.extend_from_slice(&tail);
@@ -464,10 +470,15 @@ fn read_log_tail(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
     }
     // Drop the first, partial line. A tail that is one long line has no line
     // after that break to keep: keep it whole rather than bundle nothing.
+    // A tail with no break at all is a fragment of one long line: omit it
+    // fail-closed (the caller still prepends the truncated marker), rather
+    // than bundle a suffix whose complete profile path was cut away.
     if let Some(break_at) = tail.iter().position(|&byte| byte == b'\n') {
         if break_at + 1 < tail.len() {
             tail.drain(..=break_at);
         }
+    } else {
+        tail.clear();
     }
     Ok((tail, true))
 }
@@ -1407,10 +1418,11 @@ mod priority_read_tests {
         assert_cut_inside_profile_is_dropped(true);
     }
 
-    /// A cut with no line break in the tail is kept whole (there is no later
-    /// line to start at), so normal redaction still applies to it.
+    /// A cut with no line break in the tail has no later line to start at,
+    /// and its start was cut away, so it is omitted fail-closed: the entry
+    /// is the truncation marker alone, over a byte-order-mark-only tail.
     #[test]
-    fn an_oversized_utf16_tail_without_a_line_break_is_kept_whole() {
+    fn an_oversized_utf16_tail_without_a_line_break_is_omitted() {
         let mut text = String::from("HEAD-ONLY line that must not survive\r\n");
         text.push_str(&"y".repeat(600));
         text.push_str("\r\nTAIL-ONE-LINE C:\\Users\\Alice\\cache\\");
@@ -1426,24 +1438,15 @@ mod priority_read_tests {
         std::fs::write(&path, &bytes).unwrap();
         let mut entries = Vec::new();
         add_priority_log_with(&mut entries, "logs/play.log".to_owned(), &path, limit);
+        let (tail, cut) = super::read_log_tail(&path, limit).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(cut);
+        assert_eq!(tail, vec![0xFF, 0xFE], "an omitted UTF-16 tail is its mark alone");
         assert_eq!(entries.len(), 1);
         let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
-        assert!(got.starts_with(&truncated_marker()), "{got}");
-        let body = &got[truncated_marker().len()..];
-        assert!(
-            body.starts_with("TAIL-ONE-LINE"),
-            "the tail is kept whole: {body:?}"
-        );
-        assert!(
-            body.contains("C:\\Users\\<user>\\cache"),
-            "normal redaction applies: {body:?}"
-        );
-        assert!(!body.contains("Alice"), "{body:?}");
-        assert!(
-            body.ends_with(&"w".repeat(400)),
-            "the end is kept: {body:?}"
-        );
+        assert_eq!(got, truncated_marker(), "only the marker is bundled");
+        assert!(!got.contains("TAIL-ONE-LINE"), "{got}");
+        assert!(!got.contains("Alice"), "{got}");
     }
 
     /// A cut UTF-8 log starts after the first line break in the tail, so the
@@ -1466,6 +1469,77 @@ mod priority_read_tests {
         // The 100-byte tail starts at byte 800, 8 bytes into line 88.
         assert!(body.starts_with("line-089\n"), "{body:?}");
         assert!(body.ends_with("line-099\n"), "{body:?}");
+    }
+
+    /// One very long line with no newline anywhere in it, carrying a profile
+    /// path: the shape of a single-line log (or one huge JSON record) whose
+    /// retained tail is a fragment of that line.
+    fn single_line_profile_text() -> String {
+        let mut text = "x".repeat(600);
+        text.push_str(r" INFO profile D:\Profiles\Alice\AppData\Local\larp\cache ");
+        text.push_str(&"y".repeat(400));
+        assert!(!text.contains('\n'), "the fixture is a single line");
+        text
+    }
+
+    /// A retained tail with no newline in it is omitted whole, marker only:
+    /// its head (the start of the line, and with it any complete profile
+    /// path redaction could match) was cut away, so keeping the fragment
+    /// would bundle whatever path suffix the cutoff left behind.
+    fn assert_single_line_tail_is_omitted(bytes: &[u8], limit: u64, scratch_name: &str) {
+        let dir = scratch(scratch_name);
+        let path = dir.join("play.log");
+        std::fs::write(&path, bytes).unwrap();
+        let mut entries = Vec::new();
+        add_priority_log_with(&mut entries, "logs/play.log".to_owned(), &path, limit);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1);
+        let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
+        assert!(
+            !got.contains("Alice"),
+            "the account name is not bundled ({scratch_name}): {got}"
+        );
+        assert!(
+            !got.contains("AppData"),
+            "the path suffix is not bundled ({scratch_name}): {got}"
+        );
+        assert_eq!(
+            got,
+            truncated_marker(),
+            "only the marker is bundled ({scratch_name})"
+        );
+    }
+
+    /// UTF-8, cut right before `Alice` inside `D:\Profiles\Alice`.
+    #[test]
+    fn an_oversized_utf8_single_line_tail_cut_inside_profile_is_omitted() {
+        let text = single_line_profile_text();
+        let cut = text.find("Alice").expect("the fixture has the account name");
+        let limit = (text.len() - cut) as u64;
+        assert_single_line_tail_is_omitted(text.as_bytes(), limit, "priority-utf8-single-line");
+    }
+
+    /// UTF-16 LE, the same single-line record and cut: the retained tail has
+    /// no newline code unit, so it is omitted behind its byte order mark.
+    #[test]
+    fn an_oversized_utf16le_single_line_tail_cut_inside_profile_is_omitted() {
+        let text = single_line_profile_text();
+        let cut = text.find("Alice").expect("the fixture has the account name");
+        let bytes = utf16_bytes(&text, false);
+        // The mark, then two bytes per code unit: the text is ASCII, so its
+        // byte index is its code-unit index.
+        let limit = bytes.len() as u64 - (2 + 2 * cut) as u64;
+        assert_single_line_tail_is_omitted(&bytes, limit, "priority-utf16le-single-line");
+    }
+
+    /// UTF-16 BE, the same again.
+    #[test]
+    fn an_oversized_utf16be_single_line_tail_cut_inside_profile_is_omitted() {
+        let text = single_line_profile_text();
+        let cut = text.find("Alice").expect("the fixture has the account name");
+        let bytes = utf16_bytes(&text, true);
+        let limit = bytes.len() as u64 - (2 + 2 * cut) as u64;
+        assert_single_line_tail_is_omitted(&bytes, limit, "priority-utf16be-single-line");
     }
 }
 
