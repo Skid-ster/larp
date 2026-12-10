@@ -122,6 +122,7 @@ mod tests {
         let mut buf = vec![0u8; total_len];
         let lfanew: u32 = 0x40;
         buf[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&lfanew.to_le_bytes());
+        buf[lfanew as usize..lfanew as usize + NT_SIGNATURE_SIZE].copy_from_slice(b"PE\0\0");
         let file = lfanew as usize + NT_SIGNATURE_SIZE;
         buf[file + 16..file + 18].copy_from_slice(&size_of_opt.to_le_bytes());
         let opt = file + FILE_HEADER_SIZE;
@@ -158,5 +159,27 @@ mod tests {
         let buf = minimal_pe_header(size_of_opt, 16, 0xC8);
         assert_eq!(data_directory_offset(&buf, dir::IMPORT), None);
         assert_eq!(data_directory_offset(&buf, dir::BOUND_IMPORT), None);
+    }
+
+    #[test]
+    fn rejects_missing_or_truncated_nt_headers() {
+        let mut buf = vec![0u8; DOS_E_LFANEW + 4];
+        buf[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&0x40u32.to_le_bytes());
+        assert_eq!(file_header_offset(&buf), None);
+        assert_eq!(optional_header_offset(&buf), None);
+
+        let mut buf = vec![0u8; 0x40 + NT_SIGNATURE_SIZE + FILE_HEADER_SIZE];
+        buf[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"NOPE");
+        assert_eq!(file_header_offset(&buf), None);
+        assert_eq!(optional_header_offset(&buf), None);
+    }
+
+    #[test]
+    fn rejects_an_optional_header_truncated_by_the_file_end() {
+        let size_of_opt = (OPT_DATA_DIRECTORY + DATA_DIRECTORY_SIZE) as u16;
+        let opt = 0x40 + NT_SIGNATURE_SIZE + FILE_HEADER_SIZE;
+        let buf = minimal_pe_header(size_of_opt, 1, opt + size_of_opt as usize - 1);
+        assert_eq!(optional_header_offset(&buf), None);
     }
 }
