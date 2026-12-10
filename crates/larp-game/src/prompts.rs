@@ -249,7 +249,7 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
 /// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
+/// (bound to the mouse wheel, or not at all)
 /// keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
