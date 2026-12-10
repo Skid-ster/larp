@@ -713,14 +713,19 @@ pub fn locked(lock: Lock) {
     entry.openers += 1;
 }
 
+/// The registered buffer object of `crate::bufobj` that `lock` is on, whether
+/// it is still in the class or has already left it.
+fn lock_object_any(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
+    lock.resource
+        .and_then(|resource| crate::bufobj::at(resource.memory))
+        .or_else(|| crate::bufobj::holding(lock.ptr))
+}
+
 /// The buffer object of `crate::bufobj`'s class that `lock` is on: the
 /// object at the lock's resource's memory, else the one holding its
 /// pointer.
 fn lock_object(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
-    let object = lock
-        .resource
-        .and_then(|resource| crate::bufobj::at(resource.memory))
-        .or_else(|| crate::bufobj::holding(lock.ptr))?;
+    let object = lock_object_any(lock)?;
     object.in_class().then_some(object)
 }
 
@@ -762,23 +767,34 @@ pub fn unlocking(lock: Lock) {
     if lock.mode == 1 {
         return;
     }
-    // A buffer object of `crate::bufobj`: the locked range of it goes up
-    // from title memory, whether the lock's opening was seen or not; before
-    // its first use nothing does (that use sends the whole object). The
-    // title writes an object only inside write locks (any other write of
-    // memory leaves the class first), so every byte of it is sent by some
-    // close or by the first use.
-    if let Some(object) = lock_object(&lock) {
-        crate::bufobj::lock_closing(&object);
-        let end = lock.ptr.saturating_add(lock.size);
-        let how = crate::shadow::object_written_range(&object, lock.ptr, end);
-        crate::bufobj::closed(&object, how);
+    // A buffer object of `crate::bufobj`: if still in the class, close its
+    // write lock and upload the locked range as before; if it left the class
+    // while a write lock was open, still balance its open-lock counter so
+    // `Object::lock_open()` does not remain stuck true. The locked range of
+    // it goes up from title memory, whether the lock's opening was seen or
+    // not; before its first use nothing does (that use sends the whole
+    // object). The title writes an object only inside write locks (any
+    // other write of memory leaves the class first), so every byte of it is
+    // sent by some close or by the first use.
+    if let Some(object) = lock_object_any(&lock) {
+        if object.in_class() {
+            crate::bufobj::lock_closing(&object);
+            let end = lock.ptr.saturating_add(lock.size);
+            let how = crate::shadow::object_written_range(&object, lock.ptr, end);
+            crate::bufobj::closed(&object, how);
+            return;
+        }
+        if crate::bufobj::lock_closing_left(&object) {
+            return;
+        }
+    }
+    if lock.ptr.checked_add(lock.size).is_none() || !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
-    let Some(resource) = lock.resource else { return };
-    if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
-        return;
-    }
+    // Balance `OPEN` before requiring `lock.resource`: `locked()` inserts into
+    // `OPEN` even when `lock.resource` is `None`, so returning early on a null
+    // resource would leak the open entry and block later locks at `lock.ptr`
+    // from finalizing.
     let seen = {
         let mut open = open();
         match open.get_mut(&lock.ptr) {
@@ -793,6 +809,7 @@ pub fn unlocking(lock: Lock) {
             }
         }
     };
+    let Some(resource) = lock.resource else { return };
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && is_taken(&resource) {
