@@ -525,4 +525,61 @@ mod tests {
         // range: a spurious `MoveError::Pointer` rejection.
         assert!(result.is_ok(), "spurious rejection: {result:?}");
     }
+    /// A minimal PE32+ image with one executable section at `0x1000` holding `code`.
+    fn code_image(code: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x3000];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        let pe = 0x80usize;
+        bytes[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        bytes[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        bytes[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes());
+        bytes[pe + 20..pe + 22].copy_from_slice(&240u16.to_le_bytes());
+        let optional = pe + 24;
+        bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        let sec = optional + 240;
+        bytes[sec + 8..sec + 12].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        bytes[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[sec + 36..sec + 40].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+        bytes[0x1000..0x1000 + code.len()].copy_from_slice(code);
+        bytes
+    }
+
+    #[test]
+    fn search_records_rip_relative_disp32_site() {
+        let bytes = code_image(&[0x48, 0x8B, 0x05, 0xF9, 0x0F, 0x00, 0x00, 0xC3]);
+        let base = bytes.as_ptr() as usize;
+        let moved = [Moved {
+            rva: 0x2000,
+            len: 0x100,
+            room: 0x100,
+            sites: 1,
+            extra: &[],
+            fields: &[],
+        }];
+        let (sites, lowest, highest, _) = unsafe { search(base, &moved) }.expect("search");
+        assert_eq!((lowest, highest), (0x2000, 0x2100));
+        assert_eq!(sites.len(), 1);
+        assert_eq!((sites[0].field, sites[0].range), (0x1003, 0));
+    }
+
+    #[test]
+    fn search_rejects_image_relative_disp32_operand() {
+        let bytes = code_image(&[0x48, 0x8B, 0x81, 0x00, 0x20, 0x00, 0x00, 0xC3]);
+        let base = bytes.as_ptr() as usize;
+        let moved = [Moved {
+            rva: 0x2000,
+            len: 0x100,
+            room: 0x100,
+            sites: 0,
+            extra: &[],
+            fields: &[],
+        }];
+        let result = unsafe { search(base, &moved) };
+        assert!(
+            matches!(result, Err(MoveError::ImageRelative(0x1000, 0))),
+            "expected MoveError::ImageRelative(0x1000, 0), got {result:?}"
+        );
+    }
+
 }
