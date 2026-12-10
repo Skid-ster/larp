@@ -68,14 +68,22 @@ pub mod subsystem {
 
 /// Offset of the optional header from the start of the file.
 pub fn optional_header_offset(data: &[u8]) -> Option<usize> {
-    let lfanew = read_u32(data, DOS_E_LFANEW)? as usize;
-    lfanew.checked_add(NT_SIGNATURE_SIZE + FILE_HEADER_SIZE)
+    let file = file_header_offset(data)?;
+    let size = read_u16(data, file.checked_add(FILE_HEADER_SIZE_OF_OPTIONAL_HEADER)?)? as usize;
+    let optional = file.checked_add(FILE_HEADER_SIZE)?;
+    data.get(optional..optional.checked_add(size)?)?;
+    Some(optional)
 }
 
 /// Offset of the file header from the start of the file.
 pub fn file_header_offset(data: &[u8]) -> Option<usize> {
     let lfanew = read_u32(data, DOS_E_LFANEW)? as usize;
-    lfanew.checked_add(NT_SIGNATURE_SIZE)
+    if read_u32(data, lfanew)? != u32::from_le_bytes(*b"PE\0\0") {
+        return None;
+    }
+    let file = lfanew.checked_add(NT_SIGNATURE_SIZE)?;
+    data.get(lfanew..file.checked_add(FILE_HEADER_SIZE)?)?;
+    Some(file)
 }
 
 /// Offset of data directory `index` from the start of the file.
