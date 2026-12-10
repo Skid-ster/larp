@@ -334,4 +334,78 @@ mod tests {
         let inside = 0x1000u32 + 8; // the directory's TimeDateStamp field
         assert_eq!(exported_sdk_version(&with(&dll, 0x200 + 0x28, &inside.to_le_bytes())), None);
     }
+
+    #[test]
+    fn an_inflated_name_count_without_the_export_stops_at_the_table_end() {
+        // Pre-fix, `(0..u32::MAX).find_map(...)` walked all 4,294,967,295
+        // iterations whenever `D3D12SDKVersion` was absent.
+        let mut dll = synthetic_pe(0x1000, 0x60);
+        dll[0x200 + 24..0x200 + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+        dll[0x200 + 0x32..0x200 + 0x42].copy_from_slice(b"OtherExportName\0");
+        assert_eq!(exported_sdk_version(&dll), None);
+    }
+
+    #[test]
+    fn a_target_in_a_sections_unbacked_virtual_tail_does_not_read_the_next_section() {
+        // Section 0 has VirtualSize (0x100) > SizeOfRawData (0x60), followed on
+        // disk by section 1 at file offset 0x260 holding `620u32`. An export
+        // target at `va + 0x60` lies in section 0's zero-filled BSS tail and
+        // must not map onto section 1's raw bytes.
+        let mut dll = synthetic_pe(0x1000, 0x60);
+        let table = 0x80 + 24 + 120;
+        dll[0x80 + 6..0x80 + 8].copy_from_slice(&2u16.to_le_bytes()); // NumberOfSections
+        dll[table + 8..table + 12].copy_from_slice(&0x100u32.to_le_bytes()); // sec 0 VirtualSize
+        // Second section header at `table + 40`: va=0x2000, size=0x40, raw_size=0x40, raw=0x260.
+        let sec1 = table + 40;
+        dll[sec1 + 8..sec1 + 12].copy_from_slice(&0x40u32.to_le_bytes());
+        dll[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        dll[sec1 + 16..sec1 + 20].copy_from_slice(&0x40u32.to_le_bytes());
+        dll[sec1 + 20..sec1 + 24].copy_from_slice(&0x260u32.to_le_bytes());
+        let mut sec1_bytes = vec![0u8; 0x40];
+        sec1_bytes[0..4].copy_from_slice(&620u32.to_le_bytes());
+        dll.extend_from_slice(&sec1_bytes);
+        // Point function 0 into section 0's unbacked virtual tail (0x1060).
+        dll[0x200 + 0x28..0x200 + 0x2c].copy_from_slice(&0x1060u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&dll), None);
+    }
+
+    #[test]
+    fn a_target_straddling_section_end_does_not_read_the_next_section() {
+        // A 4-byte value starting 2 bytes before the end of section 0 must not
+        // combine its trailing 2 bytes with the first 2 bytes of section 1.
+        let mut dll = synthetic_pe(0x1000, 0x60);
+        let table = 0x80 + 24 + 120;
+        dll[0x80 + 6..0x80 + 8].copy_from_slice(&2u16.to_le_bytes());
+        let sec1 = table + 40;
+        dll[sec1 + 8..sec1 + 12].copy_from_slice(&0x40u32.to_le_bytes());
+        dll[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        dll[sec1 + 16..sec1 + 20].copy_from_slice(&0x40u32.to_le_bytes());
+        dll[sec1 + 20..sec1 + 24].copy_from_slice(&0x260u32.to_le_bytes());
+        let val = 620u32.to_le_bytes();
+        dll[0x25e..0x260].copy_from_slice(&val[0..2]);
+        let mut sec1_bytes = vec![0u8; 0x40];
+        sec1_bytes[0..2].copy_from_slice(&val[2..4]);
+        dll.extend_from_slice(&sec1_bytes);
+        dll[0x200 + 0x28..0x200 + 0x2c].copy_from_slice(&0x105eu32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&dll), None);
+    }
+
+    #[test]
+    fn raw_padding_and_zero_virtual_size_sections_follow_pe_bounds() {
+        let table = 0x80 + 24 + 120;
+        // VirtualSize == 0 falls back to SizeOfRawData.
+        let zero_vsize = with(&synthetic_pe(0x1000, 0x60), table + 8, &0u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&zero_vsize), Some(620));
+
+        // SizeOfRawData > VirtualSize (file alignment padding, as in real
+        // Windows DLLs): exports inside VirtualSize work, while targets in the
+        // raw padding past VirtualSize are refused.
+        let mut padded = synthetic_pe(0x1000, 0x60);
+        padded.resize(0x200 + 0x200, 0);
+        padded[table + 16..table + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&padded), Some(620));
+        padded[0x260..0x264].copy_from_slice(&620u32.to_le_bytes());
+        padded[0x200 + 0x28..0x200 + 0x2c].copy_from_slice(&0x1060u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&padded), None);
+    }
 }
