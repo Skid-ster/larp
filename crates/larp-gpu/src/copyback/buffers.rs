@@ -769,3 +769,150 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 4],
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tex_desc(dimension: D3D12_RESOURCE_DIMENSION, mips: u16, depth_or_array: u16) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: dimension,
+            MipLevels: mips,
+            DepthOrArraySize: depth_or_array,
+            ..Default::default()
+        }
+    }
+
+    fn placed_footprint(row_pitch: u32, depth: u32) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                RowPitch: row_pitch,
+                Depth: depth,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn item_subresource_maps_in_bounds_1d_2d_and_3d_textures() {
+        let tex2d = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4, 3);
+        assert_eq!(item_subresource(&tex2d, 0, 0), Some(0));
+        assert_eq!(item_subresource(&tex2d, 3, 0), Some(3));
+        assert_eq!(item_subresource(&tex2d, 0, 1), Some(4));
+        assert_eq!(item_subresource(&tex2d, 2, 2), Some(10));
+        assert_eq!(item_subresource(&tex2d, 3, 2), Some(11));
+
+        let tex1d = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 2, 2);
+        assert_eq!(item_subresource(&tex1d, 1, 1), Some(3));
+
+        let tex3d = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 5, 64);
+        assert_eq!(item_subresource(&tex3d, 0, 0), Some(0));
+        assert_eq!(item_subresource(&tex3d, 4, 0), Some(4));
+
+        // Zero mip/array counts normalize to 1 as GetDesc() guarantees >= 1 on live resources.
+        let minimal = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 0);
+        assert_eq!(item_subresource(&minimal, 0, 0), Some(0));
+        assert_eq!(item_subresource(&minimal, 1, 0), None);
+        assert_eq!(item_subresource(&minimal, 0, 1), None);
+    }
+
+    #[test]
+    fn item_subresource_rejects_aliasing_oob_overflow_and_non_textures() {
+        // Previously, `level + slice * mips` silently mapped (level=5, slice=0) onto
+        // subresource 5 == (level=1, slice=1) for a 4-mip, 2-slice texture array.
+        let array = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4, 2);
+        assert_eq!(item_subresource(&array, 4, 0), None);
+        assert_eq!(item_subresource(&array, 5, 0), None);
+        assert_eq!(item_subresource(&array, 0, 2), None);
+        assert_eq!(item_subresource(&array, 3, 2), None);
+
+        // Overflowing inputs that previously panicked in debug or wrapped to a valid
+        // subresource in release (`0x4000_0000u32.wrapping_mul(4).wrapping_add(1) == 1`).
+        assert_eq!(item_subresource(&array, 1, 0x4000_0000), None);
+        assert_eq!(item_subresource(&array, u32::MAX, 1), None);
+        assert_eq!(item_subresource(&array, 0, u32::MAX), None);
+
+        // 3D texture rejects out-of-range mip levels.
+        let vol = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 3, 16);
+        assert_eq!(item_subresource(&vol, 3, 0), None);
+        assert_eq!(item_subresource(&vol, u32::MAX, 0), None);
+
+        // Non-texture dimensions are rejected.
+        let buf = tex_desc(D3D12_RESOURCE_DIMENSION_BUFFER, 1, 1);
+        assert_eq!(item_subresource(&buf, 0, 0), None);
+        let unknown = tex_desc(D3D12_RESOURCE_DIMENSION_UNKNOWN, 1, 1);
+        assert_eq!(item_subresource(&unknown, 0, 0), None);
+    }
+
+    #[test]
+    fn footprint_bytes_rejects_d3d12_failure_sentinels_zeros_and_overflow() {
+        // D3D12 GetCopyableFootprints writes UINT_MAX/UINT64_MAX into every output on error.
+        let failed = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: u64::MAX,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Width: u32::MAX,
+                Height: u32::MAX,
+                Depth: u32::MAX,
+                RowPitch: u32::MAX,
+                ..Default::default()
+            },
+        };
+        assert_eq!(footprint_bytes(&failed, u32::MAX, u64::MAX), None);
+
+        // Individual error sentinels and zeroed fields must each be rejected.
+        let valid = placed_footprint(512, 1);
+        assert_eq!(footprint_bytes(&valid, 4, 0), None);
+        assert_eq!(footprint_bytes(&valid, 4, u64::MAX), None);
+        assert_eq!(footprint_bytes(&valid, 0, 2048), None);
+        assert_eq!(footprint_bytes(&valid, u32::MAX, 2048), None);
+        assert_eq!(footprint_bytes(&placed_footprint(0, 1), 4, 2048), None);
+        assert_eq!(footprint_bytes(&placed_footprint(u32::MAX, 1), 4, 2048), None);
+        assert_eq!(footprint_bytes(&placed_footprint(512, u32::MAX), 4, 2048), None);
+
+        let mut bad_offset = valid;
+        bad_offset.Offset = u64::MAX;
+        assert_eq!(footprint_bytes(&bad_offset, 4, 2048), None);
+
+        // Product overflowing u64 or exceeding isize::MAX must be rejected.
+        let huge = placed_footprint(0xFFFF_FF00, 1024);
+        assert_eq!(footprint_bytes(&huge, 0x1000_0000, 1024), None);
+    }
+
+    #[test]
+    fn footprint_bytes_computes_whole_padded_2d_and_3d_sizes() {
+        // Whole-row padding exceeds D3D12's tight last-row `total`.
+        let fp2d = placed_footprint(512, 1);
+        assert_eq!(footprint_bytes(&fp2d, 4, 512 * 3 + 64), Some(2048));
+        // If total is larger than padded, total is preserved.
+        assert_eq!(footprint_bytes(&fp2d, 4, 4096), Some(4096));
+        // Zero depth normalizes to 1 slice.
+        assert_eq!(footprint_bytes(&placed_footprint(256, 0), 8, 256 * 7 + 16), Some(2048));
+        // 3D subresource scales by depth.
+        let fp3d = placed_footprint(256, 6);
+        assert_eq!(footprint_bytes(&fp3d, 4, 256 * (4 * 6 - 1) + 64), Some(256 * 4 * 6));
+    }
+
+    #[test]
+    fn apply_item_pitch_accepts_valid_pitch_and_preserves_host_pitch_on_rejection() {
+        let mut fp = placed_footprint(512, 2);
+        let rows = 4;
+        let total = 512 * 7 + 64;
+
+        // Valid 256-byte aligned pitch >= host RowPitch updates RowPitch and size.
+        assert_eq!(apply_item_pitch(&mut fp, rows, total, 1024), Some(1024 * 4 * 2));
+        assert_eq!(fp.Footprint.RowPitch, 1024);
+
+        // Smaller or unaligned pitches are rejected and leave RowPitch untouched.
+        assert_eq!(apply_item_pitch(&mut fp, rows, total, 512), None);
+        assert_eq!(fp.Footprint.RowPitch, 1024);
+        assert_eq!(apply_item_pitch(&mut fp, rows, total, 1024 + 128), None);
+        assert_eq!(fp.Footprint.RowPitch, 1024);
+
+        // An aligned pitch that would overflow the buffer byte size is rejected
+        // without corrupting `footprint.Footprint.RowPitch`.
+        let mut huge_fp = placed_footprint(256, 1024);
+        assert_eq!(apply_item_pitch(&mut huge_fp, 0x1000_0000, 1024, 0xFFFF_FF00), None);
+        assert_eq!(huge_fp.Footprint.RowPitch, 256);
+    }
+}
