@@ -414,53 +414,60 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     true
 }
 
-/// What [`writes`] would say of `[start, end)` from the journal alone, if
-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
-/// pages written since tracking began and the asking that last found each
-/// written, with the number of the asking that stands (as [`writes`] gives
-/// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+#[inline]
+fn asked_any_in(j: &Journal, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
+    ahead_covers(&j.ahead, first, last)
+        .then(|| j.written.range(first..last).any(|(&p, &w)| pred(p, w)))
+}
+
+#[inline]
+fn writes_ahead_into(j: &Journal, first: usize, last: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    if ahead_covers(&j.ahead, first, last) {
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        Some(j.ahead_asked)
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation check of whether any page written in `[start, end)` matches
+/// `pred` when the submission's ahead asking covers the range. Returns `None`
+/// if the kernel would have to be asked.
+pub(crate) fn asked_any(
+    start: usize,
+    end: usize,
+    pred: impl FnMut(usize, u64) -> bool,
+) -> Option<bool> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
-    ahead_covers(&j.ahead, first, last)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    asked_any_in(&j, first, last, pred)
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
-/// written since tracking began: `(page number, asking)` in page order, and
-/// this asking's number, which is higher than any in the list but those the
-/// kernel just reported. `None` if the memory is neither write-watched nor
-/// view memory, which is guarded.
-pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// written since tracking began: fills `out` (cleared first) with
+/// `(page number, asking)` in page order and returns this asking's number,
+/// which is higher than any in the list but those the kernel just reported.
+/// `None` if the memory is neither write-watched nor view memory, which is
+/// guarded.
+pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Fast read-only path: when asked ahead for the submission, parallel
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if ahead_covers(&j.ahead, first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+        if let Some(asked) = writes_ahead_into(&j, first, last, out) {
+            return Some(asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if ahead_covers(&j.ahead, first, last) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+    if let Some(asked) = writes_ahead_into(j, first, last, out) {
+        return Some(asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -523,13 +530,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         written.insert(page, now);
     }
-    Some((
-        now,
-        written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    out.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
+    Some(now)
 }
 
 /// Guarded blocks of view memory.
