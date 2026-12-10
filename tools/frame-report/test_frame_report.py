@@ -91,6 +91,33 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(result["coverage"]["cp_wall"], 2)
         self.assertEqual(result["coverage"]["cp_chain"], 2)
 
+    def test_texsend_breakdown_parsed_and_weighted(self):
+        def texsend_line(frames, mips, drain, due, linger, dstwait, copy):
+            return (
+                "the texture send breakdown (LARP_CARD_TIMES), "
+                f"per frame over {frames} frames: texsend-mips {mips} ms; "
+                f"texsend-drain {drain}; texsend-due {due}; texsend-linger {linger}; "
+                f"mips-dstwait {dstwait}; mips-copy {copy}"
+            )
+
+        lines = [
+            "2026-01-01T00:00:00Z times between presents over 10 frames: median 90, 95th percentile 120, longest 150",
+            "10 fps, 100 ms/frame, 10 draws/frame; dropped per frame: 0",
+            texsend_line(10, 12.5, 3, 1.5, 0.5, 9, 3),
+            "2026-01-01T00:00:01Z times between presents over 30 frames: median 48, 95th percentile 60, longest 80",
+            "20 fps, 50 ms/frame, 12 draws/frame; dropped per frame: 0",
+            texsend_line(30, 25, 6, 3, 1, 18, 6),
+        ]
+        result = frame_report.summarize(list(frame_report.windows(lines)))
+        self.assertEqual(result["texsend_mips"], 21.875)
+        self.assertEqual(result["texsend_drain"], 5.25)
+        self.assertEqual(result["texsend_due"], 2.625)
+        self.assertEqual(result["texsend_linger"], 0.875)
+        self.assertEqual(result["mips_dstwait"], 15.75)
+        self.assertEqual(result["mips_copy"], 5.25)
+        self.assertEqual(result["coverage"]["texsend_mips"], 2)
+        self.assertEqual(result["coverage"]["mips_copy"], 2)
+
     def test_cpath_count_mismatch_and_missing_banner_rejected(self):
         segments = (
             "prev-present->first-record 3 ms, first-record->execute 1.5, chain 30, wall 60, residual 10"
