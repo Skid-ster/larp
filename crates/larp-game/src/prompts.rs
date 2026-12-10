@@ -27,6 +27,7 @@ use larp_formats::gfx::{
 mod font;
 #[cfg(windows)]
 pub mod hook;
+mod mouse_icons;
 mod playstation;
 
 /// What the icon movie's button pictures become.
@@ -248,9 +249,9 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all)
-/// keeps its gamepad picture.
+/// when keys were given already. Right Stick directions explicitly left empty
+/// render as directional mouse-movement vector icons; any other control that
+/// none of its keys can name keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
@@ -286,45 +287,59 @@ fn labels_for(
         .collect()
 }
 
+/// What one slot of a multi-control prompt renders as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotInput {
+    Mouse(mouse_icons::MouseButton),
+    Key(&'static str),
+}
+
 /// Split layout for a multi-control prompt icon so controls render as separate
-/// monochrome keycaps instead of concatenating into a single label (such as
-/// `XM4` or `TAlt`).
+/// keycaps or vector mouse icons instead of concatenating into a single label
+/// (such as `XM4` or `TAlt`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MultiLayout {
-    /// Two separated keycaps side by side: left, then right.
-    Horizontal2([&'static str; 2]),
-    /// Two separated keycaps stacked vertically: top, then bottom.
-    Vertical2([&'static str; 2]),
+    /// Two separated items side by side: left, then right.
+    Horizontal2([SlotInput; 2]),
+    /// Two separated items stacked vertically: top, then bottom.
+    Vertical2([SlotInput; 2]),
     /// Inverted-T 4-way cluster: `up` centred above `left`, `down`, `right`.
     FourWay {
-        up: &'static str,
-        left: &'static str,
-        down: &'static str,
-        right: &'static str,
+        up: SlotInput,
+        left: SlotInput,
+        down: SlotInput,
+        right: SlotInput,
     },
 }
 
 impl MultiLayout {
-    fn slots(&self) -> Vec<(&'static str, [f64; 4])> {
+    fn slots(&self) -> Vec<(SlotInput, [f64; 4])> {
         match *self {
             Self::Horizontal2([left, right]) => {
                 // Spans -110..=1390 (narrower than PlayStation Touchpad's -128..=1408)
                 // with a 100-twip centre gap (590..=690).
+                let slot_box = |input: SlotInput, x0: f64, x1: f64| match input {
+                    SlotInput::Mouse(_) => [x0, 140.0, x1, 1140.0],
+                    SlotInput::Key(_) => [x0, 210.0, x1, 1070.0],
+                };
                 vec![
-                    (left, [-110.0, 210.0, 590.0, 1070.0]),
-                    (right, [690.0, 210.0, 1390.0, 1070.0]),
+                    (left, slot_box(left, -110.0, 590.0)),
+                    (right, slot_box(right, 690.0, 1390.0)),
                 ]
             }
             Self::Vertical2([top, bottom]) => {
                 // Stacked cleanly inside 20..=1260 with a 96-twip vertical gap (592..=688).
-                let slot_box = |text: &str, y0: f64, y1: f64| {
-                    let width = match text.chars().count() {
-                        0..=1 => 640.0,
-                        2 => 860.0,
-                        3 => 1020.0,
-                        _ => 1180.0,
-                    };
-                    [640.0 - width / 2.0, y0, 640.0 + width / 2.0, y1]
+                let slot_box = |input: SlotInput, y0: f64, y1: f64| match input {
+                    SlotInput::Mouse(_) => [260.0, y0 - 8.0, 1020.0, y1 + 8.0],
+                    SlotInput::Key(text) => {
+                        let width = match text.chars().count() {
+                            0..=1 => 640.0,
+                            2 => 860.0,
+                            3 => 1020.0,
+                            _ => 1180.0,
+                        };
+                        [640.0 - width / 2.0, y0, 640.0 + width / 2.0, y1]
+                    }
                 };
                 vec![
                     (top, slot_box(top, 20.0, 592.0)),
@@ -341,10 +356,13 @@ impl MultiLayout {
                 const LEFT_EDGE: f64 = -140.0;
                 const RIGHT_EDGE: f64 = 1420.0;
                 const GAP_X: f64 = 64.0;
-                let weight = |text: &str| match text.chars().count() {
-                    0..=1 => 1.0,
-                    2 => 1.16,
-                    _ => 1.30,
+                let weight = |input: SlotInput| match input {
+                    SlotInput::Mouse(_) => 1.04,
+                    SlotInput::Key(text) => match text.chars().count() {
+                        0..=1 => 1.0,
+                        2 => 1.16,
+                        _ => 1.30,
+                    },
                 };
                 let (wl, wd, wr) = (weight(left), weight(down), weight(right));
                 let avail = (RIGHT_EDGE - LEFT_EDGE) - 2.0 * GAP_X;
@@ -357,19 +375,58 @@ impl MultiLayout {
                 let x_r0 = x_d1 + GAP_X;
                 let x_r1 = x_r0 + bw_r;
                 let up_cx = 0.5 * (x_d0 + x_d1);
-                let bw_u = match up.chars().count() {
-                    0..=1 => 500.0,
-                    2 => 600.0,
-                    _ => 720.0,
+                let bw_u = match up {
+                    SlotInput::Mouse(_) => 500.0,
+                    SlotInput::Key(text) => match text.chars().count() {
+                        0..=1 => 500.0,
+                        2 => 600.0,
+                        _ => 720.0,
+                    },
+                };
+                let row1_box = |input: SlotInput, x0: f64, x1: f64| match input {
+                    SlotInput::Mouse(_) => [x0, 10.0, x1, 606.0],
+                    SlotInput::Key(_) => [x0, 20.0, x1, 596.0],
+                };
+                let row2_box = |input: SlotInput, x0: f64, x1: f64| match input {
+                    SlotInput::Mouse(_) => [x0, 670.0, x1, 1274.0],
+                    SlotInput::Key(_) => [x0, 684.0, x1, 1260.0],
                 };
                 vec![
-                    (up, [up_cx - bw_u / 2.0, 20.0, up_cx + bw_u / 2.0, 596.0]),
-                    (left, [x_l0, 684.0, x_l1, 1260.0]),
-                    (down, [x_d0, 684.0, x_d1, 1260.0]),
-                    (right, [x_r0, 684.0, x_r1, 1260.0]),
+                    (up, row1_box(up, up_cx - bw_u / 2.0, up_cx + bw_u / 2.0)),
+                    (left, row2_box(left, x_l0, x_l1)),
+                    (down, row2_box(down, x_d0, x_d1)),
+                    (right, row2_box(right, x_r0, x_r1)),
                 ]
             }
         }
+    }
+
+    fn key_labels(&self) -> impl Iterator<Item = &'static str> {
+        let items: [Option<SlotInput>; 4] = match *self {
+            Self::Horizontal2([a, b]) | Self::Vertical2([a, b]) => [Some(a), Some(b), None, None],
+            Self::FourWay {
+                up,
+                left,
+                down,
+                right,
+            } => [Some(up), Some(left), Some(down), Some(right)],
+        };
+        items.into_iter().flatten().filter_map(|slot| match slot {
+            SlotInput::Key(text) => Some(text),
+            SlotInput::Mouse(_) => None,
+        })
+    }
+}
+
+fn resolve_slot(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    control: PadControl,
+) -> Option<SlotInput> {
+    let vk = control_key(bound, control)?;
+    if let Some(button) = mouse_icons::MouseButton::from_virtual_key(vk) {
+        Some(SlotInput::Mouse(button))
+    } else {
+        Some(SlotInput::Key(key_label(vk)?))
     }
 }
 
@@ -383,8 +440,8 @@ fn multi_layout_for(
     use PadControl as C;
     match controls {
         [a, b] => {
-            let sa = control_key(bound, *a).and_then(key_label)?;
-            let sb = control_key(bound, *b).and_then(key_label)?;
+            let sa = resolve_slot(bound, *a)?;
+            let sb = resolve_slot(bound, *b)?;
             let vertical = matches!(
                 (a, b),
                 (C::Up, C::Down)
@@ -400,12 +457,12 @@ fn multi_layout_for(
         [_, _, _, _] => {
             let (mut up, mut left, mut down, mut right) = (None, None, None, None);
             for &control in controls {
-                let text = control_key(bound, control).and_then(key_label)?;
+                let slot = resolve_slot(bound, control)?;
                 match control {
-                    C::Up | C::LeftStickUp | C::RightStickUp => up = Some(text),
-                    C::Left | C::LeftStickLeft | C::RightStickLeft => left = Some(text),
-                    C::Down | C::LeftStickDown | C::RightStickDown => down = Some(text),
-                    C::Right | C::LeftStickRight | C::RightStickRight => right = Some(text),
+                    C::Up | C::LeftStickUp | C::RightStickUp => up = Some(slot),
+                    C::Left | C::LeftStickLeft | C::RightStickLeft => left = Some(slot),
+                    C::Down | C::LeftStickDown | C::RightStickDown => down = Some(slot),
+                    C::Right | C::LeftStickRight | C::RightStickRight => right = Some(slot),
                     _ => return None,
                 }
             }
@@ -418,6 +475,56 @@ fn multi_layout_for(
         }
         _ => None,
     }
+}
+
+/// When an icon pictures a single control bound to a mouse button (`0x01`,
+/// `0x02`, `0x04`, `0x05`, `0x06`), returns that button for vector mouse icon
+/// rendering instead of a text keycap.
+fn mouse_button_for(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    controls: &[PadControl],
+) -> Option<mouse_icons::MouseButton> {
+    let &[control] = controls else {
+        return None;
+    };
+    control_key(bound, control).and_then(mouse_icons::MouseButton::from_virtual_key)
+}
+
+/// When KB/M bindings explicitly leave directional Right Stick entries empty
+/// (e.g. `right_stick_up..right = none`), returns the matching directional
+/// vector mouse-movement icon so no gamepad `(R)` glyph leaks through.
+fn mouse_move_for(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    controls: &[PadControl],
+) -> Option<mouse_icons::MouseMove> {
+    use PadControl as C;
+    use mouse_icons::MouseMove;
+
+    let bound = bound?;
+    let explicitly_unbound = controls.iter().all(|&c| {
+        bound
+            .iter()
+            .find(|(ctrl, _)| *ctrl == c)
+            .is_some_and(|(_, keys)| keys.is_empty())
+    });
+    if !explicitly_unbound {
+        return None;
+    }
+    Some(match controls {
+        [C::RightStickUp] => MouseMove::Up,
+        [C::RightStickDown] => MouseMove::Down,
+        [C::RightStickLeft] => MouseMove::Left,
+        [C::RightStickRight] => MouseMove::Right,
+        [C::RightStickUp, C::RightStickDown] => MouseMove::Vertical,
+        [C::RightStickLeft, C::RightStickRight] => MouseMove::Horizontal,
+        [
+            C::RightStickUp,
+            C::RightStickLeft,
+            C::RightStickDown,
+            C::RightStickRight,
+        ] => MouseMove::All,
+        _ => return None,
+    })
 }
 
 /// A rounded key cap filling `box_twips = [left, top, right, bottom]`, clockwise.
@@ -508,31 +615,107 @@ fn label_in_box(
 }
 
 /// Renders a split multi-control prompt (`Horizontal2`, `Vertical2`, or `FourWay`)
-/// into `shapes` (back to front) as monochrome `WHITE` keycaps and `BLACK` glyphs.
-/// Returns `None` if fewer than 2 shapes are available or any glyph is missing.
+/// into `shapes` (back to front). Returns `None` if fewer than 2 shapes are
+/// available or any keyboard glyph is missing.
 fn render_multi_icon(
     layout: MultiLayout,
     shapes: &[u16],
     glyphs: &HashMap<char, Glyph>,
 ) -> Option<Vec<ShapeBody>> {
-    let [back, front, ref rest @ ..] = *shapes else {
-        return None;
-    };
     let slots = layout.slots();
-    // Resolve every label up front so a missing glyph leaves the icon untouched.
-    let mut caps = Vec::with_capacity(slots.len());
-    let mut labels = Vec::new();
-    for &(text, rect) in &slots {
-        labels.extend(label_in_box(text, glyphs, rect)?);
-        caps.push(cap_in_box(rect));
+    // Resolve every keyboard label up front so a missing glyph leaves the icon untouched.
+    let mut key_labels_out: Vec<Option<Vec<Contour>>> = Vec::with_capacity(slots.len());
+    let mut has_mouse = false;
+    for &(slot, rect) in &slots {
+        match slot {
+            SlotInput::Key(text) => key_labels_out.push(Some(label_in_box(text, glyphs, rect)?)),
+            SlotInput::Mouse(_) => {
+                has_mouse = true;
+                key_labels_out.push(None);
+            }
+        }
     }
-    let mut bodies = Vec::with_capacity(shapes.len());
-    bodies.push(gfx::shape(back, WHITE, &caps)?);
-    bodies.push(gfx::shape(front, BLACK, &labels)?);
-    for &extra in rest {
-        bodies.push(gfx::shape(extra, BLACK, &[])?);
+
+    if !has_mouse {
+        let [back, front, ref rest @ ..] = *shapes else {
+            return None;
+        };
+        let mut caps = Vec::with_capacity(slots.len());
+        let mut labels = Vec::new();
+        for ((_, rect), label_contours) in slots.iter().zip(key_labels_out) {
+            caps.push(cap_in_box(*rect));
+            if let Some(contours) = label_contours {
+                labels.extend(contours);
+            }
+        }
+        let mut bodies = Vec::with_capacity(shapes.len());
+        bodies.push(gfx::shape(back, WHITE, &caps)?);
+        bodies.push(gfx::shape(front, BLACK, &labels)?);
+        for &extra in rest {
+            bodies.push(gfx::shape(extra, BLACK, &[])?);
+        }
+        return Some(bodies);
     }
-    Some(bodies)
+
+    // Mixed keycap + mouse (or multi-mouse) icon.
+    match *shapes {
+        [white_id, black_id, pink_id, ref rest @ ..] => {
+            let mut white_contours = Vec::new();
+            let mut black_contours = Vec::new();
+            let mut pink_contours = Vec::new();
+            for (&(slot, rect), label_contours) in slots.iter().zip(key_labels_out) {
+                match slot {
+                    SlotInput::Key(_) => {
+                        white_contours.push(cap_in_box(rect));
+                        if let Some(contours) = label_contours {
+                            black_contours.extend(contours);
+                        }
+                    }
+                    SlotInput::Mouse(button) => {
+                        let comp = mouse_icons::composite_in_box(button, rect);
+                        white_contours.extend(comp.white_underlay);
+                        black_contours.extend(comp.black_frame);
+                        pink_contours.extend(comp.active_pink);
+                    }
+                }
+            }
+            let mut bodies = Vec::with_capacity(shapes.len());
+            bodies.push(gfx::shape(white_id, WHITE, &white_contours)?);
+            bodies.push(gfx::shape(black_id, BLACK, &black_contours)?);
+            bodies.push(gfx::shape(pink_id, mouse_icons::ACCENT_PINK, &pink_contours)?);
+            for &extra in rest {
+                bodies.push(gfx::shape(extra, BLACK, &[])?);
+            }
+            Some(bodies)
+        }
+        [white_id, pink_id] => {
+            // 2-shape fallback: punch keyboard letters as CCW cutouts out of their
+            // white keycaps and draw disjoint white mouse panels + accent active button.
+            let mut white_contours = Vec::new();
+            let mut pink_contours = Vec::new();
+            for (&(slot, rect), label_contours) in slots.iter().zip(key_labels_out) {
+                match slot {
+                    SlotInput::Key(_) => {
+                        white_contours.push(cap_in_box(rect));
+                        if let Some(contours) = label_contours {
+                            white_contours
+                                .extend(contours.iter().map(mouse_icons::reverse_point_contour));
+                        }
+                    }
+                    SlotInput::Mouse(button) => {
+                        let comp = mouse_icons::composite_in_box(button, rect);
+                        white_contours.extend(comp.white_inactive);
+                        pink_contours.extend(comp.active_pink);
+                    }
+                }
+            }
+            Some(vec![
+                gfx::shape(white_id, WHITE, &white_contours)?,
+                gfx::shape(pink_id, mouse_icons::ACCENT_PINK, &pink_contours)?,
+            ])
+        }
+        _ => None,
+    }
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -775,19 +958,35 @@ fn key_caps_with_bound(
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
-    // The font is asked for each character once.
+    // The font is asked for each character once; vector mouse icons need no glyphs.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
-    for character in icons
-        .iter()
-        .filter_map(|&(number, _)| labels_for(bound, controls(number)?))
-        .flatten()
-        .flat_map(str::chars)
-    {
-        if asked.insert(character)
-            && let Some(found) = glyph(character)
-        {
-            glyphs.insert(character, found);
+    for &(number, _) in &icons {
+        let Some(icon_controls) = controls(number) else {
+            continue;
+        };
+        if icon_controls.len() == 1 {
+            if mouse_button_for(bound, icon_controls).is_some() {
+                continue;
+            }
+            let Some(keys) = labels_for(bound, icon_controls) else {
+                continue;
+            };
+            for character in keys.into_iter().flat_map(str::chars) {
+                if asked.insert(character)
+                    && let Some(found) = glyph(character)
+                {
+                    glyphs.insert(character, found);
+                }
+            }
+        } else if let Some(layout) = multi_layout_for(bound, icon_controls) {
+            for character in layout.key_labels().flat_map(str::chars) {
+                if asked.insert(character)
+                    && let Some(found) = glyph(character)
+                {
+                    glyphs.insert(character, found);
+                }
+            }
         }
     }
     let mut bodies: Vec<ShapeBody> = Vec::new();
@@ -796,10 +995,20 @@ fn key_caps_with_bound(
             continue;
         };
         if icon_controls.len() >= 2 {
-            if let Some(layout) = multi_layout_for(bound, icon_controls)
-                && let Some(multi_bodies) = render_multi_icon(layout, shapes, &glyphs)
+            if let Some(layout) = multi_layout_for(bound, icon_controls) {
+                if let Some(multi_bodies) = render_multi_icon(layout, shapes, &glyphs) {
+                    bodies.extend(multi_bodies);
+                }
+            } else if let Some(dir) = mouse_move_for(bound, icon_controls)
+                && let Some(move_bodies) = mouse_icons::render_mouse_move_icon(dir, shapes)
             {
-                bodies.extend(multi_bodies);
+                bodies.extend(move_bodies);
+            }
+            continue;
+        }
+        if let Some(button) = mouse_button_for(bound, icon_controls) {
+            if let Some(mouse_bodies) = mouse_icons::render_mouse_icon(button, shapes) {
+                bodies.extend(mouse_bodies);
             }
             continue;
         }
@@ -809,6 +1018,11 @@ fn key_caps_with_bound(
             continue;
         };
         let Some(keys) = labels_for(bound, icon_controls) else {
+            if let Some(dir) = mouse_move_for(bound, icon_controls)
+                && let Some(move_bodies) = mouse_icons::render_mouse_move_icon(dir, shapes)
+            {
+                bodies.extend(move_bodies);
+            }
             continue;
         };
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
