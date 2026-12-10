@@ -106,9 +106,64 @@ fn relaunch_args(
     }
     if !args.trim().is_empty() {
         out.push("--".into());
-        out.extend(args.split_whitespace().map(Into::into));
+        out.extend(split_windows_args(args).into_iter().map(Into::into));
     }
     out
+}
+
+/// Split the title's command-line string using the Windows C runtime's
+/// backslash and quote rules before passing each argument to `Command`.
+fn split_windows_args(raw: &str) -> Vec<String> {
+    let chars: Vec<_> = raw.chars().collect();
+    let mut args = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        while matches!(chars.get(at), Some(' ' | '\t')) {
+            at += 1;
+        }
+        if at == chars.len() {
+            break;
+        }
+
+        let mut arg = String::new();
+        let mut quoted = false;
+        while at < chars.len() && (quoted || !matches!(chars[at], ' ' | '\t')) {
+            if chars[at] == '\\' {
+                let start = at;
+                while chars.get(at) == Some(&'\\') {
+                    at += 1;
+                }
+                let slashes = at - start;
+                if chars.get(at) == Some(&'"') {
+                    arg.extend(std::iter::repeat_n('\\', slashes / 2));
+                    if slashes % 2 == 1 {
+                        arg.push('"');
+                    } else if quoted && chars.get(at + 1) == Some(&'"') {
+                        arg.push('"');
+                        at += 1;
+                    } else {
+                        quoted = !quoted;
+                    }
+                    at += 1;
+                } else {
+                    arg.extend(std::iter::repeat_n('\\', slashes));
+                }
+            } else if chars[at] == '"' {
+                if quoted && chars.get(at + 1) == Some(&'"') {
+                    arg.push('"');
+                    at += 2;
+                } else {
+                    quoted = !quoted;
+                    at += 1;
+                }
+            } else {
+                arg.push(chars[at]);
+                at += 1;
+            }
+        }
+        args.push(arg);
+    }
+    args
 }
 
 #[cfg(test)]
