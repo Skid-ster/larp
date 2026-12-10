@@ -48,6 +48,12 @@ CRASH_MARKERS = (
     "unhandled exception",
     "title main thread panicked",
     "panicked",
+    # larp ending the process itself, with no exit line: larp-hle's host_gpu_failed (TerminateProcess), and the
+    # `abort` (a fail-fast, no SIGABRT) of larp-loader's trapped unimplemented import and larp-hle's
+    # hook_return_lost. Each writes this line to stderr.
+    "larp: host gpu failure:",
+    "larp: unimplemented import ",
+    "(its return address is lost); ending",
 )
 DEVICE_REMOVED_MARKERS = (
     "device removed",
