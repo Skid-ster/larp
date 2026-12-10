@@ -7130,6 +7130,22 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// `LARP_CARD_TIMES` probe (instrument-only): microseconds summed since
+/// the last card-times report, in emission order: `texture_send`'s
+/// `mips_send`, its drain (`texevents::take` + `texture_drain`), the due
+/// flips, the lingered loop, and inside `mips_send` the wait before its
+/// list (graphics-send ordering + `small_list`) and its copy
+/// record/execute. Nothing is timed or added unless
+/// `crate::cardzones::times()` is on.
+static TEXSEND_US: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn texsend_add(slot: usize, us: u64) {
+    if us > 0 {
+        TEXSEND_US[slot].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -7974,11 +7990,20 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64, mut pre: Option<&mut Vec<Option<ID3D12CommandList>>>) {
         let _zone = larp_tracy::zone!("texture_send");
+        let timed = crate::cardzones::times();
+        let t0 = if timed { Some(std::time::Instant::now()) } else { None };
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number, pre.as_deref_mut());
+        if let Some(t0) = t0 {
+            texsend_add(0, t0.elapsed().as_micros() as u64);
+        }
+        let t0 = if timed { Some(std::time::Instant::now()) } else { None };
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained, pre);
+        }
+        if let Some(t0) = t0 {
+            texsend_add(1, t0.elapsed().as_micros() as u64);
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
@@ -7988,9 +8013,13 @@ impl Host {
                 crate::texevents::tried(handle);
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
+            if timed {
+                texsend_add(2, began.elapsed().as_micros() as u64);
+            }
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
+        let t0 = if timed { Some(std::time::Instant::now()) } else { None };
         for (handle, hosted) in crate::texevents::lingered(finished()) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
@@ -8004,6 +8033,9 @@ impl Host {
                 );
                 crate::texevents::nulled();
             }
+        }
+        if let Some(t0) = t0 {
+            texsend_add(3, t0.elapsed().as_micros() as u64);
         }
     }
 
@@ -8177,10 +8209,16 @@ impl Host {
                 seen[i].state = state;
             }
         }
+        let timed = crate::cardzones::times();
+        let wait_t0 = if timed { Some(std::time::Instant::now()) } else { None };
         self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
+        if let Some(t0) = wait_t0 {
+            texsend_add(4, t0.elapsed().as_micros() as u64);
+        }
+        let copy_t0 = if timed { Some(std::time::Instant::now()) } else { None };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
@@ -8268,6 +8306,9 @@ impl Host {
                 Ok(())
             })()
         };
+        if let Some(t0) = copy_t0 {
+            texsend_add(5, t0.elapsed().as_micros() as u64);
+        }
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
@@ -14529,6 +14570,21 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            if crate::cardzones::times() {
+                let sums: [u64; 6] = TEXSEND_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+                if sums.iter().any(|&us| us > 0) {
+                    let ms = |us: u64| us as f64 / 1e3 / frames;
+                    tracing::info!(
+                        "the texture send breakdown (LARP_CARD_TIMES), per frame over {frames:.0} frames: texsend-mips {:.2} ms; texsend-drain {:.2}; texsend-due {:.2}; texsend-linger {:.2}; mips-dstwait {:.2}; mips-copy {:.2}",
+                        ms(sums[0]),
+                        ms(sums[1]),
+                        ms(sums[2]),
+                        ms(sums[3]),
+                        ms(sums[4]),
+                        ms(sums[5])
+                    );
+                }
+            }
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
