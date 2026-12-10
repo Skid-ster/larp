@@ -1261,4 +1261,23 @@ mod tests {
         let cap_second = RECORDS.with(|s| s.borrow().capacity());
         assert_eq!(cap_second, cap_first);
     }
+    #[test]
+    fn reader_past_end_is_error_not_panic() {
+        let mut r = Reader(&[1, 2, 3]);
+        assert_eq!(r.bytes::<2>().unwrap(), [1, 2]);
+        assert!(r.bytes::<2>().is_err());
+        assert_eq!(r.u8().unwrap(), 3);
+        assert!(r.u8().is_err());
+        assert!(r.u16().is_err());
+    }
+
+    #[test]
+    fn parse_with_rejects_wrong_size() {
+        assert!(Tables::parse_with(&BUILTIN[..BUILTIN.len() - 1], false).is_err());
+        let mut oversized = BUILTIN.to_vec();
+        oversized.push(0);
+        assert!(Tables::parse_with(&oversized, false).is_err());
+        assert!(Tables::parse_with(&[], true).is_err());
+    }
+
 }
