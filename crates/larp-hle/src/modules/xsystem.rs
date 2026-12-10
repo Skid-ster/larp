@@ -292,5 +292,26 @@ mod device_type {
         }
     }
 
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn query_value_rejects_a_non_null_reserved_pointer() {
+            let name: Vec<u16> = VALUE.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut reserved = 0;
+            assert_eq!(
+                RegQueryValueExW(
+                    oem(),
+                    name.as_ptr(),
+                    &mut reserved,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                INVALID_PARAMETER
+            );
+        }
+    }
 }
 pub(crate) use device_type::module;
