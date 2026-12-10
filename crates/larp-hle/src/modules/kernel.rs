@@ -633,3 +633,16 @@ mod host {
         names.join(" < ")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::wide_to_code_page;
+
+    #[test]
+    fn module_filename_a_uses_the_requested_ansi_code_page() {
+        assert_eq!(
+            wide_to_code_page("C:\\Larp\\café.exe", 1252),
+            b"C:\\Larp\\caf\xe9.exe"
+        );
+    }
+}
