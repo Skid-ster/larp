@@ -3434,9 +3434,9 @@ impl Shadow {
     }
 }
 
-struct Entry {
+struct Entry<S = Arc<Shadow>> {
     end: u64,
-    shadow: Option<Arc<Shadow>>,
+    shadow: Option<S>,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
     /// its copy is made in the card's memory, never from title memory.
     taken: bool,
@@ -3681,9 +3681,13 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
-            told = told.max(old.end);
-        }
+        insert_entry(
+            &mut map,
+            (start, resource),
+            Entry { end, shadow: None, taken, upload, object },
+            &mut told,
+            &mut stale,
+        );
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
@@ -4108,14 +4112,50 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     sends
 }
 
-/// The title released it; lists that still hold its copy keep it alive.
-pub(crate) fn unregister(resource: usize, start: u64) {
-    let mut map = buffers_mut();
-    // Another buffer or a window answers for its range from now on (told
-    // under the lock).
-    if let Some(entry) = map.remove(&(start, resource)) {
-        crate::descriptor::stage::changed(start, entry.end);
+fn insert_entry<S>(
+    map: &mut BTreeMap<(u64, usize), Entry<S>>,
+    key: (u64, usize),
+    entry: Entry<S>,
+    told: &mut u64,
+    stale: &mut Vec<S>,
+) {
+    if let Some(old) = map.insert(key, entry) {
+        *told = (*told).max(old.end);
+        stale.extend(old.shadow);
     }
+}
+
+fn unregister_from<'a, S: 'a>(
+    lock: impl FnOnce() -> std::sync::RwLockWriteGuard<'a, BTreeMap<(u64, usize), Entry<S>>>,
+    resource: usize,
+    start: u64,
+    on_change: impl FnOnce(u64, u64),
+    retire: impl FnOnce(S),
+) {
+    let gone = {
+        let mut map = lock();
+        // Another buffer or a window answers for its range from now on (told
+        // under the lock).
+        map.remove(&(start, resource)).and_then(|entry| {
+            on_change(start, entry.end);
+            entry.shadow
+        })
+    };
+    if let Some(shadow) = gone {
+        retire(shadow);
+    }
+}
+
+/// The title released it; lists that still hold its copy keep it alive, and
+/// any copy still stored in the table is retired outside `BUFFERS.write()`.
+pub(crate) fn unregister(resource: usize, start: u64) {
+    unregister_from(
+        buffers_mut,
+        resource,
+        start,
+        crate::descriptor::stage::changed,
+        crate::host::retire,
+    );
 }
 
 /// The title buffer holding `address`, as (start, length), without making
