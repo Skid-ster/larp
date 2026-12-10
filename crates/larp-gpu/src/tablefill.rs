@@ -526,3 +526,51 @@ mod bind_time_tests {
         assert!(text.contains("3.0 binds of a standing list taking 6.00 ms a frame"), "{text}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_persistent() -> Persistent {
+        Persistent::from_tables(
+            vec![Table { start: 0x2000, end: 0x2200, index: 2 }, Table { start: 0x1000, end: 0x1200, index: 0 }],
+            vec![0xdead_0001, 0, 0xdead_0002, 0].into_boxed_slice(),
+        )
+    }
+
+    #[test]
+    fn written_ignores_zero_length_copies_even_inside_table() {
+        let p = sample_persistent();
+        p.written(0x1000, 0);
+        p.written(0x1080, 0);
+        p.written(0x11ff, 0);
+        p.written(0x1200, 0);
+        p.written(0x2100, 0);
+
+        assert_eq!(p.writes(0), 0);
+        assert_eq!(p.writes(2), 0);
+    }
+
+    #[test]
+    fn written_saturates_near_u64_max_without_wrapping_or_panicking() {
+        let empty = Persistent::from_tables(Vec::new(), Box::new([]));
+        empty.written(0, u64::MAX);
+        assert_eq!(empty.writes(0), 0);
+
+        let p = Persistent::from_tables(
+            vec![
+                Table { start: 0x1000, end: 0x1100, index: 1 },
+                Table { start: u64::MAX - 0x40, end: u64::MAX - 0x10, index: 0 },
+            ],
+            vec![0xdead_0001, 0xdead_0002].into_boxed_slice(),
+        );
+
+        p.written(u64::MAX - 0x20, 0x100);
+        assert_eq!(p.writes(0), 1);
+        assert_eq!(p.writes(1), 0);
+
+        // Starting at or after `high` must not invalidate the top table.
+        p.written(u64::MAX - 0x10, 0x100);
+        assert_eq!(p.writes(0), 1);
+    }
+}
