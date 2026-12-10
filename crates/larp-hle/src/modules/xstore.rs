@@ -410,3 +410,38 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_license_bytes_have_zeroed_padding_and_round_trip() {
+        let raw = xasync::bytes(game_license());
+        assert_eq!(raw.len(), size_of::<GameLicense>());
+        assert_eq!(raw[18], 1); // is_active
+        assert_eq!(&raw[19..22], &[0, 0, 0]);
+        assert_eq!(&raw[22..24], &[0, 0]); // _pad0
+        assert_eq!(&raw[92..96], &[0, 0, 0, 0]); // _pad1
+
+        // Verify the async/result round-trip writes a valid active GameLicense.
+        let mut block = xasync::AsyncBlock {
+            queue: std::ptr::null_mut(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(game_license_async(std::ptr::null(), std::ptr::null_mut(), &mut block), 0);
+        let mut out = std::mem::MaybeUninit::<GameLicense>::zeroed();
+        assert_eq!(
+            game_license_result(std::ptr::null(), &mut block, out.as_mut_ptr()),
+            0
+        );
+        // SAFETY: `game_license_result` returned `S_OK` and initialized `out`.
+        let out = unsafe { out.assume_init() };
+        assert!(out.is_active);
+        assert!(!out.is_trial);
+        assert_eq!(out._pad0, [0; 2]);
+        assert_eq!(out._pad1, [0; 4]);
+    }
+}
