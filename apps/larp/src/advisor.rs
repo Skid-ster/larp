@@ -8,7 +8,7 @@
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
-pub fn check(heap: Option<Option<u32>>) {
+pub fn check(heap: Option<Option<u32>>, own_exe: Option<&std::path::Path>) {
     if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
@@ -17,7 +17,7 @@ pub fn check(heap: Option<Option<u32>>) {
     if let Some(heap_mb) = heap {
         if heap_mb.is_none_or(|mb| mb < 1024) {
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
+            eprintln!("{}", heap_fix_for(own_exe));
         }
     }
 
@@ -27,8 +27,43 @@ pub fn check(heap: Option<Option<u32>>) {
     }
 }
 
+/// Resolves the executable path for [`nv_heap_fix`], preferring `own_exe`
+/// captured before `LARP_HOST_NAME` masks `std::env::current_exe()`.
+#[cfg(any(windows, test))]
+pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>) -> String {
+    let fallback;
+    let exe = match own_exe {
+        Some(path) => Some(path),
+        None => {
+            fallback = std::env::current_exe().ok();
+            fallback.as_deref()
+        }
+    };
+    nv_heap_fix(exe)
+}
+
+/// The shader heap fix with this `larp.exe` named in full. An administrator
+/// PowerShell starts in `System32`, where a bare `larp.exe` is not found.
+#[cfg(any(windows, test))]
+fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
+    let named;
+    let exe = match exe {
+        Some(path) => {
+            named = path.display().to_string();
+            named.as_str()
+        }
+        None => "larp.exe",
+    };
+    let text = larp_core::i18n::text("advisor.nv_heap_fix");
+    if text.contains("larp.exe") {
+        text.replace("larp.exe", exe)
+    } else {
+        format!("{text} {exe} nv-profile --mb 2048")
+    }
+}
+
 #[cfg(not(windows))]
-pub fn check(_heap: Option<Option<u32>>) {}
+pub fn check(_heap: Option<Option<u32>>, _own_exe: Option<&std::path::Path>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
