@@ -745,4 +745,74 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn env_and_cli_values_map_to_start_option_choices() {
+        let by_key = |k: &str| &STARTS[start(k).unwrap_or_else(|| panic!("missing start {k}"))];
+        let val = |k: &str, raw: &str| {
+            let o = by_key(k);
+            match_first_value(o, raw).map(|idx| o.values[idx].0)
+        };
+
+        assert_eq!(val("fg_backend", "streamline"), Some("streamline"));
+        assert_eq!(val("fg_backend", " STREAMLINE "), Some("streamline"));
+        assert_eq!(val("fg_backend", "sl"), Some("streamline"));
+        assert_eq!(val("fg_backend", "ngx"), Some("ngx"));
+        assert_eq!(val("fg_backend", "larp"), Some("ngx"));
+        assert_eq!(val("fg_backend", "unknown"), None);
+
+        assert_eq!(val("advisor", "1"), Some("0"));
+        assert_eq!(val("advisor", "true"), Some("0"));
+        assert_eq!(val("advisor", "0"), Some("1"));
+        assert_eq!(val("advisor", "off"), Some("1"));
+
+        assert_eq!(val("mfg_unlocker", "1"), Some("1"));
+        assert_eq!(val("mfg_unlocker", "true"), Some("1"));
+        assert_eq!(val("perf_overlay", "medium"), Some("1"));
+        assert_eq!(val("perf_overlay", "small"), Some("mini"));
+        assert_eq!(val("panel_scale", "120%"), Some("120"));
+        assert_eq!(val("panel_corner", "top_right"), Some("top-right"));
+        assert_eq!(val("sensitivity", "1.0"), Some("1"));
+        assert_eq!(val("stream_budget", "4000"), Some("4000"));
+
+        let args = |s: &[&str]| s.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            cli_arg_value(args(&["larp", "run", "--stream-budget=4000"]), "--stream-budget").as_deref(),
+            Some("4000")
+        );
+        assert_eq!(
+            cli_arg_value(args(&["larp", "run", "--card-budget", "8192"]), "--card-budget").as_deref(),
+            Some("8192")
+        );
+    }
+
+    #[test]
+    fn current_shows_env_override_when_fixed_by_environment() {
+        let fg_idx = start("fg_backend").expect("fg_backend");
+        let dir = std::env::temp_dir().join(format!("larp-extra-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        let prev = std::env::var_os("LARP_FG_BACKEND");
+        // SAFETY: isolated single-var test, restored before returning.
+        unsafe { std::env::set_var("LARP_FG_BACKEND", "streamline") };
+        let shown = STARTS[fg_idx].values[current(&s, fg_idx)].0;
+        let is_fixed = fixed(fg_idx);
+        match prev {
+            Some(v) => unsafe { std::env::set_var("LARP_FG_BACKEND", v) },
+            None => unsafe { std::env::remove_var("LARP_FG_BACKEND") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(is_fixed);
+        assert_eq!(shown, "streamline");
+    }
 }
