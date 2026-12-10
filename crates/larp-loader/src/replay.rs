@@ -281,12 +281,26 @@ unsafe extern "C" {
 /// # Safety
 /// `[target, end)` is mapped code that starts at an instruction.
 unsafe fn displaced(target: usize, end: usize) -> Option<(Vec<u8>, Vec<usize>)> {
-    // SAFETY: by contract.
-    let code = unsafe { std::slice::from_raw_parts(target as *const u8, end - target) };
-    let mut decoder = Decoder::with_ip(64, code, target as u64, DecoderOptions::NONE);
+    let code_len = end.checked_sub(target)?;
+    if target == 0 || code_len < 5 {
+        return None;
+    }
+    // SAFETY: by contract, `[target, end)` is mapped code.
+    let code = unsafe { std::slice::from_raw_parts(target as *const u8, code_len) };
+    displaced_in(code, target as u64)
+}
+
+fn displaced_in(code: &[u8], target: u64) -> Option<(Vec<u8>, Vec<usize>)> {
+    if code.len() < 5 {
+        return None;
+    }
+    let mut decoder = Decoder::with_ip(64, code, target, DecoderOptions::NONE);
     let mut len = 0;
     let mut relative = Vec::new();
     while len < 5 {
+        if !decoder.can_decode() {
+            return None;
+        }
         let ins = decoder.decode();
         if ins.is_invalid() {
             return None;
@@ -307,14 +321,15 @@ unsafe fn displaced(target: usize, end: usize) -> Option<(Vec<u8>, Vec<usize>)> 
         }
         len += ins.len();
     }
+    let displaced_end = target.checked_add(len as u64)?;
     while decoder.can_decode() {
         let ins = decoder.decode();
         if ins.is_invalid() {
             break;
         }
         if matches!(ins.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) {
-            let to = ins.near_branch_target() as usize;
-            if to > target && to < target + len {
+            let to = ins.near_branch_target();
+            if to >= target && to < displaced_end {
                 return None;
             }
         }
