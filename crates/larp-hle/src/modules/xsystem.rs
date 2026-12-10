@@ -114,6 +114,16 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
     out
 }
 
+#[cfg(test)]
+mod tests {
+    use super::analytics_info;
+
+    #[test]
+    fn analytics_info_rejects_a_null_output_pointer() {
+        assert!(analytics_info(std::ptr::null(), std::ptr::null_mut()).is_null());
+    }
+}
+
 static VTABLE: Methods<6> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
