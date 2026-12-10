@@ -119,18 +119,35 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
 /// `std::thread::sleep` quantum overshoots near frame tick edges.
 const PACE_SPIN_TAIL: Duration = Duration::from_micros(1_500);
 
-fn sleep_precise(dur: Duration) {
+/// Sleeps `dur`: coarse-sleeps all but the spin tail, then spins to the
+/// deadline. Returns
+/// the spin's iterations and microseconds (0 when the sums are off:
+/// the loop is the same either way, only the counting is gated).
+fn sleep_precise(dur: Duration) -> (u64, u64) {
     if dur.is_zero() {
-        return;
+        return (0, 0);
     }
     let deadline = Instant::now() + dur;
+    let mut iters = 0u64;
     if let Some(coarse) = dur.checked_sub(PACE_SPIN_TAIL)
         && !coarse.is_zero()
     {
         std::thread::sleep(coarse);
     }
+    let spun = Instant::now();
     while Instant::now() < deadline {
         std::hint::spin_loop();
+        iters += 1;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        let us = spun.elapsed().as_micros() as u64;
+        return (iters, us);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = (iters, spun);
+        (0, 0)
     }
 }
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -172,13 +189,18 @@ pub(crate) extern "system" fn wait(
     } else {
         #[cfg(feature = "diagnostics")]
         let pace_deadline = Instant::now() + wait;
-        sleep_precise(wait);
+        let (spin_iters, spin_us) = sleep_precise(wait);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (spin_iters, spin_us);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::pace_late(
-            Instant::now()
-                .saturating_duration_since(pace_deadline)
-                .as_micros() as u64,
-        );
+        {
+            crate::copystat::pace_spin(spin_iters, spin_us);
+            crate::copystat::pace_late(
+                Instant::now()
+                    .saturating_duration_since(pace_deadline)
+                    .as_micros() as u64,
+            );
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -238,7 +260,8 @@ mod tests {
     #[test]
     fn sleep_precise_handles_zero_and_hits_short_deadline() {
         let t0 = Instant::now();
-        sleep_precise(Duration::ZERO);
+        let (iters, us) = sleep_precise(Duration::ZERO);
+        assert_eq!((iters, us), (0, 0));
         assert!(t0.elapsed() < Duration::from_millis(5));
 
         let target = Duration::from_millis(4);

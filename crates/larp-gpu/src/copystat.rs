@@ -138,8 +138,12 @@ pub(crate) enum C {
     TimedOutsideFirstUs,
     /// Timing run: commands past a list's timestamps (not timed).
     UntimedCommands,
+    /// Pace spin tail (`frame::sleep_precise`): busy iterations and the
+    /// microseconds spun, summed; reported beside the pace late p99.
+    PaceSpinIters,
+    PaceSpinUs,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 82;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -172,6 +176,14 @@ fn pace_late_p99_us(samples: &mut Vec<u32>) -> u64 {
     }
     samples.sort_unstable();
     u64::from(samples[((samples.len() - 1) as f64 * 0.99) as usize])
+}
+
+/// One blocking frame wait spun `iters` busy iterations for `us`
+/// microseconds in its tail (`frame::sleep_precise`): summed only (no
+/// samples kept; the sums beside the pace late p99 are the metric).
+pub(crate) fn pace_spin(iters: u64, us: u64) {
+    add(C::PaceSpinIters, iters);
+    add(C::PaceSpinUs, us);
 }
 
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
@@ -1199,7 +1211,7 @@ pub(crate) fn log(frames: f64) {
          refused, {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
          {:.1} submissions, snapshots {:.1} ms, {:.1} MB compared back; sparse reads {:.1} ms; \
          guards {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \
-         sleeping {:.1} ms (all threads), pace late p99 {:.3} ms; ranges of shaders that cannot store to buffers: \
+         sleeping {:.1} ms (all threads), pace late p99 {:.3} ms, pace spin {:.3} ms in {:.0} iters ({:.1} ms/wait) ({:.1} waits a frame); ranges of shaders that cannot store to buffers: \
          {:.0} steps {:.1} MB left out",
         c[C::RecordCalls as usize],
         c[C::RecordNs as usize] / 1e6,
@@ -1218,6 +1230,10 @@ pub(crate) fn log(frames: f64) {
         c[C::PaceWaits as usize],
         ms(c[C::PaceUs as usize]),
         pace_late_p99_ms,
+        ms(c[C::PaceSpinUs as usize]),
+        c[C::PaceSpinIters as usize],
+        (c[C::PaceSpinUs as usize] / 1e3) / c[C::PaceWaits as usize].max(1.0),
+        c[C::PaceWaits as usize],
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
@@ -1632,4 +1648,17 @@ fn log_threads(frames: f64) {
         fence[5] as f64 / 1e3 / fence[4].max(1) as f64,
         100.0 * fence[6] as f64 / fence[4].max(1) as f64,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{C, count, pace_spin};
+
+    #[test]
+    fn pace_spin_counts_iters_and_us() {
+        let (iters0, us0) = (count(C::PaceSpinIters), count(C::PaceSpinUs));
+        pace_spin(7, 1500);
+        assert_eq!(count(C::PaceSpinIters) - iters0, 7);
+        assert_eq!(count(C::PaceSpinUs) - us0, 1500);
+    }
 }
