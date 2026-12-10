@@ -90,6 +90,10 @@ def windows(lines, start=None, end=None):
             count = number(line, r"per frame over (\d+) frames")
             if count == row["frames"]:
                 row.update({k: number(line, p) for k, p in CARD.items()})
+        elif row and "the submission critical path (LARP_CARD_TIMES)" in line:
+            count = number(line, r"per frame over (\d+) frames")
+            if count == row["frames"]:
+                row.update({k: number(line, p) for k, p in CPATH.items()})
     if row and row.get("ms"):
         yield row
 
@@ -105,7 +109,7 @@ def summarize(rows):
             return None
         return round(sum(x * w for x, w in pairs) / sum(w for _, w in pairs), 3)
 
-    metrics = {k: average(k) for k in (*HOST, *CARD)}
+    metrics = {k: average(k) for k in (*HOST, *CARD, *CPATH)}
     return dict(
         start=rows[0]["utc"],
         end=rows[-1]["utc"],

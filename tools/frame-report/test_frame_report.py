@@ -64,6 +64,52 @@ class FrameTests(unittest.TestCase):
         ])
         self.assertEqual(frame_report.summarize(rows)["end"], rows[-1]["utc"])
 
+    def test_cpath_merged_weighted_and_missing_unknown(self):
+        def cpath_line(frames, wall, chain):
+            return (
+                "the submission critical path (LARP_CARD_TIMES), "
+                f"per frame over {frames} frames: prev-present->first-record 3 ms, "
+                "first-record->execute 1.5, execute->locked 0.02, locked->sent(gfx 2, copy 0.5), "
+                f"sent->signal 4, signal->gpu-span 23, value->present 0, present-copy->Present 0.7, "
+                f"chain {chain}, wall {wall}, residual 10"
+            )
+        lines = [
+            "2026-01-01T00:00:00Z times between presents over 10 frames: median 90, 95th percentile 120, longest 150",
+            "10 fps, 100 ms/frame, 10 draws/frame; dropped per frame: 0",
+            cpath_line(10, 60, 30),
+            "2026-01-01T00:00:01Z times between presents over 30 frames: median 48, 95th percentile 60, longest 80",
+            "20 fps, 50 ms/frame, 12 draws/frame; dropped per frame: 0",
+            cpath_line(30, 90, 45),
+            "2026-01-01T00:00:02Z times between presents over 2 frames: median 1, 95th percentile 2, longest 2",
+            "20 fps, 50 ms/frame, 12 draws/frame; dropped per frame: 0",
+        ]
+        result = frame_report.summarize(list(frame_report.windows(lines)))
+        self.assertEqual(result["cp_wall"], 82.5)
+        self.assertEqual(result["cp_chain"], 41.25)
+        self.assertEqual(result["cp_residual"], 10)
+        self.assertEqual(result["coverage"]["cp_wall"], 2)
+        self.assertEqual(result["coverage"]["cp_chain"], 2)
+
+    def test_cpath_count_mismatch_and_missing_banner_rejected(self):
+        segments = (
+            "prev-present->first-record 3 ms, first-record->execute 1.5, chain 30, wall 60, residual 10"
+        )
+        lines = [
+            "2026-01-01T00:00:00Z times between presents over 10 frames: median 90, 95th percentile 120, longest 150",
+            "10 fps, 100 ms/frame, 10 draws/frame; dropped per frame: 0",
+            "the submission critical path (LARP_CARD_TIMES), per frame over 9 frames: " + segments,
+            "2026-01-01T00:00:01Z times between presents over 10 frames: median 90, 95th percentile 120, longest 150",
+            "10 fps, 100 ms/frame, 10 draws/frame; dropped per frame: 0",
+            "per frame over 10 frames: " + segments,
+        ]
+        rows = list(frame_report.windows(lines))
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertIsNone(row.get("cp_wall"))
+        result = frame_report.summarize(rows)
+        self.assertIsNone(result["cp_wall"])
+        self.assertEqual(result["coverage"]["cp_wall"], 0)
+
     def test_reject_bad_log_timestamp(self):
         for stamp in ["2026-01-01T00:00:00", "bad", "2026-01-01T00:00:00+03:60"]:
             line = stamp + " times between presents over 2 frames: median 1, 95th percentile 2, longest 2"
