@@ -72,6 +72,16 @@ extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
 
 const THUNK_SIZE: usize = 32;
 
+fn check_instruction_cache_flush(result: i32) -> Result<()> {
+    if result == 0 {
+        bail!(
+            "FlushInstructionCache for import stubs failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
 /// Executable memory holding one stub per unresolved import.
 pub(crate) struct ThunkBlock {
     base: *mut u8,
@@ -136,7 +146,8 @@ impl ThunkBlock {
             );
         }
         // SAFETY: flushing our own process's instruction cache for our own block.
-        unsafe { FlushInstructionCache(GetCurrentProcess(), self.base as _, self.len) };
+        let flushed = unsafe { FlushInstructionCache(GetCurrentProcess(), self.base as _, self.len) };
+        check_instruction_cache_flush(flushed)?;
         Ok(())
     }
 }
