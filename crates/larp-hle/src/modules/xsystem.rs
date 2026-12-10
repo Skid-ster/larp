@@ -103,6 +103,9 @@ fn text(s: &str) -> [u8; 64] {
 /// A struct this large comes back through the caller's buffer, whose
 /// address is also the return value.
 extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut AnalyticsInfo {
+    if out.is_null() {
+        return std::ptr::null_mut();
+    }
     let info = AnalyticsInfo {
         os: OS,
         hosting_os: OS,
