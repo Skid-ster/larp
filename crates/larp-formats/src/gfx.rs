@@ -464,14 +464,18 @@ impl<'a> Movie<'a> {
             let mut sprite = body.to_vec();
             let mut renamed: HashMap<u16, u16> = HashMap::new();
             for tag in tags(body, 4..body.len())? {
+                // The character is read from the placement's own body, as
+                // `placements` reads it, never from the tag after it.
+                let own = body.get(tag.body.clone())?;
                 let at = match tag.code {
-                    PLACE_OBJECT => tag.body.start,
-                    PLACE_OBJECT_2 if body.get(tag.body.start)? & PLACE_NAMES_CHARACTER != 0 => tag.body.start + 3,
+                    PLACE_OBJECT => 0,
+                    PLACE_OBJECT_2 if own.first()? & PLACE_NAMES_CHARACTER != 0 => 3,
                     PLACE_OBJECT_2 => continue,
                     PLACE_OBJECT_3 | DEFINE_BUTTON | DEFINE_BUTTON_2 => return None,
                     _ => continue,
                 };
-                let shape = u16_at(body, at)?;
+                let shape = u16_at(own, at)?;
+                let at = tag.body.start + at;
                 let new = match renamed.get(&shape) {
                     Some(&new) => new,
                     None => {
