@@ -318,4 +318,21 @@ mod tests {
         }
         assert_eq!(module_file_name(), before);
     }
+    #[test]
+    fn unicode_string_lengths_rejects_u16_overflow() {
+        assert_eq!(unicode_string_lengths(0), Some((0, 2)));
+        assert_eq!(unicode_string_lengths(8), Some((16, 18)));
+        assert_eq!(unicode_string_lengths(32_766), Some((65_532, 65_534)));
+        assert_eq!(unicode_string_lengths(32_767), None);
+        assert_eq!(unicode_string_lengths(32_768), None);
+        assert_eq!(unicode_string_lengths(usize::MAX), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn leaked_rejects_oversized_utf16_without_overflow() {
+        assert!(imp::leaked(vec![b'a' as u16; 32_767]).is_none());
+        assert!(imp::leaked(vec![b'a' as u16; 32_768]).is_none());
+    }
+
 }
