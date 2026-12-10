@@ -796,7 +796,7 @@ pub(crate) fn with_alternates(
         .collect();
     live_classes(&mut abc, &live).ok_or(Refusal::Unreadable)?;
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
-    let combined = movie.with_sprite_copies(&copies, &abc).ok_or(Refusal::Unreadable)?;
+    let combined = movie.with_sprite_copies(&copies, &abc, &[]).ok_or(Refusal::Unreadable)?;
     Ok((combined, exported))
 }
 
