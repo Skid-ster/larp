@@ -1254,6 +1254,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((started, Retired(Box::new(object))));
+    RETIRED_QUEUED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
@@ -1278,6 +1279,7 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((started, bytes, Box::new(object)));
+    RETIRED_QUEUED.fetch_add(1, Ordering::Relaxed);
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -1326,6 +1328,9 @@ fn bury(finished: u64) {
             done
         }
     };
+    if !done.is_empty() {
+        RETIRED_QUEUED.fetch_sub(done.len() as u64, Ordering::Relaxed);
+    }
     drop(done);
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1338,6 +1343,9 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
+    if !release_done.is_empty() {
+        RETIRED_QUEUED.fetch_sub(release_done.len() as u64, Ordering::Relaxed);
+    }
     if release_done.is_empty() {
         return;
     }
@@ -1397,6 +1405,13 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Retirement entries queued now for a numbered submission: [`retire`] and
+/// [`retire_release`] add one per deferred entry pushed (the latter also
+/// covers `retire_unique_upload_buffers`, one entry per deduped batch);
+/// [`bury`] subtracts the entries it drains. Equals [`retired_waiting`]
+/// while those two queues are the only holders.
+static RETIRED_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// For the memory line (`crate::shadow::memory_line`): the objects that
 /// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`]).
@@ -1489,12 +1504,13 @@ pub(crate) fn removal_context() -> String {
         _ => "copying back what a submission wrote",
     };
     let mut text = format!(
-        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; retirement requests since startup {} immediate and {} deferred; retirement entries queued for numbered submissions now {}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
+        RETIRED_QUEUED.load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
