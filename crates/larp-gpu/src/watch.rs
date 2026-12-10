@@ -2701,4 +2701,117 @@ mod tests {
             old_ahead_ms / new_ahead_ms
         );
     }
+
+    #[test]
+    fn asked_any_and_writes_ahead_into_reuse_buffer_and_honor_ahead_bounds() {
+        let mut j = Journal {
+            asked: 42,
+            written: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: vec![(10, 20), (30, 40)],
+            ahead_asked: 42,
+            kept: false,
+        };
+        j.written.insert(12, 39);
+        j.written.insert(15, 42);
+        j.written.insert(35, 41);
+
+        // Uncovered range returns None without touching `out`.
+        let mut out = Vec::with_capacity(16);
+        let cap_before = out.capacity();
+        assert_eq!(asked_any_in(&j, 5, 15, |_, _| true), None);
+        assert_eq!(writes_ahead_into(&j, 20, 30, &mut out), None);
+        assert!(out.is_empty());
+
+        // Covered range checks predicate without allocating.
+        assert_eq!(asked_any_in(&j, 10, 20, |_, w| w >= 42), Some(true));
+        assert_eq!(asked_any_in(&j, 10, 20, |_, w| w > 42), Some(false));
+        assert_eq!(asked_any_in(&j, 16, 20, |_, _| true), Some(false));
+
+        // Covered writes fill `out` in order and preserve caller capacity across reuse.
+        assert_eq!(writes_ahead_into(&j, 10, 20, &mut out), Some(42));
+        assert_eq!(out, vec![(12, 39), (15, 42)]);
+        out.clear();
+        assert_eq!(writes_ahead_into(&j, 30, 40, &mut out), Some(42));
+        assert_eq!(out, vec![(35, 41)]);
+        assert_eq!(out.capacity(), cap_before);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_asked_any_and_writes_into_zero_alloc() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut j = Journal {
+            asked: 100,
+            written: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: vec![(0, 4096)],
+            ahead_asked: 100,
+            kept: false,
+        };
+        for p in (0..4096).step_by(2) {
+            j.written.insert(p, if p % 64 == 0 { 100 } else { 50 });
+        }
+
+        const QUERIES: usize = 200_000;
+        let ranges: Vec<(usize, usize)> = (0..64).map(|i| (i * 64, i * 64 + 64)).collect();
+
+        // 1. asked() allocating Vec vs asked_any_in() short-circuiting without allocation.
+        let t0 = Instant::now();
+        let mut old_any = 0usize;
+        for i in 0..QUERIES {
+            let (first, last) = ranges[i & 63];
+            let hit = ahead_covers(&j.ahead, first, last).then(|| {
+                let v: Vec<(usize, u64)> =
+                    j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+                black_box(&v).iter().any(|&(_, w)| w >= 100)
+            });
+            old_any += usize::from(hit == Some(true));
+        }
+        let old_any_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut new_any = 0usize;
+        for i in 0..QUERIES {
+            let (first, last) = ranges[i & 63];
+            let hit = asked_any_in(black_box(&j), first, last, |_, w| w >= 100);
+            new_any += usize::from(hit == Some(true));
+        }
+        let new_any_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_any, new_any);
+
+        // 2. writes() allocating fresh Vec per call vs writes_ahead_into() reusing scratch Vec.
+        let t2 = Instant::now();
+        let mut old_pages = 0usize;
+        for i in 0..QUERIES {
+            let (first, last) = ranges[i & 63];
+            let v: Vec<(usize, u64)> =
+                j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+            old_pages += black_box(&v).len();
+        }
+        let old_writes_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let t3 = Instant::now();
+        let mut new_pages = 0usize;
+        let mut scratch = Vec::new();
+        for i in 0..QUERIES {
+            let (first, last) = ranges[i & 63];
+            scratch.clear();
+            let _ = writes_ahead_into(black_box(&j), first, last, &mut scratch);
+            new_pages += black_box(&scratch).len();
+        }
+        let new_writes_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_pages, new_pages);
+
+        println!(
+            "watch asked_any vs allocating asked (32 entries/range x {QUERIES}): old={old_any_ms:.2} ms -> new={new_any_ms:.2} ms ({:.2}x)",
+            old_any_ms / new_any_ms
+        );
+        println!(
+            "watch writes_into vs allocating writes (32 entries/range x {QUERIES}): old={old_writes_ms:.2} ms -> new={new_writes_ms:.2} ms ({:.2}x)",
+            old_writes_ms / new_writes_ms
+        );
+    }
 }
