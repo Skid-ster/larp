@@ -4086,6 +4086,22 @@ mod tests {
     }
 
     #[test]
+    fn wheel_scroll_steps_radial_panels_when_enabled_and_wheel_open() {
+        // Default off: always D-pad Left / Right regardless of wheel_open.
+        assert_eq!(wheel_scroll_buttons(1, false, false), LEFT);
+        assert_eq!(wheel_scroll_buttons(-1, false, false), RIGHT);
+        assert_eq!(wheel_scroll_buttons(1, true, false), LEFT);
+        assert_eq!(wheel_scroll_buttons(-1, true, false), RIGHT);
+        assert_eq!(wheel_scroll_buttons(0, true, true), 0);
+
+        // Enabled: D-pad outside radial wheel, LB/RB while radial wheel is open.
+        assert_eq!(wheel_scroll_buttons(1, false, true), LEFT);
+        assert_eq!(wheel_scroll_buttons(-1, false, true), RIGHT);
+        assert_eq!(wheel_scroll_buttons(1, true, true), LEFT_SHOULDER);
+        assert_eq!(wheel_scroll_buttons(-1, true, true), RIGHT_SHOULDER);
+    }
+
+    #[test]
     fn controls_candidates_add_the_data_folder_last_and_each_place_once() {
         let bin = PathBuf::from("/larp/bin/controls.ini");
         let got = controls_candidates(
