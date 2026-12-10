@@ -371,3 +371,164 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         // SAFETY: a module handle by name (or our exe's); no reference taken.
         && found == unsafe { GetModuleHandleA(name) }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    };
+
+    use super::*;
+
+    fn synthetic_pe(magic: u16, size_of_image: u32) -> [u8; 256] {
+        let mut buf = [0u8; 256];
+        buf[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        buf[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(&0x4550u32.to_le_bytes());
+        buf[0x40 + 24..0x40 + 26].copy_from_slice(&magic.to_le_bytes());
+        buf[0x40 + 24 + 56..0x40 + 24 + 60].copy_from_slice(&size_of_image.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn pe_image_span_parses_pe32_and_pe32_plus_and_rejects_malformed() {
+        let pe64 = synthetic_pe(0x20B, 0x20_0000);
+        assert_eq!(pe_image_span(0x7ff8_0000_0000, &pe64), Some((0x7ff8_0000_0000, 0x7ff8_0020_0000)));
+
+        let pe32 = synthetic_pe(0x10B, 0x10_0000);
+        assert_eq!(pe_image_span(0x1000_0000, &pe32), Some((0x1000_0000, 0x1010_0000)));
+
+        let mut bad_mz = pe64;
+        bad_mz[0] = 0;
+        assert_eq!(pe_image_span(0x1000, &bad_mz), None);
+
+        let mut bad_pe = pe64;
+        bad_pe[0x40] = 0;
+        assert_eq!(pe_image_span(0x1000, &bad_pe), None);
+
+        assert_eq!(pe_image_span(0x1000, &synthetic_pe(0x9999, 0x1000)), None);
+        assert_eq!(pe_image_span(0x1000, &synthetic_pe(0x20B, 0)), None);
+        assert_eq!(pe_image_span(usize::MAX - 0x100, &pe64), None);
+        assert_eq!(pe_image_span(0x1000, &pe64[..32]), None);
+    }
+
+    #[test]
+    fn ntdll_span_covers_ntdll_exports_and_excludes_exe_code() {
+        let ntdll = ntdll_module();
+        assert!(!ntdll.is_null());
+        let span = ntdll_span(ntdll).expect("ntdll span");
+        assert_eq!(span.0, ntdll as usize);
+        assert!(span.1 > span.0);
+
+        // SAFETY: exported symbol in `ntdll.dll`.
+        let proc = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetProcAddress(ntdll, c"NtQueryInformationThread".as_ptr().cast())
+        }
+        .expect("NtQueryInformationThread export");
+        assert!(in_span(proc as usize, Some(span)));
+        assert!(!in_span(pe_image_span as *const () as usize, Some(span)));
+        assert!(!in_span(span.1, Some(span)));
+    }
+
+    #[test]
+    fn stack_thread_set_dedups_and_respects_capacity() {
+        let mut set = StackThreadSet::new();
+        assert!(set.insert(10));
+        assert!(!set.insert(10));
+        assert!(set.contains(10));
+
+        for id in 11..=(11 + MAX_TRACKED_THREADS as u32) {
+            let _ = set.insert(id);
+        }
+        assert_eq!(set.len, MAX_TRACKED_THREADS);
+        assert!(!set.insert(u32::MAX));
+    }
+
+    #[test]
+    fn nt_next_and_span_filter_locate_worker_without_loader_lock() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetThreadId,
+            THREAD_QUERY_LIMITED_INFORMATION,
+        };
+
+        let ntdll_mod = ntdll_module();
+        let ntdll = ntdll_span(ntdll_mod).expect("ntdll span");
+        let nt_next = resolve_nt_get_next_thread(ntdll_mod).expect("NtGetNextThread export");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_id = Arc::new(AtomicU32::new(0));
+        let worker = {
+            let stop = Arc::clone(&stop);
+            let worker_id = Arc::clone(&worker_id);
+            std::thread::spawn(move || {
+                // SAFETY: plain query of current thread id.
+                worker_id.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            })
+        };
+
+        while worker_id.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        let target_tid = worker_id.load(Ordering::Acquire);
+        // SAFETY: plain query of current thread id and pseudo-handle.
+        let me = unsafe { GetCurrentThreadId() };
+        assert!(!thread_in_span(unsafe { GetCurrentThread() }, Some(ntdll)));
+
+        // Walk threads read-only via `NtGetNextThread` without terminating any thread.
+        let mut saw_me = false;
+        let mut saw_worker = false;
+        let mut worker_in_ntdll = None;
+        // SAFETY: current process pseudo-handle.
+        let process = unsafe { GetCurrentProcess() };
+        let mut cur = std::ptr::null_mut();
+        loop {
+            let mut next = std::ptr::null_mut();
+            // SAFETY: enumerating threads in current process; `cur` is closed below.
+            let status = unsafe {
+                nt_next(process, cur, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &mut next)
+            };
+            if !cur.is_null() {
+                // SAFETY: handle returned by prior `NtGetNextThread`.
+                unsafe { CloseHandle(cur) };
+            }
+            if status == STATUS_NO_MORE_ENTRIES {
+                break;
+            }
+            assert!(status >= 0 && !next.is_null(), "NtGetNextThread failed: {status:#x}");
+            cur = next;
+            // SAFETY: open thread handle with `THREAD_QUERY_LIMITED_INFORMATION`.
+            let id = unsafe { GetThreadId(cur) };
+            if id == me {
+                saw_me = true;
+            }
+            if id == target_tid {
+                saw_worker = true;
+                // SAFETY: `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)`
+                // works with `OpenThread(THREAD_QUERY_INFORMATION)`.
+                let q = unsafe {
+                    windows_sys::Win32::System::Threading::OpenThread(
+                        windows_sys::Win32::System::Threading::THREAD_QUERY_INFORMATION,
+                        0,
+                        id,
+                    )
+                };
+                assert!(!q.is_null());
+                worker_in_ntdll = Some(thread_in_span(q, Some(ntdll)));
+                // SAFETY: opened just above.
+                unsafe { CloseHandle(q) };
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+
+        assert!(saw_me);
+        assert!(saw_worker);
+        assert_eq!(worker_in_ntdll, Some(false));
+    }
+}
