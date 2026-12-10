@@ -5358,4 +5358,59 @@ mod tests {
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
     }
+
+    #[test]
+    fn shifts_keeps_backing_buffer_alive_after_heap_handle_drops() {
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Backing {
+            dropped: Arc<AtomicBool>,
+            _mem: Box<[u32]>,
+        }
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut mem = vec![0u32; larp_shader::emit::SLOT_STRIDES_COUNT as usize].into_boxed_slice();
+        let ptr = mem.as_mut_ptr();
+        let backing = Backing { dropped: dropped.clone(), _mem: mem };
+
+        let heap_side = Rc::new(Shifts::new(backing, ptr));
+        // Simulates `stage::REGION` cloning its shared `Shifts` handle from `HostHeap::new`.
+        let stage_side = Rc::clone(&heap_side);
+
+        // Dropping the `HostHeap`-side owner must NOT drop the backing buffer
+        // while `stage::REGION` still holds its clone.
+        drop(heap_side);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // Writes through the surviving clone land in the still-live buffer,
+        // skip unchanged shifts, and ignore out-of-bounds indices.
+        write_shift(Some(&stage_side), 7, 12);
+        // SAFETY: `stage_side` still owns `backing._mem` (`ptr` is live).
+        assert_eq!(unsafe { ptr.add(7).read_volatile() }, 12);
+
+        // Unchanged shift (12) skips the write (verified by overwriting the
+        // backing slot with a sentinel and observing `write_shift` leaves it).
+        // SAFETY: `ptr` is live and exclusively accessed by this test.
+        unsafe { ptr.add(7).write_volatile(0xDEAD_BEEF) };
+        write_shift(Some(&stage_side), 7, 12);
+        assert_eq!(unsafe { ptr.add(7).read_volatile() }, 0xDEAD_BEEF);
+
+        // Changing back to 4 updates the backing slot.
+        write_shift(Some(&stage_side), 7, 4);
+        assert_eq!(unsafe { ptr.add(7).read_volatile() }, 4);
+
+        // Out-of-bounds index is a no-op.
+        write_shift(Some(&stage_side), larp_shader::emit::SLOT_STRIDES_COUNT, 8);
+
+        // Only dropping the final handle releases the backing buffer.
+        drop(stage_side);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }
