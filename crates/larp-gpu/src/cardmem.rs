@@ -385,4 +385,96 @@ mod tests {
             assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
         }
     }
+
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
+
+    fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
+        (0..frames).filter_map(|_| p.step(s)).collect()
+    }
+
+    #[test]
+    fn far_bands_are_thinned_first_and_the_nearest_last() {
+        for level in 0..=MOST_PRESSURE {
+            for band in 0..3 {
+                assert!(adaptive_drop(level, band) >= adaptive_drop(level, band + 1), "level {level} band {band}");
+            }
+            if level < MOST_PRESSURE {
+                for band in 0..=3 {
+                    assert!(adaptive_drop(level, band) <= adaptive_drop(level + 1, band));
+                }
+            }
+        }
+        assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn a_card_with_room_is_never_thinned() {
+        let mut p = Pressure::default();
+        assert!(run(&mut p, CALM, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
+        assert_eq!(p.level, 0);
+    }
+
+    #[test]
+    fn refusals_raise_fast_and_calm_lowers_slowly() {
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        // Held at the most.
+        assert!(run(&mut p, PRESSED, 1000).is_empty());
+        // A full pool that takes what it asks for holds the level.
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
+        assert_eq!(run(&mut p, CALM, 1), [3]);
+        // The card past its target presses as refusals do.
+        let mut q = Pressure::default();
+        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+    }
+
+    #[test]
+    fn a_small_cards_target_leaves_a_thirty_second_of_its_budget() {
+        let f = |budget: u64| Figures { budget, system: budget, used: 0 };
+        // A 6 GB laptop's budget: 5226 MB, the target 163 MB under it.
+        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 32 - 1);
+        // A small budget keeps the least margin.
+        assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
+        // A large one a thirty-second.
+        assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
+    }
+
+    #[test]
+    fn the_card_past_its_target_thins_far_bands_only_and_holds() {
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        let mut p = Pressure::default();
+        // Raised to the card's most and held there, however long.
+        assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
+        // Refusals raise past it; the card past its target alone then
+        // lowers back to its most, not below.
+        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
+        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
+        let levels = run(&mut p, OVER, 1_000_000);
+        assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
+        assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn a_lowering_undone_soon_after_asks_for_a_longer_calm() {
+        let mut p = Pressure::default();
+        run(&mut p, PRESSED, RAISE_FRAMES * 2);
+        assert_eq!(p.level, 2);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [1]);
+        // Pressed again at once: a bounce.
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [2]);
+        assert_eq!(p.bounces, 1);
+        assert!(run(&mut p, CALM, LOWER_FRAMES * 2 - 1).is_empty());
+        assert_eq!(run(&mut p, CALM, 1), [1]);
+        // Bounces are bounded.
+        for _ in 0..10 {
+            run(&mut p, PRESSED, RAISE_FRAMES);
+            run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
+        }
+        assert!(p.bounces <= MOST_BOUNCES);
+    }
 }

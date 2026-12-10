@@ -189,3 +189,18 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     }
     Some([count, pooled, all])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_cards_get_smaller_heaps() {
+        assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(12 << 30), BLOCK);
+        assert_eq!(block_for(0), BLOCK);
+        assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+    }
+}
+
