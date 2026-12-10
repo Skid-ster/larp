@@ -1737,10 +1737,18 @@ struct Span {
     to: std::collections::BTreeMap<u64, u32>,
 }
 
-/// The completed-pass stamp for `frame`: `frame + 1`, saturated so both
-/// `u64::MAX - 1` and `u64::MAX` stamp `u64::MAX` and are admitted once:
-/// (`11, 10, 11`) cannot regress the gate and re-admit a frame.
-/// Publish the stamp after recording all descriptor updates and refresh requests.
+/// Monotonic per-frame gate for [`State::heap_buffers`]: `0` means no pass has
+/// been claimed yet and `frame + 1` stamps `frame`, so out-of-order recorder
+/// arrivals (`11, 10, 11`) cannot regress the gate and re-admit a frame.
+/// `saturating_add(1)` gives both `u64::MAX - 1` and `u64::MAX` the stamp
+/// `u64::MAX`, which is admitted once.
+///
+/// The winning recorder claims `frame` atomically before acquiring
+/// `WHOLE_PASS`, so same-frame sibling recording threads return immediately
+/// instead of stalling on `WHOLE_PASS` while the pass sweeps descriptors and
+/// queues refreshes on the winning list. `WHOLE_PASS` still serializes
+/// overlapping passes from different frames, and `completed` lets a delayed
+/// earlier frame skip if a newer frame already finished while it waited.
 struct HeapPass<'a> {
     completed: &'a AtomicU64,
     stamp: u64,
@@ -1748,18 +1756,32 @@ struct HeapPass<'a> {
 }
 
 impl<'a> HeapPass<'a> {
-    fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
+    fn begin(
+        claimed: &AtomicU64,
+        completed: &'a AtomicU64,
+        lock: &'a std::sync::Mutex<()>,
+        frame: u64,
+    ) -> Option<Self> {
         let stamp = frame.saturating_add(1);
-        if completed.load(Ordering::Acquire) >= stamp {
+        if claimed.load(Ordering::Acquire) >= stamp {
+            return None;
+        }
+        if claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
             return None;
         }
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        // A recorder for this frame or a newer one may have finished while we waited.
-        (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+        // A strictly newer frame may have claimed and finished while we waited
+        // for `lock`; skip the obsolete earlier frame rather than running it
+        // after a newer pass.
+        (completed.load(Ordering::Relaxed) < stamp).then_some(Self {
+            completed,
+            stamp,
+            _lock: guard,
+        })
     }
 
     fn finish(self) {
-        self.completed.store(self.stamp, Ordering::Release);
+        self.completed.fetch_max(self.stamp, Ordering::Release);
     }
 }
 
@@ -3948,10 +3970,11 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(0);
+        static CLAIMED: AtomicU64 = AtomicU64::new(0);
+        static COMPLETED: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+        let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
         let started = std::time::Instant::now();
