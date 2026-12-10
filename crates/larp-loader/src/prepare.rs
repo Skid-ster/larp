@@ -172,3 +172,17 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
         .copy_from_slice(v);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{dir64_target, tls_callbacks_rva};
+
+    #[test]
+    fn dir64_target_rejects_page_offset_overflow() {
+        assert_eq!(dir64_target(u32::MAX - 0x7FF, 0xA800), None);
+        assert_eq!(dir64_target(0x2000, 0xA123), Some(0x2123));
+        assert_eq!(dir64_target(u32::MAX, 0x9800), None);
+        assert_eq!(tls_callbacks_rva(u32::MAX - 23), None);
+        assert_eq!(tls_callbacks_rva(0x2000), Some(0x2018));
+    }
+}
