@@ -91,18 +91,26 @@ def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
             if ((start is not None and (instant, 0) < (start, start_tick)) or
                     (end is not None and (instant, 0) >= (end, end_tick))):
                 continue
-            count = number(line, r"presents over (\d+)")
-            if not count or any(number(line, key + r" ([\d.]+)") is None
+            timing, _, changes = line.partition("; change from one to the next:")
+            count = number(timing, r"presents over (\d+)")
+            if not count or any(number(timing, key + r" ([\d.]+)") is None
                                 for key in ("median", "95th percentile", "longest")):
                 continue
             row = dict(
                 utc=instant.isoformat().replace("+00:00", "Z"),
                 frames=int(count),
-                p50=number(line, r"median ([\d.]+)"),
-                p95=number(line, r"95th percentile ([\d.]+)"),
-                worst=number(line, r"longest ([\d.]+)"),
+                interval_change_p95_ms=number(changes, r"95th percentile ([\d.]+)"),
+                p50=number(timing, r"median ([\d.]+)"),
+                p95=number(timing, r"95th percentile ([\d.]+)"),
+                worst=number(timing, r"longest ([\d.]+)"),
             )
-        elif row and "dropped per frame:" in line and "ms" not in row:
+        elif row and "dropped per frame:" in line:
+            if "ms" in row:
+                # Another FPS report without a presents marker starts an untracked window.
+                if row.get("ms"):
+                    yield row
+                row = None
+                continue
             row.update({k: number(line, p) for k, p in HOST.items()})
         elif row and "card's time by what ran" in line:
             count = number(line, r"per frame over (\d+) frames")
@@ -131,6 +139,7 @@ def summarize(rows):
             return None
         return round(sum(x * w for x, w in pairs) / sum(w for _, w in pairs), 3)
 
+    changes = [r["interval_change_p95_ms"] for r in rows if r.get("interval_change_p95_ms") is not None]
     metrics = {k: average(k) for k in (*HOST, *CARD, *CPATH, *TEXSEND)}
     return dict(
         start=rows[0]["utc"],
@@ -139,9 +148,10 @@ def summarize(rows):
         frames=sum(r["frames"] for r in rows),
         fps=round(1000 / metrics["ms"], 2),
         median_window_p95=statistics.median(r["p95"] for r in rows),
+        median_window_interval_change_p95_ms=statistics.median(changes) if changes else None,
         worst=max(r["worst"] for r in rows),
         **metrics,
-        coverage={k: sum(r.get(k) is not None for r in rows) for k in metrics},
+        coverage={k: sum(r.get(k) is not None for r in rows) for k in (*metrics, "interval_change_p95_ms")},
     )
 
 
