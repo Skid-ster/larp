@@ -18009,3 +18009,60 @@ mod mips_retire_batch_tests {
         assert_eq!(empty_bytes, 0);
     }
 }
+
+#[cfg(test)]
+mod execute_own_retirement_tests {
+    use super::{FINISHED, STARTED, bury, removal_context, retire, retire_release};
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlagOnDrop(Arc<AtomicBool>);
+
+    impl Drop for FlagOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn assert_queued_now(expected: &str) {
+        let needle = format!("retirement entries queued for numbered submissions now {expected};");
+        let ctx = removal_context();
+        assert!(ctx.contains(&needle), "missing '{needle}' in removal_context: {ctx}");
+    }
+
+    #[test]
+    fn removal_context_reports_queued_retirements() {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_started = STARTED.load(Ordering::Acquire);
+        let saved_finished = FINISHED.load(Ordering::Acquire);
+        let idle = saved_started.max(saved_finished).saturating_add(10);
+        FINISHED.store(idle, Ordering::Release);
+        STARTED.store(idle, Ordering::Release);
+        bury(u64::MAX);
+        assert_queued_now("0");
+
+        STARTED.store(idle + 1, Ordering::Release);
+        FINISHED.store(idle, Ordering::Release);
+        let retired = Arc::new(AtomicBool::new(false));
+        let retired_release = Arc::new(AtomicBool::new(false));
+        retire(FlagOnDrop(retired.clone()));
+        retire_release(64, FlagOnDrop(retired_release.clone()));
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(!retired_release.load(Ordering::SeqCst));
+        assert_queued_now("2");
+
+        bury(idle);
+        assert!(!retired.load(Ordering::SeqCst));
+        assert_queued_now("2");
+
+        bury(idle + 1);
+        assert!(retired.load(Ordering::SeqCst));
+        assert_queued_now("0");
+
+        STARTED.store(saved_started, Ordering::Release);
+        FINISHED.store(saved_finished, Ordering::Release);
+        bury(u64::MAX);
+    }
+}
