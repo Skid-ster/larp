@@ -529,6 +529,20 @@ mod tests {
         assert_eq!(tls.callback_rvas, vec![0x1200]);
     }
 
+    #[test]
+    fn nonzero_virtual_size_excludes_raw_padding_from_rva_mapping() {
+        let mut data = build_pe_with_tls_callback(0);
+        const SECTION_HEADER: usize = 0x188;
+        const OPTIONAL_HEADER: usize = 0x98;
+        const TLS_DIRECTORY: usize = OPTIONAL_HEADER + 112 + 9 * 8;
+        data[SECTION_HEADER + 8..SECTION_HEADER + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        data[TLS_DIRECTORY..TLS_DIRECTORY + 8].fill(0);
+
+        let info = ImageInfo::parse(&data).expect("section header is valid");
+        assert_eq!(info.rva_to_file_offset(0x10ff), Some(0x2ff));
+        assert_eq!(info.rva_to_file_offset(0x1100), None);
+    }
+
     /// Builds a minimal PE32+ with one named export `f` whose address table
     /// slot is `target_rva`. The export directory (RVA `0x1000`, file
     /// `0x200`) holds the name and ordinal tables, and `SizeOfImage` is
