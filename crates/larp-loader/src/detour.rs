@@ -511,4 +511,110 @@ mod tests {
             assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
         }
     }
+    #[test]
+    fn call_stub_rejects_empty_stub_and_mismatched_bytes_without_consuming_slot() {
+        let target_bytes = [0x90u8; 5];
+        let target = target_bytes.as_ptr() as usize;
+        let local_pages: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+        unsafe {
+            let err = call_stub_in(&local_pages, target, &target_bytes, &[])
+                .expect_err("empty stub must be rejected");
+            assert!(matches!(err, DetourError::Length(0)), "unexpected error: {err:?}");
+            assert!(
+                local_pages.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+                "empty stub check must not allocate or consume a page"
+            );
+            let err = call_stub_in(&local_pages, target, &[0xCCu8; 5], &[0xC3])
+                .expect_err("mismatched target bytes must be rejected");
+            assert!(
+                matches!(err, DetourError::OtherCode(addr) if addr == target),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                local_pages.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+                "mismatched target bytes must not allocate or consume a page"
+            );
+        }
+    }
+
+    #[test]
+    fn call_stub_failed_target_protect_leaves_slot_unused() {
+        let old_bytes = [0x90u8; 5];
+        unsafe {
+            let mapping = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            );
+            assert!(!mapping.is_null());
+            let rw = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, PAGE);
+            assert!(!rw.Value.is_null());
+            std::ptr::copy_nonoverlapping(old_bytes.as_ptr(), rw.Value.cast::<u8>(), old_bytes.len());
+            assert_ne!(UnmapViewOfFile(rw), 0);
+            let ro = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, PAGE);
+            assert!(!ro.Value.is_null());
+            let target = ro.Value as usize;
+            let local_pages: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+            let err = call_stub_in(&local_pages, target, &old_bytes, &[0xC3])
+                .expect_err("VirtualProtect(PAGE_EXECUTE_READWRITE) must fail on FILE_MAP_READ view");
+            assert!(
+                matches!(err, DetourError::Protect(addr) if addr == target),
+                "unexpected error: {err:?}"
+            );
+            let used_after: usize = local_pages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|&(_, used)| used)
+                .sum();
+            assert_eq!(
+                used_after, 0,
+                "stub slot must not be consumed when VirtualProtect(target) fails"
+            );
+            for (page, _) in local_pages.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
+            }
+            assert_ne!(UnmapViewOfFile(ro), 0);
+            assert_ne!(CloseHandle(mapping), 0);
+        }
+    }
+
+    #[test]
+    fn call_stub_patches_target_and_executes_stub() {
+        let code = [0x90, 0x90, 0x90, 0x90, 0x90, 0xC3];
+        let stub = [0xB8, 42, 0, 0, 0, 0xC3];
+        let local_pages: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+        unsafe {
+            let mem = VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            );
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem.cast::<u8>(), code.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(mem, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            FlushInstructionCache(GetCurrentProcess(), mem, code.len());
+            call_stub_in(&local_pages, mem as usize, &[0x90; 5], &stub)
+                .expect("call_stub_in must succeed on executable page");
+            let used_after: usize = local_pages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|&(_, used)| used)
+                .sum();
+            assert_eq!(used_after, SLOT);
+            let func: extern "system" fn() -> u32 = std::mem::transmute(mem);
+            assert_eq!(func(), 42);
+            for (page, _) in local_pages.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
+            }
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
+
 }
