@@ -45,6 +45,23 @@ class FrameTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             frame_report.summarize([])
 
+    def test_interval_changes_are_separate_from_interval_percentiles(self):
+        marker = ("2026-01-01T00:00:00Z times between presents over 60 frames: "
+                  "median 20, 95th percentile 30, longest 30")
+        change = "; change from one to the next: median 0 ms, 95th percentile {}, largest 20"
+        fps = "50 fps, 20 ms/frame, 8 draws/frame; dropped per frame: 0"
+        rows = list(frame_report.windows([
+            marker + change.format(0), fps, marker + change.format(20), fps, marker, fps,
+        ]))
+        self.assertEqual([r["p95"] for r in rows], [30, 30, 30])
+        self.assertEqual([r["interval_change_p95_ms"] for r in rows], [0, 20, None])
+        result = frame_report.summarize(rows)
+        self.assertEqual(result["median_window_interval_change_p95_ms"], 10)
+        self.assertEqual(result["coverage"]["interval_change_p95_ms"], 2)
+        self.assertIsNone(frame_report.summarize(rows[-1:])["median_window_interval_change_p95_ms"])
+        incomplete = marker.replace("95th percentile 30, ", "") + change.format(20)
+        self.assertEqual(list(frame_report.windows([incomplete, fps])), [])
+
     def test_offsets_midnight_fraction_and_exclusive_end(self):
         lines = []
         for stamp in [
@@ -143,6 +160,30 @@ class FrameTests(unittest.TestCase):
             line = stamp + " times between presents over 2 frames: median 1, 95th percentile 2, longest 2"
             with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "line 1"):
                 list(frame_report.windows([line]))
+
+    def test_fps_without_marker_cannot_supply_memory_to_previous_window(self):
+        # Local frame_report has no card-memory/VRAM parser (the upstream base
+        # for #3907 did); use the local per-window CARD line attached after the
+        # FPS line as the equivalent following sample that must be isolated.
+        marker = " times between presents over 60 frames: median 16, 95th percentile 20, longest 24"
+        fps = "60 fps, 16.7 ms/frame, 4000 draws/frame; dropped per frame: 0"
+        extra = "card's time by what ran, per frame over 60 frames: graphics queue {} ms"
+        end = frame_report.timestamp("2026-01-01T00:00:05Z")
+        for original in (9, None):
+            with self.subTest(original=original):
+                lines = ["2026-01-01T00:00:00Z" + marker, fps]
+                if original is not None:
+                    lines.append(extra.format(original))
+                lines.extend([
+                    "2026-01-01T00:00:06Z " + fps,
+                    "2026-01-01T00:00:06Z " + extra.format(99),
+                    "2026-01-01T00:00:08Z" + marker, fps, extra.format(4),
+                ])
+                result = frame_report.summarize(list(frame_report.windows(lines, end=end)))
+                self.assertEqual(result["gpu"], original)
+                self.assertEqual(result["coverage"]["gpu"], int(original is not None))
+                rows = list(frame_report.windows(lines))
+                self.assertEqual([r.get("gpu") for r in rows], [original, 4])
 
     def test_cli_selects_windows_between_powershell_ticks(self):
         with tempfile.TemporaryDirectory() as folder:
