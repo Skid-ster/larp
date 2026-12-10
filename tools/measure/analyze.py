@@ -54,6 +54,9 @@ CRASH_MARKERS = (
     "larp: host gpu failure:",
     "larp: unimplemented import ",
     "(its return address is lost); ending",
+    # larp-hle's abort and terminate: the CRT's abort exits with 3, which is no crash code.
+    "title: aborts",
+    "title: calls terminate",
 )
 DEVICE_REMOVED_MARKERS = (
     "device removed",
