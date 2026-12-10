@@ -1765,62 +1765,156 @@ impl<'a> HeapPass<'a> {
 
 #[cfg(test)]
 mod heap_pass_tests {
+    use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::HeapPass;
 
     #[test]
-    fn heap_pass_publishes_only_after_refresh() {
-        let completed = AtomicU64::new(0);
-        let lock = Mutex::new(());
-        let pass = HeapPass::begin(&completed, &lock, 0).unwrap();
-        // Another recorder can read this stamp while the first is still refreshing.
-        assert_eq!(completed.load(Ordering::Acquire), 0);
-        pass.finish();
-        assert_eq!(completed.load(Ordering::Acquire), 1);
-        assert!(HeapPass::begin(&completed, &lock, 0).is_none());
+    fn heap_pass_eight_thread_burst_admits_exactly_one_without_blocking_siblings() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        const THREADS: usize = 8;
+        let claimed = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let lock = Arc::new(Mutex::new(()));
+        let start = Arc::new(Barrier::new(THREADS));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let skipped = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let claimed = Arc::clone(&claimed);
+            let completed = Arc::clone(&completed);
+            let lock = Arc::clone(&lock);
+            let start = Arc::clone(&start);
+            let winners = Arc::clone(&winners);
+            let skipped = Arc::clone(&skipped);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                if let Some(pass) = HeapPass::begin(&claimed, &completed, &lock, 42) {
+                    winners.fetch_add(1, Ordering::Relaxed);
+                    // Hold `WHOLE_PASS` until every same-frame sibling has already
+                    // returned `None`; if any sibling blocked on `lock`, this
+                    // loop would never terminate.
+                    while skipped.load(Ordering::Acquire) < THREADS - 1 {
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(claimed.load(Ordering::Acquire), 43);
+                    assert_eq!(completed.load(Ordering::Acquire), 0);
+                    pass.finish();
+                } else {
+                    skipped.fetch_add(1, Ordering::Release);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
+        assert_eq!(skipped.load(Ordering::Relaxed), THREADS - 1);
+        assert_eq!(claimed.load(Ordering::Acquire), 43);
+        assert_eq!(completed.load(Ordering::Acquire), 43);
     }
 
-    fn run_heap_pass(gate: &AtomicU64, lock: &Mutex<()>, frame: u64) -> bool {
-        let Some(pass) = HeapPass::begin(gate, lock, frame) else { return false };
+    #[test]
+    fn heap_pass_serializes_overlapping_different_frames_and_skips_stale() {
+        use std::sync::atomic::AtomicBool;
+
+        let claimed = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let lock = Arc::new(Mutex::new(()));
+
+        let pass10 = HeapPass::begin(&claimed, &completed, &lock, 10).unwrap();
+        assert_eq!(claimed.load(Ordering::Acquire), 11);
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+
+        // Next frame's first recorder claims frame 11 and serializes behind
+        // frame 10 on `WHOLE_PASS`.
+        let t2_entered = Arc::new(AtomicBool::new(false));
+        let t2 = {
+            let claimed = Arc::clone(&claimed);
+            let completed = Arc::clone(&completed);
+            let lock = Arc::clone(&lock);
+            let t2_entered = Arc::clone(&t2_entered);
+            std::thread::spawn(move || {
+                let pass11 = HeapPass::begin(&claimed, &completed, &lock, 11).unwrap();
+                assert_eq!(completed.load(Ordering::Acquire), 11);
+                t2_entered.store(true, Ordering::Release);
+                pass11.finish();
+            })
+        };
+
+        while claimed.load(Ordering::Acquire) < 12 {
+            std::thread::yield_now();
+        }
+        // While frame 10 still holds `WHOLE_PASS` and frame 11's winner waits
+        // on it, sibling recorders for both frames return immediately.
+        assert!(HeapPass::begin(&claimed, &completed, &lock, 10).is_none());
+        assert!(HeapPass::begin(&claimed, &completed, &lock, 11).is_none());
+        assert!(!t2_entered.load(Ordering::Acquire));
+
+        pass10.finish();
+        t2.join().unwrap();
+        assert!(t2_entered.load(Ordering::Acquire));
+        assert_eq!(completed.load(Ordering::Acquire), 12);
+
+        // If a delayed earlier frame reaches `lock` after a strictly newer
+        // frame already completed, it is skipped without regressing `completed`.
+        let stale_claimed = AtomicU64::new(10);
+        let stale_completed = AtomicU64::new(12);
+        let stale_lock = Mutex::new(());
+        assert!(HeapPass::begin(&stale_claimed, &stale_completed, &stale_lock, 10).is_none());
+        assert_eq!(stale_completed.load(Ordering::Acquire), 12);
+    }
+
+    fn run_heap_pass(claimed: &AtomicU64, completed: &AtomicU64, lock: &Mutex<()>, frame: u64) -> bool {
+        let Some(pass) = HeapPass::begin(claimed, completed, lock, frame) else { return false };
         pass.finish();
         true
     }
 
     #[test]
     fn heap_pass_frame_gate_rejects_out_of_order_and_duplicate_frames() {
-        let gate = AtomicU64::new(0);
+        let claimed = AtomicU64::new(0);
+        let completed = AtomicU64::new(0);
         let lock = Mutex::new(());
         let frames = [0u64, 0, 11, 10, 11, 12];
-        let admitted: Vec<bool> = frames.iter().map(|&f| run_heap_pass(&gate, &lock, f)).collect();
+        let admitted: Vec<bool> =
+            frames.iter().map(|&f| run_heap_pass(&claimed, &completed, &lock, f)).collect();
         assert_eq!(admitted, vec![true, false, true, false, false, true]);
-        assert_eq!(gate.load(Ordering::Relaxed), 13);
+        assert_eq!(claimed.load(Ordering::Relaxed), 13);
+        assert_eq!(completed.load(Ordering::Relaxed), 13);
 
-        assert!(run_heap_pass(&gate, &lock, u64::MAX - 2));
-        assert_eq!(gate.load(Ordering::Acquire), u64::MAX - 1);
-        assert!(run_heap_pass(&gate, &lock, u64::MAX - 1));
-        assert_eq!(gate.load(Ordering::Acquire), u64::MAX);
-        assert!(!run_heap_pass(&gate, &lock, u64::MAX));
-        assert!(!run_heap_pass(&gate, &lock, 0));
+        assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX - 2));
+        assert_eq!(claimed.load(Ordering::Acquire), u64::MAX - 1);
+        assert_eq!(completed.load(Ordering::Acquire), u64::MAX - 1);
+        assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX - 1));
+        assert_eq!(claimed.load(Ordering::Acquire), u64::MAX);
+        assert_eq!(completed.load(Ordering::Acquire), u64::MAX);
+        assert!(!run_heap_pass(&claimed, &completed, &lock, u64::MAX));
+        assert!(!run_heap_pass(&claimed, &completed, &lock, 0));
     }
 
     #[test]
     fn heap_pass_fast_path_and_gate_agree_at_saturation() {
-        let gate = AtomicU64::new(0);
+        let claimed = AtomicU64::new(0);
+        let completed = AtomicU64::new(0);
         let lock = Mutex::new(());
-        let fast_path = |frame: u64| gate.load(Ordering::Acquire) >= frame.saturating_add(1);
+        let fast_path = |frame: u64| claimed.load(Ordering::Acquire) >= frame.saturating_add(1);
 
         assert!(!fast_path(u64::MAX - 2));
-        assert!(run_heap_pass(&gate, &lock, u64::MAX - 2));
+        assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX - 2));
         assert!(fast_path(u64::MAX - 2));
 
         // Both recorders miss the fast path. By the time the earlier frame
-        // acquires the mutex, the later frame has already finished.
+        // tries to claim, the later frame has already claimed and finished.
         assert!(!fast_path(u64::MAX - 1));
         assert!(!fast_path(u64::MAX));
-        assert!(run_heap_pass(&gate, &lock, u64::MAX));
-        assert!(!run_heap_pass(&gate, &lock, u64::MAX - 1));
+        assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX));
+        assert!(!run_heap_pass(&claimed, &completed, &lock, u64::MAX - 1));
 
         assert!(fast_path(u64::MAX - 2));
         assert!(fast_path(u64::MAX - 1));
