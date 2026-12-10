@@ -189,9 +189,27 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
-/// The title's quality levels (its enum table 0x146D70D18 also has
-/// Custom 4 and Special 5, which are not offered).
+/// The title's quality levels offered in the file and menu. Its enum table
+/// (`0x146D70D18`) also has `Custom` (4) and `Special` (5), kept in
+/// [`QUALITY_EXTRA`] so they are named when read from the title without
+/// being offered as selectable choices.
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+const QUALITY_EXTRA: &[Choice] = &[c("custom", 4.0), c("special", 5.0)];
+
+impl Setting {
+    /// Text of a value this setting's field can carry in the title's own
+    /// settings block even though it is not offered in [`Self::choices`].
+    pub fn title_only_choice(&self, value: f64) -> Option<&'static str> {
+        if self.choices == QUALITY {
+            QUALITY_EXTRA
+                .iter()
+                .find(|c| (c.value - value).abs() < 1e-4)
+                .map(|c| c.text)
+        } else {
+            None
+        }
+    }
+}
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }

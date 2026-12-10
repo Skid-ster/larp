@@ -121,7 +121,10 @@ impl Opt {
             None => {
                 let title_word = larp_core::i18n::text("menu.value.title");
                 match self.title {
-                    Some(v) => format!("{title_word} ({})", self.number(v)),
+                    Some(v) => {
+                        let shown = display_choice(self.def.target, &self.number(v));
+                        format!("{title_word} ({shown})")
+                    }
                     None => title_word.to_owned(),
                 }
             }
@@ -132,6 +135,9 @@ impl Opt {
     fn number(&self, v: f64) -> String {
         if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
             return c.text.to_owned();
+        }
+        if let Some(text) = self.def.title_only_choice(v) {
+            return text.to_owned();
         }
         if let Target::OutputSize { .. } = self.def.target {
             let (w, h) = size_of(v);
@@ -402,6 +408,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "medium" => Some("menu.choice.medium"),
         "high" => Some("menu.choice.high"),
         "ultra" => Some("menu.choice.ultra"),
+        "custom" => Some("menu.choice.custom"),
+        "special" => Some("menu.choice.special"),
         "native" => Some("menu.choice.native"),
         "ultra quality" => Some("menu.choice.ultra_quality"),
         "quality" => Some("menu.choice.quality"),
