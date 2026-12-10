@@ -131,7 +131,10 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use super::{COPY, DIRECT, Home, drain_preserving_capacity};
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -147,6 +150,44 @@ mod tests {
         assert!(allocators.is_empty());
         assert_eq!(allocators.as_ptr(), allocation);
         assert_eq!(allocators.capacity(), capacity);
+    }
+
+    #[test]
+    fn home_keeps_allocators_affine_per_thread_and_tracks_free_count() {
+        let free_count = AtomicUsize::new(0);
+        let heavy = Arc::new(Home::new());
+        let light = Arc::new(Home::new());
+
+        heavy.push(DIRECT, "heavy-1", &free_count);
+        heavy.push(DIRECT, "heavy-2", &free_count);
+        light.push(DIRECT, "light-1", &free_count);
+        light.push(COPY, "light-copy", &free_count);
+        assert_eq!(free_count.load(Relaxed), 4);
+
+        assert_eq!(light.pop(DIRECT, &free_count), Some("light-1"));
+        assert_eq!(light.pop(DIRECT, &free_count), None);
+        assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-2"));
+        assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-1"));
+        assert_eq!(light.pop(COPY, &free_count), Some("light-copy"));
+        assert_eq!(free_count.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn dropping_home_drains_buffered_items_and_invalidates_weak_return() {
+        let free_count = AtomicUsize::new(0);
+        let home = Arc::new(Home::new());
+        let weak = Arc::downgrade(&home);
+
+        home.push(DIRECT, 10u32, &free_count);
+        home.push(COPY, 20u32, &free_count);
+        assert_eq!(free_count.load(Relaxed), 2);
+
+        let drained = home.drain_all(&free_count);
+        assert_eq!(drained, [10, 20]);
+        assert_eq!(free_count.load(Relaxed), 0);
+
+        drop(home);
+        assert!(weak.upgrade().is_none());
     }
 }
 
