@@ -280,7 +280,9 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
     std::fs::write(path, out.join("\r\n") + "\r\n")
 }
 
-/// The index of a start option's value as kept (0, the default, when not kept).
+/// The index of a start option's active value: what goes first (environment
+/// or command line) when it fixes the option and matches a known choice,
+/// otherwise the value kept in its file (or the default when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
         return usize::from(performance_backup_available(s));
@@ -290,11 +292,102 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         // (What shows now: F9 changes it too.)
         return larp_gpu::overlay::perf::size() as usize;
     }
+    if fixed(i)
+        && let Some(raw) = o.first.and_then(first_raw)
+        && let Some(idx) = match_first_value(o, &raw)
+    {
+        return idx;
+    }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
     };
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+}
+
+/// The raw value supplied by the command line or environment for `first`, if any.
+fn first_raw(first: &str) -> Option<String> {
+    if first.starts_with("--") {
+        cli_arg_value(std::env::args(), first)
+    } else {
+        std::env::var(first).ok().filter(|v| !v.trim().is_empty())
+    }
+}
+
+/// Extracts the value of `--flag=VALUE` or `--flag VALUE` from an argument list.
+fn cli_arg_value<I: IntoIterator<Item = String>>(args: I, flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if let Some(rest) = arg.strip_prefix(&prefix) {
+            return Some(rest.to_owned());
+        }
+        if arg == flag {
+            return it.next();
+        }
+    }
+    None
+}
+
+/// Maps a raw environment-variable or command-line value for `o` onto its index
+/// in `o.values`, handling the aliases accepted by the option's runtime reader.
+fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let find = |needle: &str| o.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(needle));
+
+    // `LARP_NO_ADVISOR` is inverted relative to the `advisor` on/off row.
+    if o.key == "advisor" {
+        return match lower.as_str() {
+            "1" | "true" | "on" | "yes" => find("0"),
+            "0" | "false" | "off" | "no" => find("1"),
+            _ => None,
+        };
+    }
+
+    if let Some(idx) = find(&lower) {
+        return Some(idx);
+    }
+
+    match o.key {
+        "fg_backend" => match lower.as_str() {
+            "sl" => find("streamline"),
+            "larp" => find("ngx"),
+            _ => None,
+        },
+        "perf_overlay" => match lower.as_str() {
+            "medium" | "on" | "true" | "yes" => find("1"),
+            "small" => find("mini"),
+            "off" | "false" | "no" => find("0"),
+            _ => None,
+        },
+        "controls" => match lower.as_str() {
+            "kbm" | "mouse" | "keyboard" => find("mnk"),
+            "gamepad" | "controller" => find("pad"),
+            _ => None,
+        },
+        "prompts" => match lower.as_str() {
+            "ps" | "ps5" | "dualsense" => find("playstation"),
+            "mnk" | "kbm" | "keyboard" => find("keys"),
+            _ => None,
+        },
+        "panel_scale" | "panel_opacity" => find(lower.trim_end_matches('%').trim()),
+        "panel_corner" => find(&lower.replace('_', "-")),
+        "sensitivity" => {
+            let parsed = lower.parse::<f32>().ok()?;
+            o.values
+                .iter()
+                .position(|(v, _)| v.parse::<f32>().ok().is_some_and(|cand| (cand - parsed).abs() < 1e-4))
+        }
+        _ => match lower.as_str() {
+            "true" | "on" | "yes" => find("1"),
+            "false" | "off" | "no" => find("0"),
+            _ => None,
+        },
+    }
 }
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
