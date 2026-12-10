@@ -628,7 +628,21 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{round_up_to_chunk, span_chunks};
+    use super::{geometry_whole_fits, round_up_to_chunk, span_chunks};
+
+    #[test]
+    fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
+        // Unknown (0), 8 GB, and 12 GB cards stay sparse/tiled.
+        assert!(!geometry_whole_fits(0));
+        assert!(!geometry_whole_fits(8 << 30));
+        assert!(!geometry_whole_fits(12 << 30));
+        assert!(!geometry_whole_fits((14 << 30) - 1));
+        // 14 GiB boundary and 16 GB cards with slightly < 16,384 MiB reported VRAM.
+        assert!(geometry_whole_fits(14 << 30));
+        assert!(geometry_whole_fits(16_064 << 20));
+        assert!(geometry_whole_fits(16_338 << 20));
+        assert!(geometry_whole_fits(24 << 30));
+    }
 
     #[test]
     fn rounds_nonempty_width_without_overflow() {
