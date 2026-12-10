@@ -31,7 +31,7 @@
 
 use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// A call of the title's into the layer that its frame's threads make.
@@ -87,7 +87,7 @@ static AFTER_PRESENT: [[AtomicU64; SLICES]; 2] = [const { [const { AtomicU64::ne
 static PRESENT_AT: AtomicU64 = AtomicU64::new(0);
 
 /// Nanoseconds since the first look at the clock here.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     static FIRST: OnceLock<Instant> = OnceLock::new();
     FIRST.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
@@ -108,6 +108,217 @@ static IN: [[AtomicU64; 3]; CALLS] = [const { [const { AtomicU64::new(0) }; 3] }
 /// Since the last report: waits for a frame event that slept, and their
 /// microseconds asleep.
 static SLEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Submission critical-path segments since the last report, in [`now`]'s
+/// nanoseconds: prev-present->first-record, first-record->execute,
+/// execute->locked, locked->sent (graphics, copy), sent->signal, the
+/// signal->present-begun wall (the GPU span is inside it; [`CP_TICKS`]),
+/// and present-copy->Present. Window extremes, not per-list genealogy:
+/// a plain execute carries no frame token, so stamps are first/last in
+/// the window and durations accumulate at the choke points. Sums only,
+/// stamped only when [`crate::cardzones::times`] is on.
+const CP_SEGMENTS: usize = 9;
+static CP_SUM: [AtomicU64; CP_SEGMENTS] = [const { AtomicU64::new(0) }; CP_SEGMENTS];
+static CP_CNT: [AtomicU64; CP_SEGMENTS] = [const { AtomicU64::new(0) }; CP_SEGMENTS];
+/// GPU span ticks since the last report (converted at drain with the
+/// queue clock, as `cardzones::report` converts them).
+static CP_TICKS: AtomicU64 = AtomicU64::new(0);
+/// First record after the last present, first execute begun, submission
+/// locked, last graphics send returned, signal issued (0 = unset).
+static CP_FIRST_RECORD: AtomicU64 = AtomicU64::new(0);
+static CP_EXEC_FIRST: AtomicU64 = AtomicU64::new(0);
+static CP_LOCKED: AtomicU64 = AtomicU64::new(0);
+static CP_SEND_RET: AtomicU64 = AtomicU64::new(0);
+static CP_SIGNAL: AtomicU64 = AtomicU64::new(0);
+static CP_LAST_DRAIN: AtomicU64 = AtomicU64::new(0);
+
+fn cp_add(slot: usize, dur: u64) {
+    CP_SUM[slot].fetch_add(dur, Ordering::Relaxed);
+    CP_CNT[slot].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A stamp for a probe segment, or 0 when the sums are off.
+pub(crate) fn cp_stamp() -> u64 {
+    if crate::cardzones::times() {
+        now()
+    } else {
+        0
+    }
+}
+
+/// A list began recording: the first after a present stamps against the
+/// last present's begin. (Thread-summed record time is `copystat`'s
+/// `RecordNs`, a different quantity.)
+pub(crate) fn cp_recorded() {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let n = now();
+    if CP_FIRST_RECORD
+        .compare_exchange(0, n, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        cp_add(0, n.saturating_sub(PRESENT_AT.load(Ordering::Relaxed)));
+    }
+}
+
+/// The title began an execute: the first of the frame stamps against
+/// the first record.
+pub(crate) fn cp_execute_begun() {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let n = now();
+    if CP_EXEC_FIRST
+        .compare_exchange(0, n, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        let first = CP_FIRST_RECORD.load(Ordering::Relaxed);
+        if first != 0 {
+            cp_add(1, n.saturating_sub(first));
+        }
+    }
+}
+
+/// The submission lock was taken: since the frame's first execute.
+pub(crate) fn cp_locked() {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let n = now();
+    if CP_LOCKED
+        .compare_exchange(0, n, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        let first = CP_EXEC_FIRST.load(Ordering::Relaxed);
+        if first != 0 {
+            cp_add(2, n.saturating_sub(first));
+        }
+    }
+}
+
+/// A send returned (`t0` its [`cp_stamp`]): locked->sent for its queue;
+/// a graphics send also stamps the return for sent->signal (the copy
+/// queue signals separately).
+pub(crate) fn cp_send_done(slot: usize, t0: u64) {
+    if t0 != 0 {
+        let n = now();
+        cp_add(slot, n.saturating_sub(t0));
+        if slot == 3 {
+            CP_SEND_RET.store(n, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The host signalled behind a send: sent->signal since it returned.
+pub(crate) fn cp_signal() {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let n = now();
+    let ret = CP_SEND_RET.swap(0, Ordering::Relaxed);
+    if ret != 0 {
+        cp_add(5, n.saturating_sub(ret));
+    }
+    CP_SIGNAL.store(n, Ordering::Relaxed);
+}
+
+/// The title's present began: signal->present-begun wall (the GPU span
+/// is inside it; the split happens at drain).
+pub(crate) fn cp_present_begun() {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let n = now();
+    let sig = CP_SIGNAL.swap(0, Ordering::Relaxed);
+    if sig != 0 {
+        cp_add(7, n.saturating_sub(sig));
+    }
+}
+
+/// GPU span ticks from `cardzones::between` (its spans' end-start).
+pub(crate) fn cp_gpu_ticks(ticks: u64) {
+    if ticks > 0 {
+        CP_TICKS.fetch_add(ticks, Ordering::Relaxed);
+        CP_CNT[6].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The present's own copy was sent from `t0` until `Present` returned.
+pub(crate) fn cp_present_done(t0: u64) {
+    if t0 != 0 {
+        cp_add(8, now().saturating_sub(t0));
+    }
+}
+
+/// A frame presented: the next frame's stamps start empty.
+pub(crate) fn cp_window_reset() {
+    for stamp in [&CP_FIRST_RECORD, &CP_EXEC_FIRST, &CP_LOCKED, &CP_SEND_RET, &CP_SIGNAL] {
+        stamp.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Per-frame segment milliseconds from drained sums: the printed
+/// segments in line order (S5 converted from ticks by the caller; S6
+/// derived as the signal->present wall minus the GPU span, clamped at
+/// 0), their chain, the wall per frame across the drain window, and
+/// the residual.
+fn cp_values(sums: &[u64; CP_SEGMENTS], s5_ns: u64, wall_ns: u64, frames: f64) -> ([f64; 9], f64, f64, f64) {
+    let per = |ns: u64| ns as f64 / 1e6 / frames;
+    let gpu = per(s5_ns);
+    let segs = [
+        per(sums[0]),
+        per(sums[1]),
+        per(sums[2]),
+        per(sums[3]),
+        per(sums[4]),
+        per(sums[5]),
+        gpu,
+        (per(sums[7]) - gpu).max(0.0),
+        per(sums[8]),
+    ];
+    let chain: f64 = segs.iter().sum();
+    let wall = per(wall_ns);
+    (segs, chain, wall, wall - chain)
+}
+
+fn cp_line(frames: f64) -> Option<String> {
+    let sums: [u64; CP_SEGMENTS] = CP_SUM.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let cnts: [u64; CP_SEGMENTS] = CP_CNT.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let ticks = CP_TICKS.swap(0, Ordering::Relaxed);
+    if cnts.iter().all(|&n| n == 0) && ticks == 0 {
+        return None;
+    }
+    let hz = crate::host::host_if_initialized()
+        .and_then(|h| h.queue_clock(0))
+        .map(|(_, hz)| hz)
+        .filter(|&hz| hz != 0);
+    let s5_ns = hz.map_or(0, |hz| ticks * 1_000_000_000 / hz);
+    let n = now();
+    let last = CP_LAST_DRAIN.swap(n, Ordering::Relaxed);
+    let wall_ns = n.saturating_sub(last);
+    let (v, chain, wall, residual) = cp_values(&sums, s5_ns, wall_ns, frames);
+    const NAMES: [&str; 9] = [
+        "prev-present->first-record",
+        "first-record->execute",
+        "execute->locked",
+        "locked->sent gfx",
+        "locked->sent copy",
+        "sent->signal",
+        "signal->gpu-span",
+        "value->present",
+        "present-copy->Present",
+    ];
+    let longest = NAMES[v
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map_or(0, |(i, _)| i)];
+    Some(format!(
+        "the submission critical path (LARP_CARD_TIMES), per frame over {frames:.0} frames: prev-present->first-record {:.2} ms; first-record->execute {:.2}; execute->locked {:.2}; locked->sent(gfx {:.2} copy {:.2}); sent->signal {:.2}; signal->gpu-span {:.2}; value->present {:.2}; present-copy->Present {:.2}; longest {longest}; chain {chain:.2} wall {wall:.2} residual {residual:.2}",
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]
+    ))
+}
 
 thread_local! {
     /// Whether this thread is inside a call counted here: a call of the
@@ -352,6 +563,9 @@ pub(crate) fn report(frames: f64) {
             )
         })
         .collect();
+    if let Some(line) = cp_line(frames) {
+        tracing::info!("{line}");
+    }
     if calls.is_empty() && fences.is_empty() {
         return;
     }
@@ -364,4 +578,22 @@ pub(crate) fn report(frames: f64) {
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cp_values;
+
+    #[test]
+    fn cp_values_split_gpu_span_from_signal_wall() {
+        // Sums in ns: S0..S4, unused tick slot, signal->present wall, S7.
+        let sums = [
+            2_000_000, 4_000_000, 1_000_000, 3_000_000, 500_000, 250_000, 0, 10_000_000, 750_000,
+        ];
+        let (segs, chain, wall, residual) = cp_values(&sums, 6_000_000, 30_000_000, 2.0);
+        assert_eq!(segs, [1.0, 2.0, 0.5, 1.5, 0.25, 0.125, 3.0, 2.0, 0.375]);
+        assert_eq!(chain, 10.75);
+        assert_eq!(wall, 15.0);
+        assert_eq!(residual, 4.25);
+    }
 }

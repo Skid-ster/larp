@@ -20,6 +20,20 @@ CARD = {
     "copy_wait": r"behind a wait for the copy queue ([\d.]+)",
     "bvh": r"ray-tracing structure builds ([\d.]+)",
 }
+CPATH = {
+    "cp_prev_record": r"prev-present->first-record ([\d.]+) ms",
+    "cp_record_execute": r"first-record->execute ([\d.]+)",
+    "cp_execute_locked": r"execute->locked ([\d.]+)",
+    "cp_sent_gfx": r"locked->sent\(gfx ([\d.]+)",
+    "cp_sent_copy": r"copy ([\d.]+)\)",
+    "cp_sent_signal": r"sent->signal ([\d.]+)",
+    "cp_signal_gpu": r"signal->gpu-span ([\d.]+)",
+    "cp_value_present": r"value->present ([\d.]+)",
+    "cp_present_copy": r"present-copy->Present ([\d.]+)",
+    "cp_chain": r"chain ([\d.]+)",
+    "cp_wall": r"wall ([\d.]+)",
+    "cp_residual": r"residual (-?[\d.]+)",
+}
 
 
 def number(line, pattern):

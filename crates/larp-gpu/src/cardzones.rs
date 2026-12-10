@@ -924,6 +924,7 @@ fn between(queue: usize, late: u64) -> Gaps {
                 }
             }
         }
+        crate::framewaits::cp_gpu_ticks(s.end.saturating_sub(s.start));
         if s.end >= spans.reach {
             (spans.reach, spans.last, spans.submission) = (s.end, s.last, s.sent.submission);
         }

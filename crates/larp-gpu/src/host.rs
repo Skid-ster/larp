@@ -7823,7 +7823,10 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
+                        let cp_t0 = crate::framewaits::cp_stamp();
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        crate::framewaits::cp_send_done(4, cp_t0);
+                        crate::framewaits::cp_send_done(4, cp_t0);
                         Ok(())
                     })
                 };
@@ -7854,7 +7857,9 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
+                    let cp_t0 = crate::framewaits::cp_stamp();
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        crate::framewaits::cp_send_done(4, cp_t0);
                     Ok(())
                 })
             };
@@ -7877,6 +7882,7 @@ impl Host {
     /// CPU submission preparation. Called under the submission lock, as
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
+        crate::framewaits::cp_signal();
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
@@ -9787,6 +9793,7 @@ impl Host {
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
+        crate::framewaits::cp_signal();
         submitted[queue] += 1;
         let value = submitted[queue];
         // SAFETY: our queue and its fence.
@@ -9809,8 +9816,10 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
+            let cp_t0 = crate::framewaits::cp_stamp();
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            crate::framewaits::cp_send_done(3, cp_t0);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -9844,8 +9853,10 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
+            let cp_t0 = crate::framewaits::cp_stamp();
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            crate::framewaits::cp_send_done(3, cp_t0);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -10319,6 +10330,7 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        crate::framewaits::cp_locked();
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -15462,6 +15474,7 @@ impl Host {
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
             copy.close();
+            let cp_t0 = crate::framewaits::cp_stamp();
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -15489,6 +15502,7 @@ impl Host {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
+                crate::framewaits::cp_present_done(cp_t0);
                 if streamline {
                     crate::slfg::after_present();
                 }

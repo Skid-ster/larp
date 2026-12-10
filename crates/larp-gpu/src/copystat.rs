@@ -1049,6 +1049,8 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
 
 /// A list call on this thread that began at `started` has returned.
 pub(crate) fn recorded(started: std::time::Instant) {
+    #[cfg(feature = "diagnostics")]
+    crate::framewaits::cp_recorded();
     let ns = started.elapsed().as_nanos() as u64;
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
@@ -1115,11 +1117,15 @@ pub(crate) fn submission_ends(lock: u64, before: u64) {
 
 /// The title calls its present (before our own copy to the window runs).
 pub(crate) fn present_begins() {
+    #[cfg(feature = "diagnostics")]
+    crate::framewaits::cp_present_begun();
     add(C::TailUs, now_us().saturating_sub(SUBMITTED_AT.load(Relaxed)));
 }
 
 /// A frame was presented.
 pub(crate) fn presented() {
+    #[cfg(feature = "diagnostics")]
+    crate::framewaits::cp_window_reset();
     add(C::Frames, 1);
     PRESENTED_AT.store(now_us(), Relaxed);
     RECORDED_SINCE.store(false, Relaxed);
