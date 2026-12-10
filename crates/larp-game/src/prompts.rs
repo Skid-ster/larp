@@ -1585,4 +1585,146 @@ mod tests {
         }
         assert_eq!(exported.iter().map(|look| look.style).collect::<Vec<_>>(), [None, Some(Style::KeyCaps)]);
     }
+    #[test]
+    fn split_multi_control_prompts_separate_horizontal_vertical_and_four_way_keycaps() {
+        use larp_formats::gfx::Movie;
+
+        use super::{
+            BLACK, MultiLayout, WHITE, key_caps_with_bound, multi_layout_for, render_multi_icon,
+        };
+
+        let mut icons = known_icons();
+        // Make icon 19 ([LeftStickLeft, LeftStickRight]) a 2-shape sprite to cover 2-shape icons.
+        for (number, shapes) in &mut icons {
+            if *number == 19 {
+                shapes.truncate(2);
+            }
+        }
+        let original = icon_movie(&icons);
+        // Bind D-Pad to mixed keyboard + mouse labels (`T`, `X`, `Alt`, `M4`),
+        // left stick with `A` + `LMB` on 2-shape icon 19, and right stick to `WASD`.
+        let bound = vec![
+            (PadControl::Up, vec![b'T']),
+            (PadControl::Down, vec![0x12]), // Alt
+            (PadControl::Left, vec![b'X']),
+            (PadControl::Right, vec![0x05]), // M4
+            (PadControl::LeftStickUp, vec![b'W']),
+            (PadControl::LeftStickLeft, vec![b'A']),
+            (PadControl::LeftStickDown, vec![b'S']),
+            (PadControl::LeftStickRight, vec![0x01]), // LMB on 2-shape icon 19
+            (PadControl::RightStickUp, vec![b'W']),
+            (PadControl::RightStickLeft, vec![b'A']),
+            (PadControl::RightStickDown, vec![b'S']),
+            (PadControl::RightStickRight, vec![b'D']),
+        ];
+
+        // PAD (`[Up, Down, Left, Right]`) maps onto physical inverted-T directions.
+        assert_eq!(
+            multi_layout_for(Some(&bound), controls(8).unwrap()),
+            Some(MultiLayout::FourWay {
+                up: "T",
+                left: "X",
+                down: "Alt",
+                right: "M4",
+            })
+        );
+        // Vertical pair (`[Up, Down]`) and horizontal pair (`[Left, Right]`).
+        assert_eq!(
+            multi_layout_for(Some(&bound), controls(10).unwrap()),
+            Some(MultiLayout::Vertical2(["T", "Alt"]))
+        );
+        assert_eq!(
+            multi_layout_for(Some(&bound), controls(11).unwrap()),
+            Some(MultiLayout::Horizontal2(["X", "M4"]))
+        );
+        // Stick group (`[Up, Left, Down, Right]`) also maps to physical directions.
+        assert_eq!(
+            multi_layout_for(Some(&bound), controls(26).unwrap()),
+            Some(MultiLayout::FourWay {
+                up: "W",
+                left: "A",
+                down: "S",
+                right: "D",
+            })
+        );
+
+        let redrawn = key_caps_with_bound(&original, Some(&bound), &square).unwrap();
+        let parsed = Movie::parse(&redrawn).unwrap();
+
+        // Icon 11 ([Left=X, Right=M4]): horizontal monochrome keycaps (WHITE + BLACK + empty).
+        let lr_w = parsed.shape_look(1100).unwrap();
+        let lr_b = parsed.shape_look(1101).unwrap();
+        let lr_e = parsed.shape_look(1102).unwrap();
+        assert_eq!(lr_w.rgba, Some(WHITE));
+        assert_eq!(lr_b.rgba, Some(BLACK));
+        assert!(
+            lr_w.low.x < 0 && lr_w.high.x > 1280,
+            "horizontal pair spans left & right: {lr_w:?}"
+        );
+        assert_eq!((lr_e.low, lr_e.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
+
+        // Icon 10 ([Up=T, Down=Alt]): vertical monochrome keycaps (WHITE + BLACK + empty).
+        let ud_w = parsed.shape_look(1000).unwrap();
+        let ud_b = parsed.shape_look(1001).unwrap();
+        let ud_e = parsed.shape_look(1002).unwrap();
+        assert_eq!(ud_w.rgba, Some(WHITE));
+        assert_eq!(ud_b.rgba, Some(BLACK));
+        assert!(
+            ud_w.low.y < 100 && ud_w.high.y > 1200,
+            "vertical pair spans top & bottom: {ud_w:?}"
+        );
+        assert_eq!((ud_e.low, ud_e.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
+
+        // Icon 8 (4-way D-Pad: T / X Alt M4): inverted-T monochrome keycaps.
+        let pad_w = parsed.shape_look(800).unwrap();
+        let pad_b = parsed.shape_look(801).unwrap();
+        let pad_e = parsed.shape_look(802).unwrap();
+        assert_eq!(pad_w.rgba, Some(WHITE));
+        assert_eq!(pad_b.rgba, Some(BLACK));
+        assert!(
+            pad_w.low.x < 0 && pad_w.high.x > 1280,
+            "four-way cluster spans left & right: {pad_w:?}"
+        );
+        assert!(
+            pad_w.low.y < 100 && pad_w.high.y > 1200,
+            "four-way cluster spans top & bottom: {pad_w:?}"
+        );
+        assert_eq!((pad_e.low, pad_e.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
+
+        // Icon 26 (4-way Stick: W / A S D): monochrome inverted-T keycaps.
+        assert_eq!(parsed.shape_look(2600).unwrap().rgba, Some(WHITE));
+        assert_eq!(parsed.shape_look(2601).unwrap().rgba, Some(BLACK));
+        let stick_e = parsed.shape_look(2602).unwrap();
+        assert_eq!((stick_e.low, stick_e.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
+
+        // Icon 19 (2-shape horizontal A + LMB): monochrome WHITE keycaps + BLACK glyphs.
+        let h2_w = parsed.shape_look(1900).unwrap();
+        let h2_b = parsed.shape_look(1901).unwrap();
+        assert_eq!(h2_w.rgba, Some(WHITE));
+        assert_eq!(h2_b.rgba, Some(BLACK));
+        assert!(h2_w.low.x < 0 && h2_w.high.x > 1280);
+
+        // Direct check: dual-mouse labels (`RMB` + `LMB`) and missing-glyph handling.
+        let dual_mouse = MultiLayout::Horizontal2(["RMB", "LMB"]);
+        let glyphs = squares("RLMB");
+        assert_eq!(render_multi_icon(dual_mouse, &[1, 2, 3], &glyphs).unwrap().len(), 3);
+        assert!(render_multi_icon(dual_mouse, &[1, 2], &squares("RLM")).is_none());
+        assert!(render_multi_icon(dual_mouse, &[1], &glyphs).is_none());
+    }
+
+    #[test]
+    fn multi_control_with_unbound_member_keeps_original_picture() {
+        use super::key_caps_with_bound;
+
+        // Bind LeftStickUp/Left/Down, leave LeftStickRight unbound: icons 17/19/20/58 keep
+        // their original pictures while bound icons (12, 13, 14, 18) still redraw.
+        let bound = vec![
+            (PadControl::LeftStickUp, vec![b'W']),
+            (PadControl::LeftStickLeft, vec![b'A']),
+            (PadControl::LeftStickDown, vec![b'S']),
+        ];
+        let redrawn = key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &square)
+            .unwrap();
+        redrawn_only(&redrawn, |id| matches!(id / 100, 12 | 13 | 14 | 18));
+    }
 }
