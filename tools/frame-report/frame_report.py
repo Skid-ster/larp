@@ -34,6 +34,14 @@ CPATH = {
     "cp_wall": r"wall ([\d.]+)",
     "cp_residual": r"residual (-?[\d.]+)",
 }
+TEXSEND = {
+    "texsend_mips": r"texsend-mips ([\d.]+)",
+    "texsend_drain": r"texsend-drain ([\d.]+)",
+    "texsend_due": r"texsend-due ([\d.]+)",
+    "texsend_linger": r"texsend-linger ([\d.]+)",
+    "mips_dstwait": r"mips-dstwait ([\d.]+)",
+    "mips_copy": r"mips-copy ([\d.]+)",
+}
 
 
 def number(line, pattern):
@@ -104,6 +112,10 @@ def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
             count = number(line, r"per frame over (\d+) frames")
             if count == row["frames"]:
                 row.update({k: number(line, p) for k, p in CPATH.items()})
+        elif row and "the texture send breakdown (LARP_CARD_TIMES)" in line:
+            count = number(line, r"per frame over (\d+) frames")
+            if count == row["frames"]:
+                row.update({k: number(line, p) for k, p in TEXSEND.items()})
     if row and row.get("ms"):
         yield row
 
@@ -119,7 +131,7 @@ def summarize(rows):
             return None
         return round(sum(x * w for x, w in pairs) / sum(w for _, w in pairs), 3)
 
-    metrics = {k: average(k) for k in (*HOST, *CARD, *CPATH)}
+    metrics = {k: average(k) for k in (*HOST, *CARD, *CPATH, *TEXSEND)}
     return dict(
         start=rows[0]["utc"],
         end=rows[-1]["utc"],
