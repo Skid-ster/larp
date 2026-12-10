@@ -140,3 +140,14 @@ impl ThunkBlock {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::check_instruction_cache_flush;
+
+    #[test]
+    fn import_stub_seal_reports_instruction_cache_flush_failure() {
+        assert!(check_instruction_cache_flush(0).is_err());
+        assert!(check_instruction_cache_flush(1).is_ok());
+    }
+}
