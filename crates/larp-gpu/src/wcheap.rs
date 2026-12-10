@@ -756,15 +756,19 @@ pub fn unlocking(lock: Lock) {
         crate::copyback::readbacks::closing(&rb);
         return;
     }
+    // Read locks never open an entry in `OPEN` (`locked` returns early for
+    // `mode == 1`), so unlocking one must not decrement or remove an active
+    // write lock at the same pointer.
+    if lock.mode == 1 {
+        return;
+    }
     // A buffer object of `crate::bufobj`: the locked range of it goes up
     // from title memory, whether the lock's opening was seen or not; before
     // its first use nothing does (that use sends the whole object). The
     // title writes an object only inside write locks (any other write of
     // memory leaves the class first), so every byte of it is sent by some
     // close or by the first use.
-    if lock.mode != 1
-        && let Some(object) = lock_object(&lock)
-    {
+    if let Some(object) = lock_object(&lock) {
         crate::bufobj::lock_closing(&object);
         let end = lock.ptr.saturating_add(lock.size);
         let how = crate::shadow::object_written_range(&object, lock.ptr, end);
@@ -791,7 +795,7 @@ pub fn unlocking(lock: Lock) {
     };
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
-    if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
+    if seen.is_some() && is_taken(&resource) {
         let now = crate::shadow::taken_written(resource.memory as u64);
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
