@@ -243,6 +243,9 @@ mod device_type {
                 Key, *const u16, *mut u32, *mut u32, *mut u8, *mut u32,
             ) -> u32)(key, name, reserved, kind, data, size);
         }
+        if !reserved.is_null() {
+            return INVALID_PARAMETER;
+        }
         if !is(name, VALUE) {
             return FILE_NOT_FOUND;
         }
