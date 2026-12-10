@@ -3090,8 +3090,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 }
 
 #[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    tests::CAPTURE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) static CAPTURE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     #[cfg(windows)]
@@ -4166,10 +4173,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn syskeydown_f10_releases_mouse_capture_without_releasing_on_other_syskeys() {
-        use std::sync::Mutex;
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        static CAPTURE_TEST_LOCK: Mutex<()> = Mutex::new(());
         let _guard = CAPTURE_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

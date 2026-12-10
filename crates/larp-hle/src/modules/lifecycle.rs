@@ -520,6 +520,11 @@ mod wndproc_tests {
 
     #[test]
     fn subclassed_ansi_window_forwards_paint_and_cleans_up_without_window_props() {
+        // `CreateWindowExA` hooks the window into `mouse::handle_window_message`
+        // and registers the presenter callback; serialize with the `mouse`
+        // capture test that installs process-global capture state under
+        // `CAPTURE_TEST_LOCK` (local name for upstream `MOUSE_TEST_LOCK`).
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
         PAINT_COUNT.store(0, Ordering::SeqCst);
         CUSTOM_COUNT.store(0, Ordering::SeqCst);
 
