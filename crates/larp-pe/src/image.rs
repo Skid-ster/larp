@@ -143,7 +143,7 @@ impl ImageInfo {
             )));
         }
 
-        let sections = file
+        let sections: Vec<SectionInfo> = file
             .section_table()
             .iter()
             .map(|s| SectionInfo {
@@ -167,7 +167,7 @@ impl ImageInfo {
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
         let exports = parse_exports(&file, opt.size_of_image())?;
-        let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image())?;
+        let tls = parse_tls(&file, &sections, data, opt.image_base(), opt.size_of_image())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -207,17 +207,7 @@ impl ImageInfo {
 
     /// Maps an RVA to an offset in the file, if it is backed by file data.
     pub fn rva_to_file_offset(&self, rva: u32) -> Option<u32> {
-        self.sections.iter().find_map(|s| {
-            let delta = rva.checked_sub(s.rva)?;
-            // Raw data may be padded past the virtual size; that padding is
-            // not part of the section in memory.
-            let backed = match s.virtual_size {
-                0 => s.file_size,
-                vs => vs.min(s.file_size),
-            };
-            // Header values are untrusted: an offset near 4 GiB overflows.
-            (delta < backed).then(|| s.file_offset.checked_add(delta))?
-        })
+        file_range(&self.sections, rva).map(|(offset, _)| offset)
     }
 
     pub fn import_count(&self) -> usize {
@@ -234,6 +224,30 @@ impl ImageInfo {
             _ => "other",
         }
     }
+}
+
+/// The file offset of `rva` and how many bytes of its section's file data
+/// follow it, if `rva` is backed by file data.
+fn file_range(sections: &[SectionInfo], rva: u32) -> Option<(u32, u32)> {
+    sections.iter().find_map(|s| {
+        let delta = rva.checked_sub(s.rva)?;
+        // Raw data may be padded past the virtual size; that padding is
+        // not part of the section in memory.
+        let backed = match s.virtual_size {
+            0 => s.file_size,
+            vs => vs.min(s.file_size),
+        };
+        // Header values are untrusted: an offset near 4 GiB overflows.
+        (delta < backed).then(|| Some((s.file_offset.checked_add(delta)?, backed - delta)))?
+    })
+}
+
+/// The file data at `rva` to the end of its section, mapped as
+/// [`ImageInfo::rva_to_file_offset`] maps it.
+fn data_at<'a>(sections: &[SectionInfo], data: &'a [u8], rva: u32) -> Option<&'a [u8]> {
+    let (offset, len) = file_range(sections, rva)?;
+    let start = usize::try_from(offset).ok()?;
+    data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
 }
 
 fn has_flag(value: u16, flag: u16) -> bool {
@@ -371,6 +385,7 @@ fn parse_exports(file: &PeFile64<'_>, size_of_image: u32) -> Result<Vec<ExportIn
 
 fn parse_tls(
     file: &PeFile64<'_>,
+    sections: &[SectionInfo],
     data: &[u8],
     image_base: u64,
     size_of_image: u32,
@@ -382,9 +397,10 @@ fn parse_tls(
     if directory_rva == 0 {
         return Ok(None);
     }
-    let sections = file.section_table();
-    let tls = sections
-        .pe_data_at(data, directory_rva)
+    // The section table as this crate maps it (a zero VirtualSize falls back
+    // to SizeOfRawData), not `object`'s `pe_data_at`, which maps nothing of
+    // such a section.
+    let tls = data_at(sections, data, directory_rva)
         .ok_or_else(|| PeError::Malformed("TLS directory outside of sections".into()))?;
     let callbacks_va = layout::read_u64(tls, layout::TLS64_ADDRESS_OF_CALLBACKS)
         .ok_or_else(|| PeError::Malformed("truncated TLS directory".into()))?;
@@ -392,8 +408,7 @@ fn parse_tls(
     let mut callback_rvas = Vec::new();
     if callbacks_va != 0 {
         let array_rva = va_to_rva(callbacks_va, image_base)?;
-        let array = sections
-            .pe_data_at(data, array_rva)
+        let array = data_at(sections, data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
         for slot in array.as_chunks::<8>().0.iter().take(MAX_TLS_CALLBACKS) {
             let va = u64::from_le_bytes(*slot);
