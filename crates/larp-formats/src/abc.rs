@@ -603,7 +603,7 @@ impl Abc {
 
 #[cfg(test)]
 mod tests {
-    use super::{Abc, put_u30, rename_asset_classes};
+    use super::{Abc, put_u30, read_u30, rename_asset_classes};
 
     // Decode the constant pools produced by this writer independently of
     // the rewriter; the remaining ABC must stay byte-for-byte identical.
@@ -723,6 +723,18 @@ mod tests {
             put_u30(&mut out, value);
         }
         assert_eq!(out, [0x00, 0x7F, 0x80, 0x01, 0xFF, 0x7F, 0x80, 0x80, 0x01]);
+    }
+
+    #[test]
+    fn u30_reader_rejects_bits_above_the_30_bit_limit() {
+        let mut at = 0;
+        assert_eq!(
+            read_u30(&[0xff, 0xff, 0xff, 0xff, 0x03], &mut at),
+            Some(0x3fff_ffff)
+        );
+
+        let mut at = 0;
+        assert_eq!(read_u30(&[0xff, 0xff, 0xff, 0xff, 0x04], &mut at), None);
     }
 
     #[test]
