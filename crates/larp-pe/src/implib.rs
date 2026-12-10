@@ -64,3 +64,16 @@ impl ImportLibrary {
         Ok(lib)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_trailing_archive_header_is_rejected() {
+        let mut data = b"!<arch>\n".to_vec();
+        data.push(b'!');
+
+        assert!(ImportLibrary::parse(&data).is_err());
+    }
+}
