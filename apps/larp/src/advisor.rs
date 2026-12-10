@@ -170,4 +170,11 @@ mod tests {
         unterminated.pop();
         assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
     }
+
+    #[test]
+    fn heap_fix_for_prefers_pre_alias_path() {
+        let own = std::path::Path::new(r"D:\Games\Larp\bin\larp.exe");
+        let cmd = super::heap_fix_for(Some(own));
+        assert!(cmd.ends_with(r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"), "{cmd}");
+    }
 }
