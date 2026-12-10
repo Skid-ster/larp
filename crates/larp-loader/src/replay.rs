@@ -419,3 +419,47 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
     }
     failed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{displaced, displaced_in};
+
+    #[test]
+    fn displaced_rejects_inverted_null_and_too_short_ranges() {
+        // SAFETY: invalid/short ranges return `None` before creating any slice.
+        unsafe {
+            assert_eq!(displaced(0, 16), None);
+            assert_eq!(displaced(0x1000, 0x0ff0), None);
+            assert_eq!(displaced(0x1000, 0x1004), None);
+        }
+        assert_eq!(displaced_in(&[0x90; 4], 0x1000), None);
+    }
+
+    #[test]
+    fn displaced_rejects_internal_branches_into_entry_and_interior_only() {
+        let target = 0x1_4000_1000u64;
+        let prologue = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9];
+        let mut cond_to_entry = prologue.to_vec();
+        cond_to_entry.extend_from_slice(&[0x75, 0xF7, 0xC3]);
+        assert_eq!(displaced_in(&cond_to_entry, target), None);
+        let mut jmp_to_entry = prologue.to_vec();
+        jmp_to_entry.extend_from_slice(&[0xEB, 0xF7, 0xC3]);
+        assert_eq!(displaced_in(&jmp_to_entry, target), None);
+        let mut cond_to_interior = prologue.to_vec();
+        cond_to_interior.extend_from_slice(&[0x75, 0xFB, 0xC3]);
+        assert_eq!(displaced_in(&cond_to_interior, target), None);
+        let mut branch_after_prefix = prologue.to_vec();
+        branch_after_prefix.extend_from_slice(&[0x90, 0x75, 0xFD, 0xC3]);
+        assert_eq!(displaced_in(&branch_after_prefix, target), Some((prologue.to_vec(), Vec::new())));
+    }
+
+    #[test]
+    fn displaced_tracks_rip_relative_and_direct_call_offsets_and_guards_overflow() {
+        let target = 0x1_4000_2000u64;
+        let rip_rel = [0x48, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00, 0xC3];
+        assert_eq!(displaced_in(&rip_rel, target), Some((rip_rel[..7].to_vec(), vec![3])));
+        let direct_call = [0xE8, 0x20, 0x00, 0x00, 0x00, 0xC3];
+        assert_eq!(displaced_in(&direct_call, target), Some((direct_call[..5].to_vec(), vec![1])));
+        assert_eq!(displaced_in(&rip_rel, u64::MAX - 4), None);
+    }
+}
