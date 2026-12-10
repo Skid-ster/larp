@@ -751,9 +751,9 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, Depth, END, Edge, Movie, PLACE_OBJECT_2,
-        PLACE_OBJECT_3, Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME, SYMBOL_CLASS, ShapeBody,
-        Sprite, Tag, names_movie, shape, tags,
+        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, Depth, END, Edge, Movie, PLACE_OBJECT,
+        PLACE_OBJECT_2, PLACE_OBJECT_3, Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME,
+        SYMBOL_CLASS, ShapeBody, Sprite, SpriteCopy, Tag, names_movie, shape, tags,
     };
 
     fn tag(code: u16, body: &[u8]) -> Vec<u8> {
@@ -1053,6 +1053,32 @@ mod tests {
 
         assert_eq!(parsed.sprites(), None);
         assert_eq!(parsed.timeline(), None);
+    }
+
+    #[test]
+    fn a_short_placement_does_not_take_a_shape_from_the_tag_after_it() {
+        // Each placement's body ends before its character. The next tag's
+        // header (DefineShape3, length 8) reads as shape 2056, which the movie
+        // defines, so reading past the placement would copy that shape and
+        // write the new id over the next tag's header.
+        let next = tag(DEFINE_SHAPE_3, &[0x08, 0x08, 0, 0, 0, 0, 0, 0]);
+        for placement in [tag(PLACE_OBJECT, &[]), tag(PLACE_OBJECT_2, &[0b10, 1, 0])] {
+            let own = [placement, next.clone(), tag(END, &[])].concat();
+            let sprite = [&[5, 0, 1, 0][..], &own].concat();
+            let bytes = movie(&[
+                tag(DEFINE_SHAPE_3, &[0x08, 0x08, 0, 0, 0, 0, 0, 0]),
+                tag(DEFINE_SPRITE, &sprite),
+                tag(END, &[]),
+            ]);
+            let parsed = Movie::parse(&bytes).unwrap();
+            let copy = SpriteCopy {
+                from: &parsed,
+                sprite: 5,
+                class: b"a.B".to_vec(),
+            };
+
+            assert_eq!(parsed.with_sprite_copies(&[copy], &[], &[]), None);
+        }
     }
 
     #[test]
