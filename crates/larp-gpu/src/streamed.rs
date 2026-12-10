@@ -48,7 +48,14 @@
 //! `LARP_STREAMED_FINAL_CHECK=1` checks the title's statement
 //! (`crate::finals`).
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{
+    Mutex,
+    atomic::{
+        AtomicU64, AtomicUsize,
+        Ordering::{self, Relaxed},
+        fence,
+    },
+};
 
 use crate::finals::{Class, Ended};
 
@@ -71,22 +78,96 @@ impl Windows {
     }
 }
 
-/// The windows last told ([`placed`], [`released`]): our own writes into
-/// window A are found in the registry through them.
-static WINDOWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-
-fn windows() -> Option<Windows> {
-    let w = Windows { cpu: WINDOWS[0].load(Relaxed), size: WINDOWS[1].load(Relaxed), gpu: WINDOWS[2].load(Relaxed) };
-    (w.size != 0).then_some(w)
+/// Tear-free synchronized slot for [`Windows`]: hot-path readers use an
+/// Acquire/Release seqlock without taking locks, while rare window changes
+/// serialize under `write_lock`.
+struct WindowSlot {
+    /// Even when stable; odd while `cpu`, `size`, and `gpu` are updated.
+    seq: AtomicU64,
+    cpu: AtomicUsize,
+    size: AtomicUsize,
+    gpu: AtomicUsize,
+    write_lock: Mutex<()>,
 }
 
+impl WindowSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            cpu: AtomicUsize::new(0),
+            size: AtomicUsize::new(0),
+            gpu: AtomicUsize::new(0),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    fn snapshot(&self) -> Windows {
+        loop {
+            let seq1 = self.seq.load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let cpu = self.cpu.load(Relaxed);
+            let size = self.size.load(Relaxed);
+            let gpu = self.gpu.load(Relaxed);
+            // Order payload loads before the closing sequence check so any
+            // field load that saw a newer write forces `seq2 != seq1`.
+            fence(Ordering::Acquire);
+            let seq2 = self.seq.load(Relaxed);
+            if seq1 == seq2 {
+                return Windows { cpu, size, gpu };
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn windows(&self) -> Option<Windows> {
+        let w = self.snapshot();
+        (w.size != 0).then_some(w)
+    }
+
+    fn alias(&self, at: usize) -> Option<usize> {
+        let w = self.windows()?;
+        let bound = w.bound(at);
+        (bound != at).then_some(bound)
+    }
+
+    fn note(&self, w: Windows) -> bool {
+        if self.snapshot() == w {
+            return false;
+        }
+        let _guard = self.write_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cur = Windows {
+            cpu: self.cpu.load(Relaxed),
+            size: self.size.load(Relaxed),
+            gpu: self.gpu.load(Relaxed),
+        };
+        if cur == w {
+            return false;
+        }
+        let seq = self.seq.load(Relaxed);
+        debug_assert_eq!(seq & 1, 0);
+        self.seq.store(seq.wrapping_add(1), Relaxed);
+        // Order the odd sequence store before the field writes and pair with the
+        // reader's Acquire fence.
+        fence(Ordering::Release);
+        self.cpu.store(w.cpu, Relaxed);
+        self.size.store(w.size, Relaxed);
+        self.gpu.store(w.gpu, Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+        true
+    }
+}
+
+/// The windows last told ([`placed`], [`released`]): our own writes into
+/// window A are found in the registry through them.
+static WINDOWS: WindowSlot = WindowSlot::new();
+
 fn note_windows(w: Windows) {
-    if WINDOWS[1].load(Relaxed) == w.size && WINDOWS[0].load(Relaxed) == w.cpu && WINDOWS[2].load(Relaxed) == w.gpu {
+    if !WINDOWS.note(w) {
         return;
     }
-    WINDOWS[0].store(w.cpu, Relaxed);
-    WINDOWS[2].store(w.gpu, Relaxed);
-    WINDOWS[1].store(w.size, Relaxed);
     tracing::debug!(
         cpu = format_args!("{:#x}", w.cpu),
         gpu = format_args!("{:#x}", w.gpu),
@@ -98,9 +179,7 @@ fn note_windows(w: Windows) {
 /// The window-B address of title address `at` if it lies in window A (a
 /// write of ours there meets a chunk's final range at that address).
 pub(crate) fn alias(at: usize) -> Option<usize> {
-    let w = windows()?;
-    let bound = w.bound(at);
-    (bound != at).then_some(bound)
+    WINDOWS.alias(at)
 }
 
 /// Diagnostics: placements and releases told.
