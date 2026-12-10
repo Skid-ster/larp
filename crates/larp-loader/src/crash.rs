@@ -1085,3 +1085,155 @@ mod clwb_loop_tests {
         assert_eq!(ctx.0.Rax, 0);
     }
 }
+
+#[cfg(test)]
+mod readable_metadata_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    /// Two-page virtual region whose first page is committed R/W and whose
+    /// second page stays uncommitted (`MEM_RESERVE`), letting tests place
+    /// pointers near or across an unreadable boundary safely.
+    struct HalfCommittedPages {
+        base: *mut u8,
+    }
+
+    impl HalfCommittedPages {
+        fn new() -> Self {
+            // SAFETY: reserves 2 pages and commits only the first.
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+                assert!(!base.is_null(), "VirtualAlloc reserve failed");
+                let page0 = VirtualAlloc(base.cast(), 0x1000, MEM_COMMIT, PAGE_READWRITE);
+                assert!(!page0.is_null(), "VirtualAlloc commit failed");
+                Self { base }
+            }
+        }
+
+        fn page0(&self) -> usize {
+            self.base as usize
+        }
+
+        fn page1(&self) -> usize {
+            self.base as usize + 0x1000
+        }
+
+        fn put_u32(&self, offset: usize, value: u32) {
+            assert!(offset + 4 <= 0x1000);
+            // SAFETY: inside committed page 0.
+            unsafe { self.base.add(offset).cast::<u32>().write_unaligned(value) };
+        }
+
+        fn put_u64(&self, offset: usize, value: u64) {
+            assert!(offset + 8 <= 0x1000);
+            // SAFETY: inside committed page 0.
+            unsafe { self.base.add(offset).cast::<u64>().write_unaligned(value) };
+        }
+
+        fn put_bytes(&self, offset: usize, bytes: &[u8]) {
+            assert!(offset + bytes.len() <= 0x1000);
+            // SAFETY: inside committed page 0.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(offset), bytes.len()) };
+        }
+    }
+
+    impl Drop for HalfCommittedPages {
+        fn drop(&mut self) {
+            // SAFETY: releases the reserved+committed region owned by `self`.
+            unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn thrown_guards_unreadable_throw_info_object_and_message() {
+        let pages = HalfCommittedPages::new();
+        let base = pages.page0();
+        let unmapped = pages.page1();
+
+        // Unreadable ThrowInfo pointer must return None instead of faulting.
+        assert_eq!(unsafe { thrown(&[CPP_MAGIC, 0, unmapped, base]) }, None);
+
+        // Build valid ThrowInfo + CatchableType + TypeDescriptor (".?AVexception@std@@").
+        pages.put_u32(12, 32); // ThrowInfo::pCatchableTypeArray
+        pages.put_u32(32, 1);  // CatchableTypeArray::nCatchableTypes
+        pages.put_u32(36, 48); // array[0] -> CatchableType
+        pages.put_u32(52, 64); // CatchableType::pType
+        pages.put_bytes(80, b".?AVexception@std@@\0");
+
+        // Dangling exception object pointer (`p[1]` in uncommitted page 1).
+        assert_eq!(
+            unsafe { thrown(&[CPP_MAGIC, unmapped, base, base]) },
+            Some(".?AVexception@std@@".into())
+        );
+
+        // Valid exception object at +0x100 whose `_What` pointer points to uncommitted page 1.
+        let exc_obj = base + 0x100;
+        pages.put_u64(0x100 + size_of::<usize>(), unmapped as u64);
+        assert_eq!(
+            unsafe { thrown(&[CPP_MAGIC, exc_obj, base, base]) },
+            Some(".?AVexception@std@@".into())
+        );
+
+        // Short NUL-terminated message sitting at the very tail of page 0 succeeds cleanly.
+        let tail_offset = 0x1000 - 5;
+        pages.put_bytes(tail_offset, b"boom\0");
+        pages.put_u64(0x100 + size_of::<usize>(), (base + tail_offset) as u64);
+        assert_eq!(
+            unsafe { thrown(&[CPP_MAGIC, exc_obj, base, base]) },
+            Some(".?AVexception@std@@: boom".into())
+        );
+
+        // Unterminated message running into uncommitted page 1 returns type without faulting.
+        pages.put_bytes(tail_offset, b"boomm");
+        assert_eq!(
+            unsafe { thrown(&[CPP_MAGIC, exc_obj, base, base]) },
+            Some(".?AVexception@std@@".into())
+        );
+
+        // Primitive integer throw with unreadable `p[1]` degrades to bare type name.
+        pages.put_bytes(80, b".H\0");
+        assert_eq!(
+            unsafe { thrown(&[CPP_MAGIC, unmapped, base, base]) },
+            Some(".H".into())
+        );
+    }
+
+    #[test]
+    fn read_cstr_if_readable_handles_boundaries_and_truncates_at_max_len() {
+        let pages = HalfCommittedPages::new();
+        assert_eq!(read_cstr_if_readable(0, 64), None);
+        assert_eq!(read_cstr_if_readable(pages.page1(), 64), None);
+
+        pages.put_bytes(0x200, b"abcdefghij");
+        assert_eq!(read_cstr_if_readable(pages.page0() + 0x200, 4), Some("abcd...".into()));
+    }
+
+    #[test]
+    fn read_tls_block_words_guards_unmapped_slots_and_short_blocks() {
+        let pages = HalfCommittedPages::new();
+        let base = pages.page0();
+        let unmapped = pages.page1();
+
+        assert_eq!(read_tls_block_words(0, 0), None);
+        assert_eq!(read_tls_block_words(unmapped, 0), None);
+
+        // Slot points into an index whose slot address lies on uncommitted page 1.
+        assert_eq!(read_tls_block_words(base, (0x1000 / size_of::<usize>()) as u32), None);
+
+        // Valid slot containing a block whose `+0x180..+0x1D0` crosses into uncommitted page 1.
+        let short_block = base + 0x1000 - 0x190;
+        pages.put_u64(0, short_block as u64);
+        assert_eq!(read_tls_block_words(base, 0), None);
+
+        // Valid 0x1D0-byte block entirely in page 0.
+        let valid_block = base + 0x100;
+        pages.put_u64(0, valid_block as u64);
+        for i in 0..10u64 {
+            pages.put_u64(0x100 + 0x180 + i as usize * 8, 0x1111_0000 + i);
+        }
+        let expected = std::array::from_fn(|i| 0x1111_0000 + i as u64);
+        assert_eq!(read_tls_block_words(base, 0), Some((valid_block, expected)));
+    }
+}
