@@ -1387,4 +1387,61 @@ mod tests {
             Some(("auto".to_owned(), -1.0))
         );
     }
+
+    fn opt_with_title(key: &str, title: f64) -> Opt {
+        let def = SETTINGS.iter().find(|s| s.key == key).expect("setting exists");
+        Opt { def, wanted: None, running: None, queued: None, title: Some(title), env: None }
+    }
+
+    #[test]
+    fn quality_title_values_name_custom_and_special_without_offering_them() {
+        let vol_custom = opt_with_title("volumetrics_quality", 4.0);
+        let vol_special = opt_with_title("volumetrics_quality", 5.0);
+        let ssro = opt_with_title("ssro_sample_count", 4.0);
+
+        assert_eq!(vol_custom.number(4.0), "custom");
+        assert_eq!(vol_custom.text(None), "title (custom)");
+        assert_eq!(vol_special.number(5.0), "special");
+        assert_eq!(vol_special.text(None), "title (special)");
+        assert_eq!(ssro.number(4.0), "4");
+        assert_eq!(ssro.text(None), "title (4)");
+
+        // Custom (4) and Special (5) stay title-only, never accepted as user choices.
+        assert_eq!(parse(vol_custom.def, "custom"), None);
+        assert_eq!(parse(vol_custom.def, "4"), None);
+        assert_eq!(parse(vol_custom.def, "special"), None);
+        assert_eq!(parse(vol_custom.def, "5"), None);
+    }
+
+    /// The only test of this module that switches `larp_core::i18n`.
+    #[test]
+    fn display_text_localizes_title_defaults() {
+        struct RestoreEnglish;
+        impl Drop for RestoreEnglish {
+            fn drop(&mut self) {
+                larp_core::i18n::set_language(Some("en"));
+            }
+        }
+        let _guard = RestoreEnglish;
+
+        let vol_custom = opt_with_title("volumetrics_quality", 4.0);
+        let vol_special = opt_with_title("volumetrics_quality", 5.0);
+        let shadow_med = opt_with_title("directional_shadow_quality", 1.0);
+        let blur_on = opt_with_title("motion_blur", 1.0);
+        let ssro_four = opt_with_title("ssro_sample_count", 4.0);
+
+        larp_core::i18n::set_language(Some("en"));
+        assert_eq!(vol_custom.display_text(None), "title (custom)");
+        assert_eq!(vol_special.display_text(None), "title (special)");
+        assert_eq!(shadow_med.display_text(None), "title (medium)");
+        assert_eq!(blur_on.display_text(None), "title (on)");
+        assert_eq!(ssro_four.display_text(None), "title (4)");
+
+        larp_core::i18n::set_language(Some("zh-CN"));
+        assert_eq!(vol_custom.display_text(None), "游戏原值 (自定义)");
+        assert_eq!(vol_special.display_text(None), "游戏原值 (特殊)");
+        assert_eq!(shadow_med.display_text(None), "游戏原值 (中)");
+        assert_eq!(blur_on.display_text(None), "游戏原值 (开)");
+        assert_eq!(ssro_four.display_text(None), "游戏原值 (4)");
+    }
 }

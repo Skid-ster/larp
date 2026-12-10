@@ -685,4 +685,22 @@ mod renamed_tests {
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
         }
     }
+
+    #[test]
+    fn quality_settings_name_title_only_custom_and_special() {
+        let volumetrics = SETTINGS.iter().find(|s| s.key == "volumetrics_quality").unwrap();
+        let water = SETTINGS.iter().find(|s| s.key == "water_quality").unwrap();
+        for s in [volumetrics, water] {
+            assert_eq!(s.title_only_choice(3.0), None);
+            assert_eq!(s.title_only_choice(4.0), Some("custom"));
+            assert_eq!(s.title_only_choice(5.0), Some("special"));
+            assert_eq!(s.title_only_choice(6.0), None);
+        }
+        // Numeric settings that also take 4 or 5 must not be mislabelled.
+        for key in ["ssro_sample_count", "gamma", "motion_blur_limit", "sync_interval", "vehicle_hd_count"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(s.title_only_choice(4.0), None, "{key}");
+            assert_eq!(s.title_only_choice(5.0), None, "{key}");
+        }
+    }
 }
