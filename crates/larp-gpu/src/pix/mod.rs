@@ -314,6 +314,142 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_utf16_markers_use_stack_and_long_markers_reuse_scratch() {
+        std::thread::spawn(|| {
+            let short = "a\0b\u{1f6f0}";
+            let expected: Vec<u16> = short
+                .encode_utf16()
+                .filter(|&unit| unit != 0)
+                .take(wire::MAX_OUTPUT_CHARS)
+                .chain([0])
+                .collect();
+            with_utf16_nul(short, |wide| assert_eq!(wide, expected));
+            let boundary = "x".repeat(INLINE_UTF16_INPUT_BYTES);
+            with_utf16_nul(&boundary, |wide| {
+                assert_eq!(wide.len(), INLINE_UTF16_INPUT_BYTES + 1)
+            });
+            assert_eq!(UTF16_SCRATCH.with(|cell| cell.borrow().capacity()), 0);
+
+            let long = "x".repeat(wire::MAX_OUTPUT_CHARS + 32);
+            let expected: Vec<u16> = long
+                .encode_utf16()
+                .take(wire::MAX_OUTPUT_CHARS)
+                .chain([0])
+                .collect();
+            with_utf16_nul(&long, |wide| assert_eq!(wide, expected));
+            let capacity = UTF16_SCRATCH.with(|cell| cell.borrow().capacity());
+            assert!(capacity >= expected.len());
+            with_utf16_nul(&long, |_| {});
+            assert_eq!(
+                UTF16_SCRATCH.with(|cell| cell.borrow().capacity()),
+                capacity
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Run with `cargo test -p larp-gpu --lib benchmark_short_utf16_marker_conversion -- --ignored --nocapture`.
+    /// This isolates conversion cost; the functional test above verifies the
+    /// inline path does not grow the per-thread heap scratch at all.
+    #[test]
+    #[ignore = "manual A/B microbenchmark"]
+    fn benchmark_short_utf16_marker_conversion() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        #[inline(never)]
+        fn consume(wide: &[u16]) {
+            let checksum = wide.iter().fold(0u16, |sum, &unit| sum.wrapping_add(unit));
+            black_box(checksum);
+        }
+
+        const ROUNDS: usize = 9;
+        const ITERATIONS: usize = 100_000;
+        let text = black_box("draw:pixel:0123456789abcdef:0000000000000000");
+        thread_local! {
+            static REUSED_SCRATCH: std::cell::RefCell<Vec<u16>> = const {
+                std::cell::RefCell::new(Vec::new())
+            };
+        }
+        let mut allocating = Vec::with_capacity(ROUNDS);
+        let mut reused = Vec::with_capacity(ROUNDS);
+        let mut stack = Vec::with_capacity(ROUNDS);
+        REUSED_SCRATCH.with(|cell| {
+            let mut wide = cell.borrow_mut();
+            wide.extend(text.encode_utf16().filter(|&unit| unit != 0));
+            wide.push(0);
+        });
+
+        let run_allocating = || {
+            let start = Instant::now();
+            for _ in 0..ITERATIONS {
+                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                consume(wide.as_slice());
+            }
+            start.elapsed()
+        };
+        let run_reused = || {
+            let start = Instant::now();
+            for _ in 0..ITERATIONS {
+                REUSED_SCRATCH.with(|cell| {
+                    let mut wide = cell.borrow_mut();
+                    wide.clear();
+                    wide.extend(
+                        text.encode_utf16()
+                            .filter(|&unit| unit != 0)
+                            .take(wire::MAX_OUTPUT_CHARS),
+                    );
+                    wide.push(0);
+                    consume(wide.as_slice());
+                });
+            }
+            start.elapsed()
+        };
+        let run_stack = || {
+            let start = Instant::now();
+            for _ in 0..ITERATIONS {
+                with_utf16_nul(text, |wide| {
+                    consume(wide);
+                });
+            }
+            start.elapsed()
+        };
+
+        for round in 0..ROUNDS {
+            match round % 3 {
+                0 => {
+                    allocating.push(run_allocating());
+                    reused.push(run_reused());
+                    stack.push(run_stack());
+                }
+                1 => {
+                    reused.push(run_reused());
+                    stack.push(run_stack());
+                    allocating.push(run_allocating());
+                }
+                _ => {
+                    stack.push(run_stack());
+                    allocating.push(run_allocating());
+                    reused.push(run_reused());
+                }
+            }
+        }
+        let median = |times: &mut Vec<Duration>| {
+            times.sort_unstable();
+            times[times.len() / 2]
+        };
+        let old = median(&mut allocating);
+        let warm = median(&mut reused);
+        let new = median(&mut stack);
+        println!(
+            "short UTF-16 marker conversion: allocating={old:?}, reused={warm:?}, stack={new:?}, alloc/reused={:.2}x, reused/stack={:.2}x, iterations/round={ITERATIONS}, rounds={ROUNDS}",
+            old.as_secs_f64() / warm.as_secs_f64(),
+            warm.as_secs_f64() / new.as_secs_f64()
+        );
+    }
+
+    #[test]
     fn env_switch_parsing_uses_larp_core_switch_words_and_ignores_unknown() {
         assert_eq!(parse_env(None), EnvMode::Default);
         for empty in ["", " ", "\t\r\n"] {
