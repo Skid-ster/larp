@@ -457,7 +457,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
             )
         },
     );
-    let text = format!(
+    let text = continued(&format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed {
@@ -499,12 +499,44 @@ fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
             n => format!("; {n} objects not counted (they took no private data)"),
         },
         crate::cardmem::line(&a, kept)
-    );
+    ));
     if over {
         tracing::info!("{text}");
     } else {
         tracing::debug!("{text}");
     }
+}
+
+/// The longest line of a report ([`continued`]), as the logging rule has
+/// it (`larp_core::logging`).
+const MOST: usize = 200;
+
+/// `text` laid out as the logging rule wants a long report: its first
+/// `; `-separated part on the first line, every further part on a line of
+/// its own indented two spaces, and a part that would pass [`MOST`]
+/// continued, after the `, ` where it would, on a further indented line.
+fn continued(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 32);
+    for (i, part) in text.split("; ").enumerate() {
+        let mut width = 0;
+        if i > 0 {
+            out.push_str(";\n  ");
+            width = 2;
+        }
+        for (j, piece) in part.split(", ").enumerate() {
+            // The `, ` before the piece and the `,` a later break leaves.
+            if j > 0 && width + 3 + piece.len() > MOST {
+                out.push_str(",\n  ");
+                width = 2;
+            } else if j > 0 {
+                out.push_str(", ");
+                width += 2;
+            }
+            out.push_str(piece);
+            width += piece.len();
+        }
+    }
+    out
 }
 
 #[cfg(test)]
