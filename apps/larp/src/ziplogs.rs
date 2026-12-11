@@ -914,29 +914,40 @@ mod place_tests {
         let title = root.join("data").join("7952987A");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&title).unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None), None);
+        assert_eq!(controls_file(None, &root, &bin, None, None), None);
         // The working folder comes last, as in the game's loader.
         let cwd = root.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::write(cwd.join("controls.ini"), "w").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, Some(&cwd)), Some(cwd.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, Some(&cwd), None), Some(cwd.join("controls.ini")));
         std::fs::write(bin.join("controls.ini"), "a").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None), Some(bin.join("controls.ini")));
-        assert_eq!(controls_file(None, &root, &bin, Some(&cwd)), Some(bin.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, None, None), Some(bin.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, Some(&cwd), None), Some(bin.join("controls.ini")));
         std::fs::write(title.join("controls.ini"), "b").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None), Some(title.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, None, None), Some(title.join("controls.ini")));
         std::fs::write(root.join("controls.ini"), "c").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None), Some(root.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, None, None), Some(root.join("controls.ini")));
         let elsewhere = root.join("mine.ini");
         std::fs::write(&elsewhere, "d").unwrap();
         let given = format!(" {} ", elsewhere.display());
-        assert_eq!(controls_file(Some(&given), &root, &bin, None), Some(elsewhere.clone()));
+        assert_eq!(controls_file(Some(&given), &root, &bin, None, None), Some(elsewhere.clone()));
         // cmd keeps the quotes of `set LARP_CONTROLS_INI="D:\my keys\controls.ini"`.
         let quoted = format!("\"{}\" ", elsewhere.display());
-        assert_eq!(controls_file(Some(&quoted), &root, &bin, None), Some(elsewhere.clone()));
+        assert_eq!(controls_file(Some(&quoted), &root, &bin, None, None), Some(elsewhere.clone()));
         // A path given that is not there: larp goes on to its own places.
         let missing = root.join("missing.ini").display().to_string();
-        assert_eq!(controls_file(Some(&missing), &root, &bin, None), Some(root.join("controls.ini")));
+        assert_eq!(controls_file(Some(&missing), &root, &bin, None, None), Some(root.join("controls.ini")));
+        // The folder of the title's settings.ini comes after them all, as in the
+        // game's loader: a file there is the one taken when no other place has one.
+        let data = root.join("user-data").join("7952987A");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("controls.ini"), "e").unwrap();
+        assert_eq!(controls_file(None, &root, &bin, None, Some(&data)), Some(root.join("controls.ini")));
+        for p in [root.join("controls.ini"), title.join("controls.ini"), bin.join("controls.ini")] {
+            std::fs::remove_file(p).unwrap();
+        }
+        assert_eq!(controls_file(None, &root, &bin, None, Some(&data)), Some(data.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, Some(&cwd), Some(&data)), Some(cwd.join("controls.ini")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
