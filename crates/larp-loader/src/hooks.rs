@@ -89,8 +89,8 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     },
     KnownEnd {
         rvas: &[0x1ce6e13, 0x29defb1],
-        cause: "an .rpf file of the game is cut short or filled with zeros (an interrupted copy or extraction can leave one at its full size)",
-        what_helps: "check the game's files again and copy the damaged .rpf files anew from your backup",
+        cause: "an extracted .rpf file may be smaller than expected or contain zeros at its expected size after an interrupted copy or extraction",
+        what_helps: "compare the .rpf files with a fresh extraction from your verified original archive for the same build; compare size first, then SHA-256 if sizes match",
     },
     KnownEnd {
         rvas: &[0x4dcbc9d],
