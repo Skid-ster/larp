@@ -117,10 +117,10 @@ impl Reader<'_> {
     fn bytes<const N: usize>(&mut self) -> Result<[u8; N], Error> {
         let (head, rest) = self
             .0
-            .split_at_checked(N)
+            .split_first_chunk::<N>()
             .ok_or(Error("table file ends early"))?;
         self.0 = rest;
-        Ok(head.try_into().unwrap_or([0; N]))
+        Ok(*head)
     }
     fn u8(&mut self) -> Result<u8, Error> {
         Ok(self.bytes::<1>()?[0])
