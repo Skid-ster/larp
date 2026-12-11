@@ -204,4 +204,96 @@ mod tests {
         let f = filter_to(Some("larp_gpu=trac".into()), None, &mut Broken);
         assert_eq!(f.to_string(), DEFAULT);
     }
+
+    #[test]
+    fn spaces_after_commas_do_not_panic_or_discard_a_directive() {
+        let (filter, warning) = read_warning(Some("info, larp=debug"), None);
+        assert!(warning.is_empty(), "valid value warned: {warning}");
+        assert_eq!(filter, "larp=debug,info");
+        // A leading space before a multibyte character used to slice inside
+        // it and panic in upstream parsing; it must simply parse now.
+        let (filter, warning) = read_warning(Some("info, é=info"), None);
+        assert!(warning.is_empty(), "valid value warned: {warning}");
+        assert_eq!(filter, "é=info,info");
+    }
+
+    #[test]
+    fn spaces_around_equals_are_not_part_of_the_filter() {
+        for value in ["larp =trace", "larp= trace", "larp = trace", "larp=trace ,info"] {
+            let (filter, warning) = read_warning(Some(value), None);
+            assert!(warning.is_empty(), "{value:?} warned: {warning}");
+            if value == "larp=trace ,info" {
+                assert_eq!(filter, "larp=trace,info", "{value:?}");
+            } else {
+                assert_eq!(filter, "larp=trace", "{value:?}");
+            }
+        }
+        let (shown, warning) = read_warning(Some("info, debug"), None);
+        assert!(warning.is_empty(), "valid value warned: {warning}");
+        assert_eq!(shown, "debug");
+        let level = filter(Some("info, debug".into()), None).max_level_hint();
+        assert_eq!(level, Some(LevelFilter::DEBUG));
+    }
+
+    #[test]
+    fn a_comma_only_value_is_as_unset() {
+        for value in [",", ",,", " , "] {
+            let (filter, warning) = read_warning(Some(value), None);
+            assert_eq!(filter, DEFAULT, "{value:?}");
+            assert!(warning.is_empty(), "{value:?} warned: {warning}");
+        }
+        assert_eq!(read(Some(","), Some("warn")), "warn");
+        assert_eq!(read(Some("info,"), None), "info");
+        let level = filter(Some(",".into()), None).max_level_hint();
+        assert_ne!(
+            level,
+            Some(LevelFilter::OFF),
+            "a comma-only LARP_LOG must not silence every line"
+        );
+    }
+
+    #[test]
+    fn bare_numeric_levels_outside_0_to_5_warn_and_fall_back_to_default() {
+        for value in ["6", "99", "-1", "info,6"] {
+            let (filter, warning) = read_warning(Some(value), None);
+            assert_eq!(filter, DEFAULT, "{value:?}");
+            assert!(warning.contains("default filter"), "{value:?}: {warning}");
+        }
+        // Within 0..=5 the numbers are levels themselves: 5 is trace, 0 off.
+        assert_eq!(read(Some("5"), None), "trace");
+        assert_eq!(read(Some("0"), None), "off");
+        let (_, warning) = read_warning(Some("5"), None);
+        assert!(warning.is_empty(), "valid value warned: {warning}");
+    }
+
+    #[test]
+    fn a_bare_typo_word_stays_a_dead_target_at_trace() {
+        // Pinned: upstream reads a bare word it does not know as a target at
+        // trace, silently. Only the level after `=` (or a bare number) warns.
+        let (filter, warning) = read_warning(Some("trac"), None);
+        assert!(warning.is_empty(), "pinned behaviour warned: {warning}");
+        assert_eq!(filter, "trac=trace");
+    }
+
+    #[test]
+    fn an_empty_level_stays_trace() {
+        // Pinned: upstream reads `a=` as target `a` at trace.
+        let (filter, warning) = read_warning(Some("a="), None);
+        assert!(warning.is_empty(), "pinned behaviour warned: {warning}");
+        assert_eq!(filter, "a=trace");
+    }
+
+    #[test]
+    fn the_warning_names_the_variable_and_truncates_the_value() {
+        let (_, warning) = read_warning(Some("larp_gpu=trac"), None);
+        assert!(warning.contains("LARP_LOG"), "{warning}");
+        assert!(warning.contains("error parsing"), "{warning}");
+        let (_, warning) = read_warning(None, Some("larp_gpu=trac"));
+        assert!(warning.contains("RUST_LOG"), "{warning}");
+
+        let long = format!("{}=trac", "x".repeat(300));
+        let (_, warning) = read_warning(Some(&long), None);
+        assert!(!warning.contains(&"x".repeat(201)), "value not truncated");
+        assert!(warning.contains('…'), "{warning}");
+    }
 }
