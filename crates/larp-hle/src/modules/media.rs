@@ -57,11 +57,19 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
             _ => s,
         }
     }
-    let path = if let Some(rest) = text.strip_prefix(r"\\?\") {
+    let path = if text
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|p| is_sep(p[0]) && is_sep(p[1]) && p[2] == b'?' && is_sep(p[3]))
+    {
+        let rest = &text[4..];
         if !drive(rest) {
-            return Err(("unc".into(), host_of(strip_unc_prefix(rest))));
+            return Err((
+                "unc".into(),
+                host_of(strip_unc_prefix(rest.trim_start_matches(['\\', '/']))),
+            ));
         }
-        text.clone()
+        format!(r"\\?\{}", rest.replace('/', "\\"))
     } else if text
         .as_bytes()
         .get(..2)
