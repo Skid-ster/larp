@@ -216,7 +216,7 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        if uses_native_ultrawide(res) {
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
@@ -330,6 +330,10 @@ fn native_ultrawide_modes_are_explicit_startup_choices() {
     assert!(!uses_native_ultrawide((3840, 2160)));
     assert!(!uses_native_ultrawide((2560, 800)));
     assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
+}
+
+fn uses_native_ultrawide(size: (u32, u32)) -> bool {
+    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
 }
 
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
