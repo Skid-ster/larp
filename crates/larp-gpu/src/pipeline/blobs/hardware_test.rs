@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter3,
     IDXGIFactory4,
@@ -73,12 +73,12 @@ fn compute_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     code: &[u8],
-    store: &Store,
+    store: Option<&Store>,
     name: &str,
 ) -> (ID3D12PipelineState, Vec<bool>) {
     let attempts = RefCell::new(Vec::new());
     let pipeline = pipeline_in(
-        Some(store),
+        store,
         name,
         "compute",
         |cached| {
@@ -113,6 +113,7 @@ fn dispatch(
     root: &ID3D12RootSignature,
     pipeline: &ID3D12PipelineState,
     output: &ID3D12Resource,
+    input: Option<(&ID3D12DescriptorHeap, u32)>,
 ) -> [u32; WORDS] {
     let readback = buffer(
         device,
@@ -137,6 +138,11 @@ fn dispatch(
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         list.SetComputeRootSignature(root);
         list.SetComputeRootUnorderedAccessView(0, output.GetGPUVirtualAddress());
+        if let Some((heap, last_offset)) = input {
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+            list.SetComputeRoot32BitConstant(2, last_offset, 0);
+        }
         list.Dispatch(1, 1, 1);
         list.ResourceBarrier(&[host::transition(
             output,
@@ -319,7 +325,11 @@ fn native_windows_compute_blob_dispatch() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")
         .join(format!("pso-dispatch-{}-{stamp}", std::process::id()));
-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
+    let store = Store::new(
+        &dir,
+        Scope::NativeWindows(Some(identity)),
+        RETAINED_MB_DEFAULT << 20,
+    );
     let root = host::root_signature_from_params(
         &device,
         &[host::root_param_descriptor(
@@ -342,14 +352,14 @@ fn native_windows_compute_blob_dispatch() {
     let warm_output = output();
     let expected = std::array::from_fn(|i| 3 * i as u32 + 1);
 
-    let (cold, cold_attempts) = compute_pipeline(&device, &root, &code, &store, &name);
+    let (cold, cold_attempts) = compute_pipeline(&device, &root, &code, Some(&store), &name);
     assert_eq!(
         cold_attempts,
         [false],
         "cold PSO creation attempts with a blob"
     );
     assert_eq!(
-        dispatch(&device, &root, &cold, &cold_output),
+        dispatch(&device, &root, &cold, &cold_output, None),
         expected,
         "cold readback"
     );
@@ -362,15 +372,19 @@ fn native_windows_compute_blob_dispatch() {
     );
     drop(store);
 
-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
-    let (warm, warm_attempts) = compute_pipeline(&device, &root, &code, &store, &name);
+    let store = Store::new(
+        &dir,
+        Scope::NativeWindows(Some(identity)),
+        RETAINED_MB_DEFAULT << 20,
+    );
+    let (warm, warm_attempts) = compute_pipeline(&device, &root, &code, Some(&store), &name);
     assert_eq!(
         warm_attempts,
         [true],
         "warm PSO must succeed with its disk blob on the first attempt"
     );
     assert_eq!(
-        dispatch(&device, &root, &warm, &warm_output),
+        dispatch(&device, &root, &warm, &warm_output, None),
         expected,
         "warm readback"
     );
