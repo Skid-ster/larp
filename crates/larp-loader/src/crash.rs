@@ -927,6 +927,14 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
     }
 }
 
+/// The first `len` UTF-16 units of `buf`, clamped to `buf`'s length.
+/// `GetModuleFileNameW`'s contract says `len` never exceeds the buffer, but a
+/// crash reporter must never panic: an unexpected `len` is clamped instead of
+/// indexing out of range.
+fn path_name(buf: &[u16], len: usize) -> &[u16] {
+    &buf[..len.min(buf.len())]
+}
+
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
@@ -954,7 +962,7 @@ fn module_and_offset(address: usize) -> Option<(String, usize)> {
     let mut path = [0u16; 260];
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..len as usize]);
+    let path = String::from_utf16_lossy(path_name(&path, len as usize));
     let name = path.rsplit('\\').next().unwrap_or(&path);
     Some((name.to_owned(), address - module as usize))
 }
