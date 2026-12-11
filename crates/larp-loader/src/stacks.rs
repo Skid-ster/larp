@@ -224,3 +224,108 @@ fn name_of(thread: HANDLE) -> String {
         text
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CloseHandle, OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+        THREAD_SUSPEND_RESUME, frames_of, read_stack_bounds,
+    };
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    #[test]
+    fn read_stack_bounds_reads_valid_tib_and_rejects_null() {
+        assert_eq!(read_stack_bounds(std::ptr::null()), None);
+        assert_eq!(read_stack_bounds(usize::MAX as *const usize), None);
+
+        let tib: [usize; 3] = [0x1111, 0x7fff_0000, 0x7ffe_0000];
+        assert_eq!(
+            read_stack_bounds(tib.as_ptr()),
+            Some((0x7fff_0000, 0x7ffe_0000))
+        );
+    }
+
+    #[test]
+    fn read_stack_bounds_returns_none_for_unmapped_teb() {
+        // SAFETY: reserves and commits one inaccessible page for this test,
+        // then frees it before returning.
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_NOACCESS,
+            )
+        };
+        assert!(!page.is_null());
+        assert_eq!(read_stack_bounds(page.cast()), None);
+        // SAFETY: `page` was returned by `VirtualAlloc` above.
+        assert_ne!(unsafe { VirtualFree(page, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[inline(never)]
+    fn grow_stack_and_wait(
+        depth: usize,
+        tid_tx: &mpsc::Sender<u32>,
+        gate: &(Mutex<bool>, Condvar),
+    ) {
+        let mut buf = [0u8; 4096];
+        std::hint::black_box(&mut buf);
+        if depth > 0 {
+            grow_stack_and_wait(depth - 1, tid_tx, gate);
+            return;
+        }
+        // SAFETY: plain query of the calling thread's id.
+        let tid = unsafe { GetCurrentThreadId() };
+        tid_tx.send(tid).unwrap();
+        let (lock, cv) = gate;
+        let mut ready = lock.lock().unwrap();
+        while !*ready {
+            ready = cv.wait(ready).unwrap();
+        }
+    }
+
+    #[test]
+    fn frames_of_unwinds_live_worker_after_stack_growth_and_survives_exited_thread() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (tid_tx, tid_rx) = mpsc::channel();
+        let worker_gate = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            grow_stack_and_wait(6, &tid_tx, &worker_gate);
+        });
+
+        let tid = tid_rx.recv().unwrap();
+        // SAFETY: opens a live worker thread owned by this test.
+        let handle = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                0,
+                tid,
+            )
+        };
+        assert!(!handle.is_null());
+
+        let (frames, _) = frames_of(handle);
+        assert!(
+            frames.len() >= 2,
+            "expected multi-frame unwind after stack growth, got {}",
+            frames.len()
+        );
+
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        worker.join().unwrap();
+
+        let (after_exit, _) = frames_of(handle);
+        assert!(after_exit.is_empty());
+        // SAFETY: `handle` was opened above.
+        unsafe { CloseHandle(handle) };
+    }
+}
