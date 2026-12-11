@@ -30,3 +30,21 @@ need a separate measurement.
 Optional GPU columns need LARP_CARD_TIMES=1 and a matching frame count.
 The logger lists only the heaviest zones. A missing zone stays unknown and
 coverage counts reports containing each metric. Queue waits may overlap.
+
+## Compare host-memory captures
+
+`memory_ab.py` compares two timestamped `memory.csv` files, such as those
+produced by the host-memory sampler. It reports medians and tail/boundary
+values for private commit, the sampler's resident-memory field, available physical RAM,
+system commit headroom, optional host-allocation counters, and paging counters when present:
+
+```powershell
+python memory_ab.py before-memory.csv after-memory.csv --json comparison.json
+```
+
+The files are compared as independent captures; timestamps are validated and
+used to report each capture's duration, not treated as synchronized events.
+A positive delta means the after-run value is larger. Private commit is not
+pagefile I/O, and the report deliberately does not infer paging without
+paging-specific counters or an ETW/WPR trace. The JSON output is created only
+when the destination does not already exist.
