@@ -1662,3 +1662,87 @@ mod tests {
         assert_eq!(count(C::PaceSpinUs) - us0, 1500);
     }
 }
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::{format_big_blocks, snapshot};
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    fn legacy_big_blocks(values: &[u64; 64]) -> String {
+        let mut sizes: Vec<u64> = values.iter().copied().filter(|&b| b != 0).collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        let text: Vec<String> = sizes
+            .iter()
+            .map(|b| format!("{:.2}", *b as f64 / (1 << 20) as f64))
+            .collect();
+        if text.is_empty() {
+            "none".into()
+        } else {
+            text.join(", ")
+        }
+    }
+
+    #[test]
+    fn snapshots_read_fixed_counter_arrays() {
+        let counters: [AtomicU64; 8] =
+            std::array::from_fn(|i| AtomicU64::new((i as u64 + 1) * 10));
+        assert_eq!(
+            snapshot(&counters),
+            [10, 20, 30, 40, 50, 60, 70, 80]
+        );
+    }
+
+    #[test]
+    fn fixed_big_block_formatter_matches_legacy_output() {
+        let values: [u64; 64] = std::array::from_fn(|i| match i % 4 {
+            0 => 0,
+            1 => (i as u64 + 1) * (1 << 20),
+            2 => (i as u64 + 3) * (1 << 19),
+            _ => 0,
+        });
+        assert_eq!(format_big_blocks(&values), legacy_big_blocks(&values));
+        assert_eq!(format_big_blocks(&[0; 64]), "none");
+    }
+
+    /// Run with `cargo test -p larp-gpu --features diagnostics --lib copystat::snapshot_tests::benchmark_memory_log_snapshots -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "synthetic A/B microbenchmark"]
+    fn benchmark_memory_log_snapshots() {
+        const ITERATIONS: usize = 50_000;
+        let counters: [AtomicU64; 8] =
+            std::array::from_fn(|i| AtomicU64::new(i as u64));
+        let values: [u64; 64] = std::array::from_fn(|i| {
+            if i % 3 == 0 {
+                0
+            } else {
+                (i as u64 + 1) << 20
+            }
+        });
+
+        let started = Instant::now();
+        for _ in 0..ITERATIONS {
+            let old: Vec<u64> = counters
+                .iter()
+                .map(|value| value.load(std::sync::atomic::Ordering::Relaxed))
+                .collect();
+            std::hint::black_box(old);
+            std::hint::black_box(legacy_big_blocks(&values));
+        }
+        let allocating = started.elapsed();
+
+        let started = Instant::now();
+        for _ in 0..ITERATIONS {
+            std::hint::black_box(snapshot(&counters));
+            std::hint::black_box(format_big_blocks(&values));
+        }
+        let reused = started.elapsed();
+        eprintln!(
+            "memory-log snapshot A/B ({ITERATIONS} iterations): Vec + per-value Strings={allocating:?}; fixed arrays + one output String={reused:?}"
+        );
+        assert!(
+            reused < allocating,
+            "fixed snapshots should avoid temporary allocation overhead"
+        );
+    }
+}
