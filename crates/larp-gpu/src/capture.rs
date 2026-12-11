@@ -42,6 +42,23 @@ fn on_demand(frame: u64) -> bool {
     now != u64::MAX && frame >= now && frame - now < frames
 }
 
+#[cfg(test)]
+mod tests {
+    use super::parse_capture_frames;
+
+    #[test]
+    fn parse_capture_frames_reads_a_padded_number_and_defaults_to_1() {
+        assert_eq!(parse_capture_frames(None), 1);
+        assert_eq!(parse_capture_frames(Some("8")), 8);
+        assert_eq!(parse_capture_frames(Some(" 8 ")), 8);
+        assert_eq!(parse_capture_frames(Some("8 ")), 8);
+        assert_eq!(parse_capture_frames(Some("0")), 1);
+        assert_eq!(parse_capture_frames(Some("0 ")), 1);
+        assert_eq!(parse_capture_frames(Some("soon")), 1);
+        assert_eq!(parse_capture_frames(Some("-1")), 1);
+    }
+}
+
 /// The capture key was pressed (`larp_hle`'s input: F7, in builds with
 /// diagnostics): a frame is captured whole: its picture, its operations
 /// and every target it writes ([`dump_targets`]; some thousand files,

@@ -68,6 +68,21 @@ pub fn wait_for_profiler() {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::parse_tracy_wait;
+
+    #[test]
+    fn parse_tracy_wait_reads_a_padded_number_and_defaults_to_none() {
+        assert_eq!(parse_tracy_wait(None), None);
+        assert_eq!(parse_tracy_wait(Some("30")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some(" 30 ")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some("30 ")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some("soon")), None);
+        assert_eq!(parse_tracy_wait(Some("")), None);
+    }
+}
+
 /// Whether the zones in the hottest paths are recorded
 /// (`LARP_TRACY_FINE=1`, read once).
 #[inline(always)]
