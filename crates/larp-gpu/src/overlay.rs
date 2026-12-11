@@ -1015,6 +1015,22 @@ mod copy {
         blend: bool,
     }
 
+    /// Pops an idle pooled slot (`Arc::strong_count == 1`) whose capacity fits
+    /// `[need, max(2 * need, 64 KiB)]`, returning `None` when a fresh upload
+    /// buffer must be allocated.
+    pub(super) fn pop_reusable_slot<T>(
+        pool: &mut Vec<Arc<T>>,
+        need: u64,
+        capacity_of: impl Fn(&T) -> u64,
+    ) -> Option<Arc<T>> {
+        let max_fit = need.saturating_mul(2).max(64 * 1024);
+        let idx = pool.iter().position(|s| {
+            let cap = capacity_of(s);
+            Arc::strong_count(s) == 1 && cap >= need && cap <= max_fit
+        })?;
+        Some(pool.swap_remove(idx))
+    }
+
     impl Drawn {
         /// Acquires an upload slot of at least `need` bytes, reusing an idle
         /// pooled slot when available instead of calling `CreateCommittedResource`.
@@ -1024,13 +1040,8 @@ mod copy {
                     self.pool.push(old);
                 }
             }
-            let max_fit = need.saturating_mul(2).max(64 * 1024);
-            if let Some(idx) = self
-                .pool
-                .iter()
-                .position(|s| Arc::strong_count(s) == 1 && s.capacity >= need && s.capacity <= max_fit)
-            {
-                return Some(self.pool.swap_remove(idx));
+            if let Some(slot) = pop_reusable_slot(&mut self.pool, need, |s| s.capacity) {
+                return Some(slot);
             }
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, need)?;
             Some(Arc::new(UploadSlot { resource, data, capacity: need }))
