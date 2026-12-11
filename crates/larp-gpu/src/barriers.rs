@@ -1378,6 +1378,101 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
     });
 }
 
+#[cfg(test)]
+mod coalesce_tests {
+    use super::{
+        ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_INDIRECT_ARGUMENT,
+        ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, FULL, Global, Read, SYNC_ALL,
+        SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_EXECUTE_INDIRECT,
+    };
+
+    #[test]
+    fn duplicate_global_barriers_collapse_to_one() {
+        let g = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let mut read = Read { kept: vec![g; 32], ..Default::default() };
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![g]);
+    }
+
+    #[test]
+    fn full_barrier_subsumes_all_others() {
+        let narrow = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        let mut read = Read { kept: vec![narrow, FULL, narrow], ..Default::default() };
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![FULL]);
+    }
+
+    #[test]
+    fn broader_barrier_subsumes_narrower_in_either_order() {
+        let narrow = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let broad = Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+
+        let mut forward = Read { kept: vec![broad, narrow], ..Default::default() };
+        forward.coalesce_globals();
+        assert_eq!(forward.kept, vec![broad]);
+
+        let mut reverse = Read { kept: vec![narrow, broad], ..Default::default() };
+        reverse.coalesce_globals();
+        assert_eq!(reverse.kept, vec![broad]);
+    }
+
+    #[test]
+    fn incomparable_barriers_are_both_preserved() {
+        let a = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+        let b = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        let mut read = Read { kept: vec![a, b, a, b], ..Default::default() };
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![a, b]);
+    }
+
+    #[test]
+    fn specific_access_never_subsumes_access_common_and_widen_coalesces() {
+        let specific = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let common = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        assert!(!specific.subsumes(common));
+        assert!(common.subsumes(specific));
+
+        // After widen(), an execute-indirect barrier and an already-widened one match and merge.
+        let raw_indirect = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let pre_widened = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+        };
+        let mut read = Read { kept: vec![raw_indirect, pre_widened], ..Default::default() };
+        read.widen();
+        read.host_access();
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![pre_widened]);
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) mod stats {
     use std::collections::HashMap;
