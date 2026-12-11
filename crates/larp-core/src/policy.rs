@@ -36,6 +36,12 @@ pub enum PolicyError {
 /// 1. it is not below the source tree this binary was built from;
 /// 2. none of its ancestors contains the [`ROOT_MARKER`] file (catches
 ///    other clones/copies of the repository).
+///
+/// Existing symlink components in the not-yet-existing tail are expanded
+/// first (bounded, failing closed on loops), so a dangling link such as
+/// `cache/link -> <repo>/newdir` is judged by where it points, not by
+/// where it sits. The check is point-in-time: a symlink swapped in after
+/// it returns is a documented residual race.
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
@@ -60,9 +66,19 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// Maximum symlink expansions while resolving a non-existing tail
+/// (mirrors the kernel's usual `MAXSYMLINKS`).
+const MAX_SYMLINK_HOPS: u32 = 40;
+
 /// Canonicalizes the longest existing prefix of `path` and re-appends the
-/// rest, so that paths which do not exist yet can still be compared.
+/// rest, expanding any symlinks among the rest, so that paths which do
+/// not exist yet can still be compared.
 fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
+    let mut hops = MAX_SYMLINK_HOPS;
+    resolve_inner(path, &mut hops)
+}
+
+fn resolve_inner(path: &Path, hops: &mut u32) -> Result<PathBuf, PolicyError> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -79,41 +95,97 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
     loop {
         match std::fs::canonicalize(existing) {
             Ok(canon) => {
-                let mut out = canon;
-                for component in rest.iter().rev() {
-                    out.push(component);
-                }
-                return Ok(normalize(&out));
+                rest.reverse();
+                return expand_tail(canon, &rest, path, hops);
             }
-            Err(source) => match (existing.parent(), existing.file_name()) {
-                (Some(parent), Some(name)) => {
-                    rest.push(name.to_os_string());
-                    existing = parent;
+            Err(source) => {
+                let parent = existing.parent();
+                let last = existing.components().next_back();
+                match (parent, last) {
+                    (Some(parent), Some(Component::Normal(name))) => {
+                        rest.push(name.to_os_string());
+                        existing = parent;
+                    }
+                    (Some(parent), Some(Component::ParentDir)) => {
+                        rest.push(std::ffi::OsString::from(".."));
+                        existing = parent;
+                    }
+                    (Some(parent), Some(Component::CurDir)) => {
+                        rest.push(std::ffi::OsString::from("."));
+                        existing = parent;
+                    }
+                    _ => {
+                        return Err(PolicyError::Io {
+                            path: path.to_path_buf(),
+                            source,
+                        });
+                    }
                 }
-                _ => {
-                    return Err(PolicyError::Io {
-                        path: path.to_path_buf(),
-                        source,
-                    });
-                }
-            },
+            }
         }
     }
 }
 
-/// Removes `.` and resolves `..` lexically (only used on the non-existing tail).
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
+/// Appends `tail` (in path order) onto the canonical `base`.
+///
+/// A tail component can still exist on disk as a dangling symlink (its
+/// target is missing, so canonicalizing any path through it fails and
+/// the component lands in the tail). Left lexical, `cache/link` with
+/// `link -> <repo>/newdir` would pass the guard and a later
+/// `create_dir_all`/write would follow it into the tree. Existing
+/// symlink components are therefore expanded through
+/// [`resolve_inner`] and the walk continues from the target. Plain
+/// missing components are appended as before. Loops and chains beyond
+/// `MAX_SYMLINK_HOPS` fail closed.
+fn expand_tail(
+    base: PathBuf,
+    tail: &[std::ffi::OsString],
+    path: &Path,
+    hops: &mut u32,
+) -> Result<PathBuf, PolicyError> {
+    let mut current = base;
+    for component in tail {
+        match component.to_str() {
+            Some(".") => continue,
+            Some("..") => {
+                current.pop();
+                continue;
             }
-            c => out.push(c),
+            _ => {}
         }
+        let candidate = current.join(component);
+        let is_symlink = match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata.file_type().is_symlink(),
+            // Not there yet (or under a missing/file component): the
+            // plain missing-tail case, appended lexically as before.
+            Err(_) => false,
+        };
+        if !is_symlink {
+            current = candidate;
+            continue;
+        }
+        if *hops == 0 {
+            return Err(PolicyError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "too many levels of symbolic links (symlink loop or over-long chain)",
+                ),
+            });
+        }
+        *hops -= 1;
+        let target = std::fs::read_link(&candidate).map_err(|source| PolicyError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let target = if target.is_absolute() {
+            target
+        } else {
+            current.join(target)
+        };
+        current = resolve_inner(&target, hops)?;
     }
-    out
+    Ok(current)
 }
 
 #[cfg(test)]
