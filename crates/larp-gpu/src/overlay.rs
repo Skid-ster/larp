@@ -1016,19 +1016,33 @@ mod copy {
     }
 
     /// Pops an idle pooled slot (`Arc::strong_count == 1`) whose capacity fits
-    /// `[need, max(2 * need, 64 KiB)]`, returning `None` when a fresh upload
-    /// buffer must be allocated.
+    /// `[need, max(2 * need, 64 KiB)]`, evicting idle entries outside that
+    /// range so a resize cannot wedge a full pool, while leaving in-flight
+    /// entries (`strong_count > 1`) intact until their GPU retirement
+    /// completes. Returns `None` when a fresh upload buffer must be allocated.
     pub(super) fn pop_reusable_slot<T>(
         pool: &mut Vec<Arc<T>>,
         need: u64,
         capacity_of: impl Fn(&T) -> u64,
     ) -> Option<Arc<T>> {
         let max_fit = need.saturating_mul(2).max(64 * 1024);
-        let idx = pool.iter().position(|s| {
-            let cap = capacity_of(s);
-            Arc::strong_count(s) == 1 && cap >= need && cap <= max_fit
-        })?;
-        Some(pool.swap_remove(idx))
+        let mut picked: Option<Arc<T>> = None;
+        let mut i = 0;
+        while i < pool.len() {
+            if Arc::strong_count(&pool[i]) == 1 {
+                let cap = capacity_of(&pool[i]);
+                if cap > max_fit || cap < need {
+                    pool.swap_remove(i);
+                    continue;
+                }
+                if picked.is_none() {
+                    picked = Some(pool.swap_remove(i));
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        picked
     }
 
     impl Drawn {
@@ -1036,11 +1050,13 @@ mod copy {
         /// pooled slot when available instead of calling `CreateCommittedResource`.
         fn take_slot(&mut self, host: &crate::host::Host, need: u64) -> Option<Arc<UploadSlot>> {
             if let Some((old, _)) = self.buffer.take() {
-                if self.pool.len() < 4 {
-                    self.pool.push(old);
-                }
+                self.pool.push(old);
             }
-            if let Some(slot) = pop_reusable_slot(&mut self.pool, need, |s| s.capacity) {
+            let reused = pop_reusable_slot(&mut self.pool, need, |s| s.capacity);
+            if self.pool.len() > 4 {
+                self.pool.truncate(4);
+            }
+            if let Some(slot) = reused {
                 return Some(slot);
             }
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, need)?;
