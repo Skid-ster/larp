@@ -218,6 +218,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// An empty `XDG_CACHE_HOME` (exported blank by some session scripts)
+    /// or `LOCALAPPDATA` is as unset, and a relative one is ignored, as the
+    /// XDG base directory rule asks: the folders must not land relative to
+    /// the current folder.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_or_relative_base_folder_is_as_unset() {
+        let home = env("/home/u");
+        let cache = Some(PathBuf::from("/home/u/.cache"));
+        assert_eq!(default_base(None, env(""), home), cache);
+        assert_eq!(default_base(env(""), None, home), cache);
+        assert_eq!(default_base(env(""), env(""), home), cache);
+        assert_eq!(default_base(None, env("cache"), home), cache);
+        assert_eq!(default_base(None, None, env("")), None);
+        assert_eq!(
+            default_base(None, env("/xdg"), home),
+            Some(PathBuf::from("/xdg"))
+        );
+        assert_eq!(
+            default_base(env("/local"), env("/xdg"), home),
+            Some(PathBuf::from("/local"))
+        );
+    }
+
     #[test]
     fn a_cache_folder_inside_the_source_tree_is_refused() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
