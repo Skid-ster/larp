@@ -1746,4 +1746,37 @@ pub(crate) mod stats {
             c[SYNC_418],
         );
     }
+
+    #[test]
+    fn global_takes_rejects_non_common_layout_transitions_to_common() {
+        const ACCESS_RENDER_TARGET: u32 = 0x8;
+        const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
+        const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+        let g = |access| Global { sync: [SYNC_ALL, SYNC_ALL], access };
+
+        assert!(!g([ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_DEPTH_STENCIL_READ, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_RENDER_TARGET, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_RESOLVE_DEST, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_COMMON, ACCESS_COPY_SOURCE]).global_takes());
+
+        assert!(g([ACCESS_COMMON, ACCESS_COMMON]).global_takes());
+        assert!(g([ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]).global_takes());
+        assert!(g([ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]).global_takes());
+        assert!(g([0x2, ACCESS_COMMON]).global_takes());
+    }
+
+    #[test]
+    fn host_access_rewrites_depth_stencil_write_to_common_global_barrier() {
+        let mut r = Read::default();
+        r.take(Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
+        });
+        r.host_access();
+        assert_eq!(r.kept.len(), 1);
+        assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
+        assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert_eq!(r.any_access, 1);
+    }
 }
