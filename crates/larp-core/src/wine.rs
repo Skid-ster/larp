@@ -4,8 +4,8 @@
 /// The path-conversion exports in `kernel32` are a separate Wine-specific
 /// signal and remain available when `HideWineExports` hides the `ntdll`
 /// version exports.
-pub const fn is_wine(_ntdll_version_export: bool, _kernel32_path_export: bool) -> bool {
-    false
+pub const fn is_wine(ntdll_version_export: bool, kernel32_path_export: bool) -> bool {
+    ntdll_version_export || kernel32_path_export
 }
 
 #[cfg(test)]
