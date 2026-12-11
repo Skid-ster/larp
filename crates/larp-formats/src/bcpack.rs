@@ -1251,6 +1251,39 @@ mod tests {
         ));
     }
 
+    /// Pins the reference contract for in-range references: `r == 0` is the
+    /// zero block, `r <= i` is `history[(i - r) % HISTORY]`, and
+    /// `r - i - 1 < 255` is `dictionary[r - i - 1]`. The out-of-range fix
+    /// must not change any of these.
+    #[test]
+    fn pick_returns_same_reference_for_valid_refs() {
+        let dictionary: Vec<usize> = (0..DICTIONARY).collect();
+        let history: Vec<usize> = (0..HISTORY).collect();
+        let zero = usize::MAX;
+        for i in 0..HISTORY {
+            assert_eq!(pick(i, 0, &history, &dictionary, &zero), Some(&zero));
+            for r in 1..=i.min(HISTORY) {
+                assert_eq!(pick(i, r, &history, &dictionary, &zero), Some(&history[(i - r) % HISTORY]));
+            }
+            for k in 0..DICTIONARY {
+                let r = i + 1 + k;
+                assert_eq!(pick(i, r, &history, &dictionary, &zero), Some(&dictionary[k]));
+            }
+        }
+    }
+
+    /// A reference past the 255-entry dictionary is corrupt: `pick` must
+    /// return `None` (the decode loops turn it into `Err(Error)`) instead of
+    /// indexing out of bounds and panicking.
+    #[test]
+    fn pick_rejects_reference_past_dictionary() {
+        let dictionary: Vec<usize> = (0..DICTIONARY).collect();
+        let history: Vec<usize> = (0..HISTORY).collect();
+        let zero = usize::MAX;
+        assert_eq!(pick(0, 300, &history, &dictionary, &zero), None);
+        assert_eq!(pick(0, DICTIONARY, &history, &dictionary, &zero), Some(&dictionary[DICTIONARY - 1]));
+    }
+
     #[test]
     fn decode_reuses_thread_local_scratch() {
         let tables = Tables::parse_with(BUILTIN, false).unwrap();
