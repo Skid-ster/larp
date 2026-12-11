@@ -41,6 +41,14 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// HDR10 output (`larp_gpu::hdr`): 0 off, 1 on.
+    HdrOutput,
+    /// The SDR picture's white on an HDR10 output, in nits
+    /// (`larp_gpu::hdr`): 80 to 500.
+    HdrPaperWhite,
+    /// The peak luminance the title is told the display has, in nits
+    /// (`larp_gpu::hdr`): 200 to 10000.
+    HdrPeakNits,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -57,6 +65,18 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The title's vignette (`larp_hle::screenfx`): 0 left out, 1 as the
+    /// title draws it.
+    Vignette,
+    /// The title's film grain (`larp_hle::screenfx`): 0 left out, 1 as the
+    /// title draws it.
+    FilmGrain,
+    /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as
+    /// the title draws them.
+    LensFlares,
+    /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
+    /// 1 on.
+    WeatherFix,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -77,6 +97,9 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::HdrOutput => Some("off"),
+            Target::HdrPaperWhite => Some("150 nits"),
+            Target::HdrPeakNits => Some("the display's own"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -86,6 +109,8 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::WeatherFix => Some("off"),
         }
     }
 
@@ -101,11 +126,18 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::HdrOutput
+            | Target::HdrPaperWhite
+            | Target::HdrPeakNits
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::WeatherFix
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Vignette
+            | Target::FilmGrain
+            | Target::LensFlares
             | Target::Language => false,
         }
     }
@@ -263,7 +295,8 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// fields (the title is told of an HDR display by the layer, `hdr` below,
+/// not by its settings block).
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -420,6 +453,54 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_EXPOSURE"),
     },
     Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR10 output",
+        about: "The picture as HDR10 on a display Windows has in HDR mode; the title then makes its own HDR picture. Off is the SDR picture.",
+        target: Target::HdrOutput,
+        choices: SWITCH,
+        when: When::Start("the display is told to the title, and the swap chain's colour space chosen, once at start"),
+        env: Some("LARP_HDR"),
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR paper white (nits)",
+        about: "How bright the SDR parts (the HUD and the menus) are on an HDR10 output. Works immediately without restarting.",
+        target: Target::HdrPaperWhite,
+        choices: &[
+            c("80", 80.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("150", 150.0),
+            c("203", 203.0),
+            c("250", 250.0),
+            c("300", 300.0),
+            c("400", 400.0),
+            c("500", 500.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
+    },
+    Setting {
+        key: "hdr_peak_nits",
+        page: Page::Picture,
+        label: "HDR peak brightness (nits)",
+        about: "The display's peak brightness as the title is told it, which its HDR tone mapping aims at. Default is what the display reports.",
+        target: Target::HdrPeakNits,
+        choices: &[
+            c("400", 400.0),
+            c("600", 600.0),
+            c("800", 800.0),
+            c("1000", 1000.0),
+            c("1500", 1500.0),
+            c("2000", 2000.0),
+            c("4000", 4000.0),
+        ],
+        when: When::Start("the display is told to the title once, at start"),
+        env: Some("LARP_HDR_MAX_NITS"),
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
@@ -478,6 +559,46 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.",
+        target: Target::Vignette,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "film_grain",
+        page: Page::Picture,
+        label: "Film grain",
+        about: "Experimental: the noise the title lays over the picture. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::FilmGrain,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "lens_flares",
+        page: Page::Picture,
+        label: "Lens flares",
+        about: "Experimental: the flares bright lights and the sun leave on the lens. Off removes them. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::LensFlares,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "weather_fix",
+        page: Page::Picture,
+        label: "Weather fix",
+        about: "Experimental: puts right the title's stuck weather: expired weather holds, weather locks that scripts leave behind, and the season of the story chapter reached. Weather still changes slowly, by the title's own schedule. Game build 1.0.2.1 only.",
+        target: Target::WeatherFix,
+        choices: SWITCH,
+        when: When::Start("the hook is placed once, before the title starts"),
+        env: Some("LARP_WEATHER_FIX"),
     },
     Setting {
         key: "scaling_mode",
