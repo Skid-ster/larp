@@ -64,7 +64,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "prompts",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
+        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("nintendo", "Nintendo"), ("keys", "look.prompts.keys")],
         first: Some("LARP_PROMPTS"),
     },
     Start {
@@ -340,6 +340,7 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
             _ => None,
         },
         "prompts" => match lower.as_str() {
+            "switch" | "switch-pro" => find("nintendo"),
             "ps" | "ps5" | "dualsense" => find("playstation"),
             "mnk" | "kbm" | "keyboard" => find("keys"),
             _ => None,

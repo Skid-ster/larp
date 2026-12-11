@@ -129,6 +129,7 @@ fn choice_code(style: Option<Style>) -> u8 {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Nintendo) => 3,
     }
 }
 
@@ -142,6 +143,9 @@ fn log_choice(style: Option<Style>) {
         Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+        }
+        Some(Style::Nintendo) => {
+            tracing::info!("prompts: the title loads the icon movie with Nintendo labels");
         }
     }
 }
@@ -456,6 +460,10 @@ fn redrawn(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
+                Style::Nintendo => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: Nintendo labels drawn into the icon movie"
+                ),
             }
             return Ok(Some(redrawn));
         }
@@ -506,7 +514,7 @@ fn combined(
         if let Some(movie) = made_before(&kept) {
             return movie;
         }
-        if kept.combined.len() >= MOST_DRAWN * 3 {
+        if kept.combined.len() >= MOST_DRAWN * super::LOOKS.len() {
             return base_movie;
         }
     }
@@ -676,13 +684,14 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 
 /// Which icon numbers each look ([`look_index`]) is exported under in every
 /// icon movie served, as bits; none until one is made.
-static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static EXPORTED: [AtomicU64; super::LOOKS.len()] = [const { AtomicU64::new(0) }; super::LOOKS.len()];
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Nintendo) => 3,
     }
 }
 
