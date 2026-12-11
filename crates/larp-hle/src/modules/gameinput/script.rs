@@ -170,8 +170,32 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
 
 #[cfg(test)]
 mod parse_tests {
-    use super::{What, When, X, parse};
+    use super::{A, What, When, X, is_due, parse};
     use std::time::Duration;
+
+    #[test]
+    fn an_i_step_counts_from_the_title_getting_its_input() {
+        let steps = parse("i2.5s press A\ni0s down A\n").expect("the script is read");
+        assert_eq!(steps[0].when, When::Input(Duration::from_millis(2500)));
+        assert_eq!(steps[0].what, What::Press(A, Duration::from_millis(150)));
+        assert_eq!(steps[1].when, When::Input(Duration::ZERO));
+        for bad in ["i", "is", "i-1s", "ixs", "i5"] {
+            assert!(
+                parse(&format!("{bad} press A")).is_err(),
+                "`{bad}` is refused"
+            );
+        }
+
+        let at = When::Input(Duration::from_secs(5));
+        let long = Duration::from_secs(600);
+        // While the title is held at its menu nothing counts, however long.
+        assert!(!is_due(at, long, 100_000, None));
+        assert!(!is_due(at, long, 100_000, Some(Duration::from_secs(4))));
+        assert!(is_due(at, long, 100_000, Some(Duration::from_secs(5))));
+        // The other kinds do not look at the hold.
+        assert!(is_due(When::Seconds(Duration::from_secs(1)), long, 0, None));
+        assert!(is_due(When::Frame(10), Duration::ZERO, 10, None));
+    }
 
     /// PowerShell 5's `-Encoding UTF8` and Notepad's "UTF-8 with BOM" start the file
     /// with a byte order mark; the first step is still read.
