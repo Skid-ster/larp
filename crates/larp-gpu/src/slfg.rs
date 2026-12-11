@@ -1018,6 +1018,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_barred_picture_is_its_part_of_the_back_buffer() {
+        // 2560x1440 shown on 3440x1440: 1905.1 wide, centred.
+        let w = 2560.0 * (2560.0 / 1440.0) / (3440.0 / 1440.0);
+        let v = D3D12_VIEWPORT { TopLeftX: (2560.0 - w) / 2.0, TopLeftY: 0.0, Width: w, Height: 1440.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        let e = picture_extent(&v);
+        assert_eq!((e.top, e.height), (0, 1440));
+        assert!(e.width == 1905 || e.width == 1906, "{e:?}");
+        assert!(e.left.abs_diff(2560 - e.left - e.width) <= 1, "{e:?}");
+        // 2560x1440 shown on 1920x1200: 1296 high, 72 rows of bar above and below.
+        let v = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 72.0, Width: 2560.0, Height: 1296.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        assert_eq!(picture_extent(&v), abi::Extent { top: 72, left: 0, width: 2560, height: 1296 });
+        // No bars (a matching aspect, or LARP_STRETCH=1): the whole buffer, not an empty extent.
+        assert_eq!(picture_in(None, [2560, 1440]), abi::Extent::sized([2560, 1440]));
+        assert_eq!(picture_in(Some(v), [2560, 1440]), picture_extent(&v));
+        // A viewport over all of it: the whole buffer too.
+        let whole = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 2560.0, Height: 1440.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        assert_eq!(picture_extent(&whole), abi::Extent::sized([2560, 1440]));
+    }
+
+    #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {
         let asks = |v: &str| asks_streamline(Some(std::ffi::OsStr::new(v)));
         assert!(asks("streamline"));
