@@ -297,6 +297,52 @@ mod tests {
         assert!(output.iter().all(|&s| s.abs() < 1e-6));
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_cmul_and_cmac_match_scalar() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+        let mut x0 = Spectrum::ZERO;
+        let mut h0 = Spectrum::ZERO;
+        let mut x1 = Spectrum::ZERO;
+        let mut h1 = Spectrum::ZERO;
+        for b in 0..HALF_BINS {
+            x0.re[b] = next_rand_f32(&mut rng);
+            x0.im[b] = next_rand_f32(&mut rng);
+            h0.re[b] = next_rand_f32(&mut rng);
+            h0.im[b] = next_rand_f32(&mut rng);
+            x1.re[b] = next_rand_f32(&mut rng);
+            x1.im[b] = next_rand_f32(&mut rng);
+            h1.re[b] = next_rand_f32(&mut rng);
+            h1.im[b] = next_rand_f32(&mut rng);
+        }
+        let mut scalar = Spectrum::ZERO;
+        let mut avx2 = Spectrum::ZERO;
+        cmul_init_scalar(&mut scalar, &x0, &h0);
+        cmac_accumulate_scalar(&mut scalar, &x1, &h1);
+        // SAFETY: checked `has_avx2_fma()` above.
+        unsafe {
+            cmul_init_avx2(&mut avx2, &x0, &h0);
+            cmac_accumulate_avx2(&mut avx2, &x1, &h1);
+        }
+        for b in 0..HALF_BINS {
+            assert!(
+                (scalar.re[b] - avx2.re[b]).abs() < 1e-5,
+                "re mismatch at bin {b}: scalar={} avx2={}",
+                scalar.re[b],
+                avx2.re[b]
+            );
+            assert!(
+                (scalar.im[b] - avx2.im[b]).abs() < 1e-5,
+                "im mismatch at bin {b}: scalar={} avx2={}",
+                scalar.im[b],
+                avx2.im[b]
+            );
+        }
+    }
+
     /// Upstream `origin/main` (`#1585`) split-SoA 2048-point radix-2 FFT and
     /// partitioned convolution, kept as both numerical oracle and release
     /// benchmark baseline.
