@@ -613,7 +613,7 @@ fn parse_vk(name: &str) -> Option<u8> {
         "SHIFT" => Some(0x10),
         "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => Some(0xA0),
         "RSHIFT" | "RIGHT_SHIFT" | "RIGHTSHIFT" => Some(0xA1),
-        "CTRL" | "CONTROL" => Some(0x11),
+        "CTRL" | "CNTRL" | "CONTROL" => Some(0x11),
         "LCTRL" | "LCONTROL" | "LEFT_CTRL" | "LEFTCTRL" => Some(0xA2),
         "RCTRL" | "RCONTROL" | "RIGHT_CTRL" | "RIGHTCTRL" => Some(0xA3),
         "ALT" | "MENU" => Some(0x12),
@@ -947,7 +947,13 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["menu", "start"], 0x1B, MENU);
     push_bind(&["pause"], b'P', MENU);
     push_bind(&["view", "back", "select"], b'V', VIEW);
-    push_bind(&["map"], b'M', MENU);
+    // Keep Modern's built-in M -> Menu default. Only an explicitly bound
+    // `map` key is routed to View; `none` / `unbound` emit no key.
+    let map_has_explicit_keys = custom
+        .get("map")
+        .is_some_and(|raw| raw.split(',').any(|part| parse_vk(part.trim()).is_some()));
+    let map_bit = if map_has_explicit_keys { VIEW } else { MENU };
+    push_bind(&["map"], b'M', map_bit);
     push_bind(&["a", "sprint"], 0x10, A);
     push_bind(&["confirm"], 0x0D, A);
     push_bind(&["x", "jump"], 0x20, X);
