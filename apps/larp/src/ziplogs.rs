@@ -397,7 +397,7 @@ fn controls_file(
     bin_dir: &Path,
     cwd: Option<&Path>,
 ) -> Option<PathBuf> {
-    let explicit = explicit.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+    let explicit = explicit.and_then(|p| larp_core::config::env_path_value(std::ffi::OsStr::new(p)));
     explicit
         .into_iter()
         .chain([
