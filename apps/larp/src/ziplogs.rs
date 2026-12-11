@@ -931,6 +931,9 @@ mod place_tests {
         std::fs::write(&elsewhere, "d").unwrap();
         let given = format!(" {} ", elsewhere.display());
         assert_eq!(controls_file(Some(&given), &root, &bin, None), Some(elsewhere.clone()));
+        // cmd keeps the quotes of `set LARP_CONTROLS_INI="D:\my keys\controls.ini"`.
+        let quoted = format!("\"{}\" ", elsewhere.display());
+        assert_eq!(controls_file(Some(&quoted), &root, &bin, None), Some(elsewhere.clone()));
         // A path given that is not there: larp goes on to its own places.
         let missing = root.join("missing.ini").display().to_string();
         assert_eq!(controls_file(Some(&missing), &root, &bin, None), Some(root.join("controls.ini")));
