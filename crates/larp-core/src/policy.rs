@@ -237,6 +237,32 @@ mod tests {
         );
     }
 
+    /// The tree this crate is built from is refused by its marker, as it
+    /// was when its path was compiled in.
+    #[test]
+    fn rejects_the_tree_it_is_built_from() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        assert!(root.join(ROOT_MARKER).is_file(), "the source tree has its marker");
+        for inside in [root.join("target").join("cache"), root.join("crates").join("larp-core").join("out")] {
+            match ensure_outside_repo(&inside) {
+                Err(PolicyError::InsideRepo { root: found, .. }) => {
+                    assert_eq!(found, std::fs::canonicalize(&root).expect("the source tree"));
+                }
+                other => panic!("expected InsideRepo for {inside:?}, got {other:?}"),
+            }
+        }
+    }
+
+    /// No absolute source path is compiled into the library: only tests
+    /// may name `CARGO_MANIFEST_DIR`.
+    #[test]
+    fn no_source_path_is_compiled_in_outside_tests() {
+        let needle = concat!("env!(\"CARGO_", "MANIFEST_DIR\")");
+        for (name, text) in [("policy.rs", include_str!("policy.rs")), ("config.rs", include_str!("config.rs"))] {
+            let code = text.split("#[cfg(test)]").next().expect("the part before the tests");
+            assert!(!code.contains(needle), "{name} compiles the source path in");
+        }
+    }
 
     #[test]
     fn only_missing_entries_count_as_absent() {
