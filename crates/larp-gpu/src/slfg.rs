@@ -383,6 +383,12 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
     }
 }
 
+/// Matches Streamline's per-present `setDynamicMFGParams failed` log line on
+/// Wine/dxvk-nvapi, which lacks `NvAPI_D3D_SetReflexSync`.
+fn is_wine_rsync_mfg_noise(text: &str) -> bool {
+    text.contains("setDynamicMFGParams failed")
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -392,6 +398,16 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
     if text.contains("since it is was not requested by the host") {
+        return;
+    }
+    if is_wine_rsync_mfg_noise(text) && crate::host::on_wine() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                target: "streamline",
+                "{text} (suppressed on subsequent presents: Wine/dxvk-nvapi lacks NvAPI_D3D_SetReflexSync)"
+            );
+        });
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -872,11 +888,19 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
+        let keep_limit = kept_limit(buffers());
+        while state.kept.len() > keep_limit {
+            let old = state.kept.remove(0);
+            crate::host::retire(old);
         }
     }
     switch(functions, state, tagged, wanted, size);
+}
+
+/// Keeps enough prior tagged input textures alive to cover the proxy
+/// swapchain depth plus two frames in flight.
+fn kept_limit(swapchain_buffers: u32) -> usize {
+    (swapchain_buffers as usize).saturating_add(2)
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
