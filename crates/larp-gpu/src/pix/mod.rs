@@ -215,13 +215,34 @@ pub(crate) fn log_timing_marker(source: &str, opcode: u8) {
     }
 }
 
-/// Encodes `text` as a bounded, NUL-terminated UTF-16LE slice in thread-local scratch
-/// storage and passes it to `f` (zero allocations in steady state).
+const INLINE_UTF16_INPUT_BYTES: usize = 128;
+
+thread_local! {
+    static UTF16_SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Encodes `text` as a bounded, NUL-terminated UTF-16LE slice and passes it
+/// to `f`. Short marker names use a small stack buffer; longer names reuse
+/// per-thread scratch storage so steady-state calls do not allocate.
 pub(crate) fn with_utf16_nul<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
-    thread_local! {
-        static SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    if text.len() <= INLINE_UTF16_INPUT_BYTES {
+        // UTF-16 code units never outnumber UTF-8 bytes, so this covers every
+        // input on the inline path, including supplementary-plane characters.
+        let mut inline = [0u16; INLINE_UTF16_INPUT_BYTES + 1];
+        let mut len = 0;
+        for unit in text
+            .encode_utf16()
+            .filter(|&unit| unit != 0)
+            .take(wire::MAX_OUTPUT_CHARS)
+        {
+            inline[len] = unit;
+            len += 1;
+        }
+        inline[len] = 0;
+        return f(&inline[..=len]);
     }
-    SCRATCH.with(|cell| {
+
+    UTF16_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
         buf.clear();
         buf.extend(
