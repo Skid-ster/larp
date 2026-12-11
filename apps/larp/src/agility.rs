@@ -202,6 +202,35 @@ mod tests {
         assert_eq!(agility_version(b"no version here"), None);
     }
 
+    /// A file whose first occurrence of the signature pattern is some other
+    /// data that happens to hold it: the pattern at offset 0, then bytes
+    /// holding a file version of another product (`major`/`minor` at +8 from
+    /// it, as `fixed` would hold them), then the real version resource.
+    fn spurious_signature_then_fixed(major: u32, minor: u32) -> Vec<u8> {
+        let mut bytes = 0xFEEF_04BD_u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.extend_from_slice(&((major << 16) | minor).to_le_bytes());
+        bytes.extend_from_slice(&fixed(1, 620));
+        bytes
+    }
+
+    #[test]
+    fn the_first_signature_that_is_no_agility_version_is_passed_over() {
+        // A hit whose bytes read as the file version of another product (1.10)
+        // is no Agility runtime, and must not end the search: the version
+        // resource that follows is the one Windows must be asked for. Asking
+        // it for the version of a file that is not that version makes Windows
+        // refuse Direct3D 12 (0x887E0003).
+        assert_eq!(
+            agility_version(&spurious_signature_then_fixed(10, 0)),
+            Some(620)
+        );
+
+        // A hit of the same kind with no version resource after it is still no
+        // Agility runtime, as before.
+        assert_eq!(agility_version(&spurious_signature_then_fixed(10, 0)[..12]), None);
+    }
+
     #[test]
     fn a_file_that_is_no_pe_exports_no_version() {
         assert_eq!(exported_sdk_version(&[0u8; 256]), None);
