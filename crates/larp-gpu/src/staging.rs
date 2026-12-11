@@ -232,13 +232,50 @@ pub(crate) struct Want {
     made: fn(bool, u64),
 }
 
+/// Allocates CPU-written, GPU-read staging memory.
+///
+/// Under Wine/Proton (`on_wine == true`) while local card memory stays within
+/// the placeable budget (`within_budget() == true`, i.e. `cardmem::may_place`,
+/// `<= 80%` of the active local VRAM budget), prefers a card-mapped buffer
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD` / ReBAR, matching `host::scratch_buffer` and
+/// `descriptor::host`) and falls back to a standard `UPLOAD` buffer when
+/// unavailable or out of VRAM. In vkd3d-proton (`libs/vkd3d/memory.c`), once
+/// any buffer is allocated on `GPU_UPLOAD_HEAP`, automatic `UPLOAD -> ReBAR`
+/// promotion is disabled (`has_used_gpu_upload_heap = 1`) and subsequent
+/// `UPLOAD` allocations lose `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT`; requesting
+/// `card_mapped_buffer` directly keeps write-only staging arenas in ReBAR VRAM
+/// instead of stranding upload reads across PCIe, while the `cardmem::may_place`
+/// guard keeps VRAM-constrained (e.g. 8 GiB) adapters on host `UPLOAD` memory
+/// once local usage nears budget.
+///
+/// On native Windows (`on_wine == false`), keeps the existing `UPLOAD` path
+/// unchanged until native Windows ReBAR / 8 GiB VRAM behavior is separately
+/// verified.
+fn allocate_staging<T>(
+    on_wine: bool,
+    within_budget: impl FnOnce() -> bool,
+    try_card: impl FnOnce() -> Option<T>,
+    try_upload: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if on_wine && within_budget() {
+        try_card().or_else(try_upload)
+    } else {
+        try_upload()
+    }
+}
+
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let (buffer, data) = allocate_staging(
+            crate::host::on_wine(),
+            || crate::cardmem::may_place(bytes),
+            || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
+            || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
+        )?;
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
