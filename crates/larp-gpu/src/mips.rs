@@ -1825,18 +1825,26 @@ pub(crate) fn kept_bytes() -> u64 {
 static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 
 /// Check the store at the first submission of each title frame. New kept
-/// textures enforce the same limit in `Store::release`.
+/// textures enforce the same limit in `Store::release`. The caller holds
+/// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
-    trim_for_submission(&SUBMISSION_TRIMMED, crate::frame::current(), || with_mips(|m| m.store.trim()));
+    if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
+        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+    }
 }
 
-fn trim_for_submission(trimmed: &AtomicU64, frame: u64, trim: impl FnOnce()) {
-    let checked = frame + 1;
+fn trim_store_for_submission(
+    mips: &Mutex<Option<Mips>>,
+    trimmed: &AtomicU64,
+    frame: impl FnOnce() -> u64,
+    trim: impl FnOnce(&mut Store),
+) {
+    let mut mips = mips.lock().unwrap_or_else(|e| e.into_inner());
+    // The frame may have advanced while we waited for the store.
+    let checked = frame() + 1;
     if trimmed.load(Relaxed) < checked {
-        trim();
-        // Publish only the frame sampled before trimming. If the title
-        // advances while we wait for the store, the next submit can check again.
-        trimmed.fetch_max(checked, Relaxed);
+        trim(&mut mips.get_or_insert_with(Mips::default).store);
+        trimmed.store(checked, Relaxed);
     }
 }
 
