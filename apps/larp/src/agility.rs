@@ -53,12 +53,23 @@ pub fn choose() {
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
 /// `1.<sdk>.<patch>.0`, e.g. 1.620.2.0): from its `VS_FIXEDFILEINFO`.
+///
+/// The signature (`0xFEEF04BD`) is a common byte pattern, so any occurrence
+/// can be some other data that happens to hold it; the version of the first
+/// occurrence that holds a plausible `VS_FIXEDFILEINFO` is read, not the one
+/// of the first hit. (Asking Windows for the version of a file that is not
+/// that version makes it refuse Direct3D 12, 0x887E0003.)
 fn agility_version(dll: &[u8]) -> Option<u32> {
     let signature = 0xFEEF_04BD_u32.to_le_bytes();
-    let at = dll.windows(4).position(|w| w == signature)?;
-    let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
-    let (major, minor) = (most >> 16, most & 0xffff);
-    (major == 1 && minor >= 600).then_some(minor)
+    dll.windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == signature)
+        .filter_map(|(at, _)| {
+            let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+            let (major, minor) = (most >> 16, most & 0xffff);
+            (major == 1 && minor >= 600).then_some(minor)
+        })
+        .next()
 }
 
 /// The version Windows' own runtime exports (System32's `D3D12Core.dll`);
