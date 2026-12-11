@@ -1431,12 +1431,17 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
 }
 
 #[cfg(test)]
+mod scope_hardware_test;
+
+#[cfg(test)]
 mod coalesce_tests {
     use super::{
         ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_WRITE,
-        ACCESS_INDIRECT_ARGUMENT, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, FULL, Global,
-        Read, SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY,
-        SYNC_DEPTH_STENCIL, SYNC_EXECUTE_INDIRECT,
+        ACCESS_INDIRECT_ARGUMENT, ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS,
+        FULL, Global, LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_WRITE,
+        LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED,
+        LAYOUT_UNORDERED_ACCESS, Read, SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY,
+        SYNC_DEPTH_STENCIL, SYNC_EXECUTE_INDIRECT, SYNC_NONE, after_side, scope_cut,
     };
 
     #[test]
@@ -1556,6 +1561,75 @@ mod coalesce_tests {
         assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
         assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert_eq!(r.any_access, 1);
+    }
+
+    #[test]
+    fn defined_terminal_after_side_still_cuts_the_next_list() {
+        let cases = [
+            (LAYOUT_DEPTH_STENCIL_WRITE, false, LAYOUT_DEPTH_STENCIL_WRITE),
+            (LAYOUT_DEPTH_STENCIL_READ, false, LAYOUT_DEPTH_STENCIL_READ),
+            (LAYOUT_COMMON, false, LAYOUT_COMMON),
+            (LAYOUT_SHADER_RESOURCE, false, LAYOUT_GENERIC_READ),
+            (LAYOUT_UNORDERED_ACCESS, true, LAYOUT_COMMON),
+            (LAYOUT_RENDER_TARGET, false, LAYOUT_RENDER_TARGET),
+        ];
+        for (layout, depth_unordered, expected_layout) in cases {
+            let (native, terminal) = after_side(layout, ACCESS_NO_ACCESS, SYNC_NONE, depth_unordered);
+            assert_eq!(native, (expected_layout, ACCESS_COMMON, SYNC_ALL));
+            let mut scope = std::collections::HashMap::new();
+            assert!(!scope_cut(&mut scope, [(1, false, terminal)]));
+            assert!(!scope_cut(&mut scope, [(2, false, false)]));
+            assert!(scope_cut(&mut scope, [(1, false, false)]), "in-list work must not erase the title's scope end");
+        }
+    }
+
+    #[test]
+    fn undefined_discard_and_nonterminal_after_sides_stay_intact() {
+        assert_eq!(
+            after_side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            ((LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE), true),
+        );
+        assert_eq!(
+            after_side(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL, false),
+            ((LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL), false),
+        );
+        // A malformed NONE with a real access was already normalized by `side`.
+        assert_eq!(
+            after_side(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_NONE, false),
+            ((LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_ALL), false),
+        );
+    }
+
+    #[test]
+    fn scope_ends_between_a_discard_and_the_next_use_of_the_texture() {
+        use std::collections::HashMap;
+        let mut scope = HashMap::new();
+        // A list that takes texture 1 out of UNDEFINED and leaves it
+        // UNDEFINED again (before and after SyncNONE) opens the scope.
+        assert!(!scope_cut(&mut scope, [(1, true, true)]));
+        // Another texture shares the scope.
+        assert!(!scope_cut(&mut scope, [(2, false, false)]));
+        // Texture 1 again: left with SyncAfter NONE, so a new scope.
+        assert!(scope_cut(&mut scope, [(1, true, true)]));
+        // The new scope holds only that list's textures.
+        assert_eq!(scope.len(), 1);
+        assert!(!scope_cut(&mut scope, [(3, true, false)]));
+    }
+
+    #[test]
+    fn scope_ends_before_sync_before_none_on_a_named_texture() {
+        use std::collections::HashMap;
+        let mut scope = HashMap::new();
+        assert!(!scope_cut(&mut scope, [(1, false, false)]));
+        // A barrier from UNDEFINED (SyncBefore NONE) on a texture the scope
+        // already named.
+        assert!(scope_cut(&mut scope, [(1, true, false)]));
+        // Plain uses of a named texture never end the scope.
+        assert!(!scope_cut(&mut scope, [(1, false, false)]));
+        assert!(!scope_cut(&mut scope, [(1, false, false), (2, false, false)]));
+        // But a use after a SyncAfter NONE does.
+        assert!(!scope_cut(&mut scope, [(2, false, true)]));
+        assert!(scope_cut(&mut scope, [(2, false, false)]));
     }
 }
 
