@@ -275,6 +275,61 @@ mod tests {
     }
 
     #[test]
+    fn allocate_staging_gates_card_mapped_on_wine_budget_and_falls_back_to_upload() {
+        let mut fallback_called = false;
+        let got = allocate_staging(
+            true,
+            || true,
+            || Some("card_mapped"),
+            || {
+                fallback_called = true;
+                Some("upload")
+            },
+        );
+        assert_eq!(got, Some("card_mapped"));
+        assert!(!fallback_called, "fallback must not run when card-mapped allocation succeeds");
+
+        let got = allocate_staging(true, || true, || None, || Some("upload"));
+        assert_eq!(got, Some("upload"));
+
+        let got: Option<&str> = allocate_staging(true, || true, || None, || None);
+        assert_eq!(got, None);
+
+        // Over local VRAM budget under Wine: must skip card-mapped and stay on host UPLOAD.
+        let mut card_called = false;
+        let got = allocate_staging(
+            true,
+            || false,
+            || {
+                card_called = true;
+                Some("card_mapped")
+            },
+            || Some("upload"),
+        );
+        assert_eq!(got, Some("upload"));
+        assert!(!card_called, "over-budget Wine path must not try card-mapped allocation");
+
+        // Native Windows: must neither query the Wine budget gate nor try card-mapped.
+        let mut budget_called = false;
+        let mut card_called = false;
+        let got = allocate_staging(
+            false,
+            || {
+                budget_called = true;
+                true
+            },
+            || {
+                card_called = true;
+                Some("card_mapped")
+            },
+            || Some("upload"),
+        );
+        assert_eq!(got, Some("upload"));
+        assert!(!budget_called, "native Windows path must not query the Wine budget gate");
+        assert!(!card_called, "native Windows path must not try card-mapped allocation");
+    }
+
+    #[test]
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
         let mut staging = Staging::new("test upload", |_, _| {});
