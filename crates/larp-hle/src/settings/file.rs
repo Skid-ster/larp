@@ -269,6 +269,27 @@ mod tests {
     }
 
     #[test]
+    fn a_hash_or_semicolon_inside_a_folder_is_part_of_the_value() {
+        let file = File::parse(
+            "[untested]\npipeline_cache_dir = D:\\C# games\\cache\nother = E:\\a;b ; mine\nnote = x #boost\nempty = ; nothing\n",
+        );
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(
+            entries,
+            [("pipeline_cache_dir", "D:\\C# games\\cache"), ("other", "E:\\a;b"), ("note", "x"), ("empty", "")]
+        );
+    }
+
+    #[test]
+    fn a_folder_with_a_hash_saved_from_the_menu_reads_back_whole() {
+        let mut file = File::parse("[untested]\npipeline_cache_dir = D:\\old ; moved\n");
+        file.set("pipeline_cache_dir", "D:\\C# games\\cache", Page::Untested);
+        assert_eq!(file.text(), "[untested]\npipeline_cache_dir = D:\\C# games\\cache ; moved\n");
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(entries, [("pipeline_cache_dir", "D:\\C# games\\cache")]);
+    }
+
+    #[test]
     fn a_value_changed_from_the_menu_keeps_its_lines_comment() {
         let mut file = File::parse("[picture]\nupscaler = fsr ; best on my card\nreflex = on # boost stutters\nsharpening = 0.5\n");
         file.set("upscaler", "dlss", Page::Picture);
