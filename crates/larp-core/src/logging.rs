@@ -79,12 +79,13 @@ pub fn init() {
 }
 
 /// The filter `LARP_LOG`'s value asks for, else `RUST_LOG`'s, else
-/// [`DEFAULT`]. Surrounding whitespace goes, as cmd keeps it (`set
-/// LARP_LOG=info && ...` stores `"info "`, which the filter would read as a
-/// target named `info `), and an empty value is as unset (the filter reads
-/// it as no level at all, not even errors). A value that is set but does not
-/// parse is reported on stderr (tracing is not installed yet) before
-/// [`DEFAULT`] is used.
+/// [`DEFAULT`]. Whitespace goes, as cmd keeps it (`set LARP_LOG=info && ...`
+/// stores `"info "`, which the filter would read as a target named `info `)
+/// and as a user writes it after commas or around `=`; an empty value, or
+/// one with only commas and spaces, is as unset (the filter reads it as no
+/// level at all, not even errors). A value that is set but does not parse
+/// is reported on stderr (tracing is not installed yet) before [`DEFAULT`]
+/// is used.
 fn filter(larp: Option<String>, rust: Option<String>) -> EnvFilter {
     filter_to(larp, rust, &mut std::io::stderr())
 }
@@ -93,21 +94,85 @@ fn filter(larp: Option<String>, rust: Option<String>) -> EnvFilter {
 /// Write errors are ignored so a closed or detached stderr (a GUI launch
 /// without a console) never turns a bad env value into a panic.
 fn filter_to(larp: Option<String>, rust: Option<String>, warn: &mut impl Write) -> EnvFilter {
-    let Some(v) = [larp, rust]
+    let Some((source, v)) = [("LARP_LOG", larp), ("RUST_LOG", rust)]
         .into_iter()
-        .flatten()
-        .map(|v| v.trim().to_owned())
-        .find(|v| !v.is_empty())
+        .filter_map(|(source, value)| normalize_filter_value(&value?).map(|v| (source, v)))
+        .next()
     else {
         return EnvFilter::new(DEFAULT);
     };
-    EnvFilter::try_new(&v).unwrap_or_else(|_| {
-        let _ = writeln!(
-            warn,
-            "larp: LARP_LOG/RUST_LOG value {v:?} could not be parsed; using the default filter"
-        );
-        EnvFilter::new(DEFAULT)
-    })
+    let parsed = if v.split(',').any(is_invalid_bare_numeric_level) {
+        Err("invalid bare numeric level".to_owned())
+    } else {
+        EnvFilter::try_new(&v).map_err(|error| error.to_string())
+    };
+    match parsed {
+        Ok(filter) => filter,
+        Err(error) => {
+            let shown = truncated_filter_value(&v);
+            let _ = writeln!(
+                warn,
+                "larp: {source} value {shown:?} could not be parsed ({error}); \
+                 using the default filter"
+            );
+            EnvFilter::new(DEFAULT)
+        }
+    }
+}
+
+/// Each comma-separated directive trimmed, empty ones dropped, rejoined with
+/// `,`, or `None` when nothing remains. Trimming before `try_new` matters:
+/// upstream splits on `,` and `Directive::parse` slices its input by offsets
+/// from the trimmed string, so a leading space after a comma can slice
+/// inside a multibyte character and panic. For a directive without `[`,
+/// spaces around the first `=` go too; span/field directives upstream
+/// already split naively on `,` and are not rescued here.
+fn normalize_filter_value(value: &str) -> Option<String> {
+    let chunks: Vec<String> = value
+        .split(',')
+        .map(|chunk| {
+            let chunk = chunk.trim();
+            if chunk.contains('[') {
+                chunk.to_owned()
+            } else if let Some(eq) = chunk.find('=') {
+                let (target, level) = chunk.split_at(eq);
+                format!("{}={}", target.trim_end(), level[1..].trim_start())
+            } else {
+                chunk.to_owned()
+            }
+        })
+        .filter(|chunk| !chunk.is_empty())
+        .collect();
+    (!chunks.is_empty()).then(|| chunks.join(","))
+}
+
+/// A bare chunk of digits (optionally `-`-led) outside `0`..=`5`, the levels
+/// `LevelFilter` parses. Upstream would read it as a dead target at `TRACE`
+/// with no warning, unlike `larp=6`, which fails to parse.
+fn is_invalid_bare_numeric_level(chunk: &str) -> bool {
+    let digits = chunk.strip_prefix('-').unwrap_or(chunk);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    if chunk.starts_with('-') {
+        return true;
+    }
+    let digits = digits.trim_start_matches('0');
+    match digits.as_bytes() {
+        [] => false,
+        [digit] => *digit > b'5',
+        _ => true,
+    }
+}
+
+fn truncated_filter_value(value: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    if value.chars().count() <= MAX_CHARS {
+        value.to_owned()
+    } else {
+        let truncated: String = value.chars().take(MAX_CHARS).collect();
+        format!("{truncated}…")
+    }
 }
 
 #[cfg(test)]
