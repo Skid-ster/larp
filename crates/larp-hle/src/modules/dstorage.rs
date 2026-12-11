@@ -1734,6 +1734,22 @@ mod queue_tests {
     }
 
     #[test]
+    fn scheduler_is_none_when_no_worker_started() {
+        let with_workers = |started| {
+            Box::leak(Box::new(Scheduler {
+                lanes: Mutex::new(test_lanes(32 << 20)),
+                work: Condvar::new(),
+                finished: Condvar::new(),
+                workers_started: AtomicUsize::new(started),
+            }))
+        };
+        let none: &'static Scheduler = with_workers(0);
+        assert!(available(none).is_none());
+        let some: &'static Scheduler = with_workers(1);
+        assert!(std::ptr::eq(available(some).expect("a worker started"), some));
+    }
+
+    #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
