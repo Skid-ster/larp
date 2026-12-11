@@ -758,6 +758,14 @@ mod tests {
         assert_eq!(val("fg_backend", "larp"), Some("ngx"));
         assert_eq!(val("fg_backend", "unknown"), None);
 
+        for raw in ["nintendo", "switch", "switch-pro", " SWITCH-PRO "] {
+            assert_eq!(val("prompts", raw), Some("nintendo"), "{raw}");
+        }
+        assert_eq!(val("prompts", "auto"), Some("auto"));
+        assert_eq!(val("prompts", "xbox"), Some("xbox"));
+        assert_eq!(val("prompts", "ps5"), Some("playstation"));
+        assert_eq!(val("prompts", "keyboard"), Some("keys"));
+
         assert_eq!(val("advisor", "1"), Some("0"));
         assert_eq!(val("advisor", "true"), Some("0"));
         assert_eq!(val("advisor", "0"), Some("1"));

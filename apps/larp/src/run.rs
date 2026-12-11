@@ -879,6 +879,9 @@ mod prompt_style_tests {
         for v in ["playstation", "ps", "dualsense", " PS "] {
             assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
         }
+        for v in ["nintendo", "switch", "switch-pro", " Nintendo "] {
+            assert_eq!(asked(v), PromptsAsked::Forced(Style::Nintendo), "{v:?}");
+        }
         for v in ["keys", "keycaps", "keyboard", "kb", "Keys\r"] {
             assert_eq!(asked(v), PromptsAsked::Forced(Style::KeyCaps), "{v:?}");
         }
@@ -911,7 +914,7 @@ mod prompt_style_tests {
 
     #[test]
     fn auto_prompts_follow_the_last_device_used() {
-        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation)] {
+        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation), Some(Style::Nintendo)] {
             assert_eq!(follow_last_input(None, at_start), at_start, "nothing used yet");
             assert_eq!(
                 follow_last_input(Some(LastInput::KeyboardMouse), at_start),
@@ -924,13 +927,14 @@ mod prompt_style_tests {
                 "{at_start:?}"
             );
         }
-        // Started on key caps with no pad, then picked up an Xbox pad.
-        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::KeyCaps)), None);
-        assert_eq!(follow_last_input(Some(LastInput::Pad), None), None);
-        assert_eq!(
-            follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)),
-            Some(Style::PlayStation)
-        );
+        for previous in [None, Some(Style::KeyCaps), Some(Style::PlayStation), Some(Style::Nintendo)] {
+            assert_eq!(follow_last_input(Some(LastInput::NintendoPad), previous), Some(Style::Nintendo));
+            assert_eq!(
+                follow_last_input(Some(LastInput::Pad), previous),
+                (previous == Some(Style::PlayStation)).then_some(Style::PlayStation),
+            );
+        }
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::Nintendo)), None);
     }
 
     #[test]

@@ -1975,10 +1975,12 @@ mod tests {
         own[4..8].copy_from_slice(&len.to_le_bytes());
         let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
         let ps = Style::PlayStation.redraw(&own, &square).unwrap();
+        let nintendo = Style::Nintendo.redraw(&own, &square).unwrap();
         let looks = [
             (None, own.as_slice()),
             (Some(Style::KeyCaps), &keys),
             (Some(Style::PlayStation), &ps),
+            (Some(Style::Nintendo), &nintendo),
         ];
         let (combined, exported) = with_alternates(&own, &looks, true).unwrap();
         let movie = Movie::parse(&combined).unwrap();
@@ -2009,7 +2011,7 @@ mod tests {
         );
 
         // The replacement definitions include both dynamic-lookup and
-        // original-linkage classes, sharing the same three-style base.
+        // original-linkage classes, sharing the same four-style base.
         let classes = super::LOOKS.map(|style| icon_class(super::alternate_platform(style), 30));
         let mut abc = Abc::new();
         live_classes(
@@ -2025,7 +2027,7 @@ mod tests {
             b"removeChildren",
             b"enterFrame",
             b"larp_look.Current",
-            b"larpLook2",
+            b"larpLook3",
         ] {
             assert!(
                 body.windows(word.len()).any(|s| s == word),

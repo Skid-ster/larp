@@ -945,6 +945,7 @@ mod tests {
             None => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
+            Some(Style::Nintendo) => 3,
         };
         WANTED.store(code, Ordering::Relaxed);
     }
@@ -962,10 +963,11 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation],
+                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
+                        3 => Some(Style::Nintendo),
                         _ => None,
                     }),
                 })
@@ -1023,6 +1025,14 @@ mod tests {
         want(Some(Style::PlayStation));
         assert_eq!(ask(3, &name, &two), symbols, "each style is drawn once");
 
+        want(Some(Style::Nintendo));
+        let nintendo = ask(3, &name, &two);
+        assert_eq!(nintendo.len(), 1);
+        assert_ne!(nintendo, xbox);
+        assert_ne!(nintendo, symbols);
+        assert_ne!(nintendo, served);
+        assert_eq!(ask(3, &name, &two), nintendo, "Nintendo style is cached too");
+
         // Every served copy exports each look's icons, and an icon's class
         // is looked up as its live class, which shows the look picked now:
         // the probe the live icons ask each frame names that look's marker.
@@ -1036,6 +1046,8 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[2]));
         want(Some(Style::KeyCaps));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
+        want(Some(Style::Nintendo));
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[3]));
         want(None);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));
         // Other classes, and icons no copy exports, are looked up as asked.
@@ -1064,6 +1076,7 @@ mod tests {
         for (style, marker) in [
             (None, 0),
             (Some(Style::PlayStation), 2),
+            (Some(Style::Nintendo), 3),
             (Some(Style::KeyCaps), 1),
         ] {
             want(style);
