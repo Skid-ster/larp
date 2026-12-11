@@ -1510,4 +1510,77 @@ mod tests {
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
     }
+
+    #[test]
+    fn content_given_up_while_nothing_is_refused_says_a_line_at_most_once_a_minute() {
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        assert_eq!(g.note(t0, 0), None);
+        assert_eq!(g.note(t0 + Duration::from_secs(3), 0), None);
+        assert_eq!(
+            g.note(t0 + Duration::from_secs(10), 8 * MIB),
+            Some((8 * MIB, None, true))
+        );
+        assert_eq!(g.note(t0 + Duration::from_secs(30), 12 * MIB), None);
+        assert_eq!(
+            g.note(
+                t0 + GIVEN_UP_EVERY + Duration::from_secs(10) - Duration::from_millis(1),
+                20 * MIB
+            ),
+            None
+        );
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY + Duration::from_secs(10), 20 * MIB),
+            Some((12 * MIB, Some(GIVEN_UP_EVERY), false))
+        );
+        assert_eq!(g.note(t0 + Duration::from_secs(150), 20 * MIB), None);
+        assert_eq!(
+            g.note(t0 + Duration::from_secs(200), 28 * MIB),
+            Some((8 * MIB, Some(Duration::from_secs(130)), false))
+        );
+    }
+
+    #[test]
+    fn a_line_about_given_up_content_says_the_window_and_its_limit() {
+        let first = given_up_line(3 << 20, None);
+        assert!(first.contains("3.0 MB"), "{first}");
+        assert!(first.contains("since the process started"), "{first}");
+        assert!(!first.contains("since the layer started"), "{first}");
+        assert!(!first.contains("nothing refused"), "{first}");
+        assert!(first.contains("committed"), "{first}");
+        let later = given_up_line((3 << 20) + (1 << 19), Some(GIVEN_UP_EVERY));
+        assert!(later.contains("3.5 MB"), "{later}");
+        assert!(later.contains("in the last 60 s"), "{later}");
+    }
+
+    #[test]
+    fn a_report_whose_total_has_not_moved_still_says_the_bytes_it_holds() {
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        assert_eq!(g.note(t0, 0), None);
+        assert_eq!(g.note(t0, 10 * MIB), Some((10 * MIB, None, true)));
+        assert_eq!(g.note(t0 + Duration::from_secs(5), 20 * MIB), None);
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY, 20 * MIB),
+            Some((10 * MIB, Some(GIVEN_UP_EVERY), false))
+        );
+        assert_eq!(g.note(t0 + Duration::from_secs(200), 20 * MIB), None);
+    }
+
+    #[test]
+    fn an_older_report_arriving_late_does_not_count_its_bytes_twice() {
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        assert_eq!(g.note(t0, 10 * MIB), Some((10 * MIB, None, true)));
+        assert_eq!(g.note(t0 + Duration::from_secs(1), 8 * MIB), None);
+        assert_eq!(g.seen, 10 * MIB);
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY, 12 * MIB),
+            Some((2 * MIB, Some(GIVEN_UP_EVERY), false))
+        );
+    }
+
 }
