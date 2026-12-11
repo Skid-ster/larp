@@ -32,8 +32,10 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 type Words = [u32; 10];
 
 /// Every static sampler of the title's shaders and of `shaders/replace`.
-/// Append only: an entry's index is its place, which blobs are named by.
-const TITLE: [Words; 25] = [
+/// Append only, NEVER reorder, change or remove an entry: its index is its
+/// place, which blobs on players' disks are named by (see `RELEASED` in the
+/// tests for what a moved place does).
+const TITLE: [Words; 27] = [
     [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
@@ -59,12 +61,59 @@ const TITLE: [Words; 25] = [
     [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x2, 0x2, 0x2, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
-/// The samplers made, by place, and their root signatures: kept, so that the
-/// driver keeps the places.
-struct Made {
+/// The samplers made, by place: first the ones of [`TITLE`] that [`prime`]
+/// placed, in its order, then those met later, whose places are this run's
+/// own.
+struct List {
     samplers: Vec<Words>,
+    /// How many of [`TITLE`] [`prime`] placed: all, or those before the
+    /// first one the driver refused.
+    placed: usize,
+}
+
+impl List {
+    /// Gives the driver [`TITLE`]'s samplers in order through `make` until it
+    /// refuses one: the list of those placed, and the refused sampler with
+    /// its error. A refused sampler may have taken a place, so the ones after
+    /// it are not made then.
+    fn prime<E>(
+        mut make: impl FnMut(&Words) -> Result<(), E>,
+    ) -> (Self, Option<(&'static Words, E)>) {
+        for (placed, w) in TITLE.iter().enumerate() {
+            if let Err(e) = make(w) {
+                return (Self::primed(placed), Some((w, e)));
+            }
+        }
+        (Self::primed(TITLE.len()), None)
+    }
+
+    /// The list after [`prime`] placed the first `placed` samplers of
+    /// [`TITLE`].
+    fn primed(placed: usize) -> Self {
+        Self {
+            samplers: TITLE[..placed].to_vec(),
+            placed,
+        }
+    }
+
+    /// See [`identity`]: the same for every run that placed as many.
+    fn identity(&self) -> Vec<u8> {
+        let mut identity = b"title places".to_vec();
+        if self.placed < TITLE.len() {
+            identity.extend((self.placed as u32).to_le_bytes());
+        }
+        identity
+    }
+}
+
+/// The samplers made and their root signatures: kept, so that the driver
+/// keeps the places.
+struct Made {
+    list: List,
     _roots: Vec<ID3D12RootSignature>,
 }
 
@@ -74,55 +123,95 @@ unsafe impl Send for Made {}
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 
-/// Makes the title's samplers in their order. Called right after the device
-/// is made, before anything else has a static sampler.
+/// Makes the title's samplers in their order, up to the first one the
+/// driver refuses, and keeps those placed ([`List::prime`]). Called right
+/// after the device is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
     let mut roots = Vec::with_capacity(TITLE.len());
-    for w in &TITLE {
-        match root_with(device, w) {
-            Ok(root) => roots.push(root),
-            Err(e) => {
-                // The places after it would be off: [`places`] then names
-                // every blob for this run alone.
-                tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
-                return;
-            }
+    let (list, refused) = List::prime(|w| root_with(device, w).map(|root| roots.push(root)));
+    match refused {
+        Some((w, e)) => {
+            tracing::warn!(error = %e, sampler = ?w, placed = list.placed, "static samplers: one was refused, the order ends before it this run; pipelines with it or a later one are compiled at every start")
         }
+        None => tracing::info!(
+            samplers = list.placed,
+            "static samplers: made first, in a fixed order (NVIDIA)"
+        ),
     }
-    tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    let _ = MADE.set(Mutex::new(Made {
+        list,
+        _roots: roots,
+    }));
 }
 
 /// What the name of a blob takes besides its root signature: the places of
 /// its samplers. Empty without samplers and where the order does not matter.
-/// For a sampler not in [`TITLE`] the place is this run's own, and so is the
-/// name: a later run never reads the blob. Call before the root signature is
-/// made.
+/// For a sampler [`prime`] did not place the place is this run's own, and so
+/// is the name: a later run never reads the blob. Call before the root
+/// signature is made.
 pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
     let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
         return Vec::new();
     };
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    let mut name = b"sampler places".to_vec();
+    let Made {
+        list,
+        _roots: roots,
+    } = &mut *made;
+    places_in(
+        list,
+        samplers,
+        || {
+            RUN_OWN.set(true);
+            run()
+        },
+        |w| match root_with(device, w) {
+            Ok(root) => roots.push(root),
+            Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
+        },
+    )
+}
+
+/// [`places`] without the device: looks each sampler up in `list`, appends
+/// one not there and calls `unlisted` with it to make it, and gives the bytes
+/// of [`encode`]. `run` is asked only for a sampler [`prime`] did not place.
+fn places_in(
+    list: &mut List,
+    samplers: &[StaticSampler],
+    run: impl Fn() -> u128,
+    mut unlisted: impl FnMut(&Words),
+) -> Vec<u8> {
+    let mut places = Vec::with_capacity(samplers.len());
     for s in samplers {
         let w = words(s);
-        let place = made.samplers.iter().position(|m| *m == w).unwrap_or_else(|| {
+        let place = list.samplers.iter().position(|m| *m == w).unwrap_or_else(|| {
             tracing::warn!(sampler = ?w, "static samplers: one not in the list, its pipelines are compiled at every start");
-            match root_with(device, &w) {
-                Ok(root) => made._roots.push(root),
-                Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
-            }
-            made.samplers.push(w);
-            made.samplers.len() - 1
+            unlisted(&w);
+            list.samplers.push(w);
+            list.samplers.len() - 1
         });
-        name.extend((place as u32).to_le_bytes());
-        if TITLE.get(place) != Some(&w) {
-            name.extend(run().to_le_bytes());
-            RUN_OWN.set(true);
+        places.push((
+            place as u32,
+            if place >= list.placed { Some(run()) } else { None },
+        ));
+    }
+    encode(&places)
+}
+
+/// The bytes [`places`] gives: each place, followed by this run's number
+/// for one [`prime`] did not place. Nothing for no places.
+fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
+    if places.is_empty() {
+        return Vec::new();
+    }
+    let mut name = b"sampler places".to_vec();
+    for &(place, run) in places {
+        name.extend(place.to_le_bytes());
+        if let Some(run) = run {
+            name.extend(run.to_le_bytes());
         }
     }
     name
@@ -142,19 +231,18 @@ pub(crate) fn take_run_own() -> bool {
 }
 
 /// What [`places`] puts in this run's names, for the identity of the
-/// pipelines' warm manifest (`super::manifest`): nothing where the order does
-/// not matter, the places of [`TITLE`] when [`prime`] made it whole, or this
-/// run's own places when it refused one.
-pub(crate) fn identity() -> &'static [u8] {
+/// pipelines' warm manifest (`super::manifest`): "unordered" where the
+/// order does not matter, the places of [`TITLE`] when [`prime`] placed it
+/// whole, and with how many it placed when the driver refused one. A run
+/// then never reads the manifest of one that placed a different number.
+pub(crate) fn identity() -> Vec<u8> {
     let Some(made) = MADE.get() else {
-        return b"unordered";
+        return b"unordered".to_vec();
     };
-    let made = made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.samplers.starts_with(&TITLE) {
-        b"title places"
-    } else {
-        b"this run's places"
-    }
+    made.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .list
+        .identity()
 }
 
 /// A number of this run's own.
@@ -481,11 +569,11 @@ mod tests {
     fn places_are_the_lists() {
         let device = &crate::host::host().expect("a device").device;
         if crate::host::on_wine() || !nvidia(device) {
-            assert_eq!(identity(), b"unordered");
+            assert_eq!(identity(), b"unordered".to_vec());
             eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
             return;
         }
-        assert_eq!(identity(), b"title places");
+        assert_eq!(identity(), b"title places".to_vec());
         let _ = take_run_own();
         for (i, w) in TITLE.iter().enumerate() {
             let name = places(device, &[sampler(w)]);
@@ -503,6 +591,6 @@ mod tests {
         assert!(places(device, &[]).is_empty());
         assert!(!take_run_own());
         // Samplers made past the list leave the identity as it was.
-        assert_eq!(identity(), b"title places");
+        assert_eq!(identity(), b"title places".to_vec());
     }
 }

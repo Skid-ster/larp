@@ -376,8 +376,9 @@ struct Parts {
     driver: Option<u32>,
     blackwell: bool,
     /// What the static samplers' places in a name are this run
-    /// (`super::samplers::identity`): the list's, none, or this run's own.
-    samplers: &'static [u8],
+    /// (`super::samplers::identity`): the list's, as many of them as were
+    /// placed, or unordered.
+    samplers: Vec<u8>,
     /// The loaded D3D12 runtime's modules: path, size and time.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
@@ -401,7 +402,7 @@ impl Parts {
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
         part(&driver);
-        part(self.samplers);
+        part(&self.samplers);
         for module in &self.modules {
             part(module);
         }
