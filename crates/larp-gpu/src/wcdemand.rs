@@ -89,30 +89,84 @@ fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn page_span(at: usize, len: usize) -> (usize, usize) {
+    let len = len.max(1);
+    (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE))
+}
+
+/// Commits `[from, to)` via `commit` and tracks `(at, len)` in `live` only
+/// when the commit succeeds, so failed commits never underflow `committed` on
+/// free or pin adjacent boundary pages.
+fn commit_and_track(
+    live: &mut BTreeMap<usize, usize>,
+    committed: &AtomicU64,
+    peak: &AtomicU64,
+    at: usize,
+    len: usize,
+    commit: impl FnOnce(usize, usize) -> bool,
+) -> bool {
+    let len = len.max(1);
+    let (from, to) = page_span(at, len);
+    if !commit(from, to - from) {
+        return false;
+    }
+    if let Some(prev_len) = live.insert(at, len) {
+        let (prev_from, prev_to) = page_span(at, prev_len);
+        committed.fetch_sub((prev_to - prev_from) as u64, Relaxed);
+    }
+    let now = committed.fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
+    peak.fetch_max(now, Relaxed);
+    true
+}
+
+/// Untracks `at` from `live`, subtracts its page span from `committed`, and
+/// returns the `[from, to)` page range not shared by any live neighbour.
+fn untrack_and_decommit_range(
+    live: &mut BTreeMap<usize, usize>,
+    committed: &AtomicU64,
+    at: usize,
+) -> Option<(usize, usize)> {
+    let len = live.remove(&at)?;
+    let (span_from, span_to) = page_span(at, len);
+    let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
+    let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
+    let from = span_from.max(below.next_multiple_of(PAGE));
+    let to = span_to.min(above & !(PAGE - 1));
+    // What the commit counted and this does not give back stays counted
+    // with the neighbours that share it: the figure is pages, not bytes
+    // asked for, and a page two allocations share was counted by each.
+    committed.fetch_sub((span_to - span_from) as u64, Relaxed);
+    Some((from, to))
+}
+
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
 /// are committed before the caller has the address.
 pub fn allocated(allocator: usize, at: usize, len: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
-    let len = len.max(1);
-    let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let mut live = live();
-    live.insert(at, len);
-    let started = std::time::Instant::now();
-    // SAFETY: pages of the heap's reservation; committing a committed page
-    // leaves it as it is.
-    let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
-    COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-    COUNTS[COMMITS].fetch_add(1, Relaxed);
-    if done.is_null() {
+    let ok = commit_and_track(&mut live, &COUNTS[0], &COUNTS[1], at, len, |from, bytes| {
+        let started = std::time::Instant::now();
+        // SAFETY: pages of the heap's reservation; committing a committed page
+        // leaves it as it is.
+        let done = unsafe {
+            VirtualAlloc(
+                from as *const _,
+                bytes,
+                MEM_COMMIT,
+                PROTECT.load(Relaxed) as u32,
+            )
+        };
+        COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS[COMMITS].fetch_add(1, Relaxed);
+        !done.is_null()
+    });
+    if !ok {
         let error = std::io::Error::last_os_error();
         COUNTS[3].fetch_add(1, Relaxed);
         tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
-        return;
     }
-    let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
-    COUNTS[1].fetch_max(now, Relaxed);
 }
 
 /// The allocator object `allocator` is about to free the allocation at
@@ -122,17 +176,9 @@ pub fn freeing(allocator: usize, at: usize) {
         return;
     }
     let mut live = live();
-    let Some(len) = live.remove(&at) else {
+    let Some((from, to)) = untrack_and_decommit_range(&mut live, &COUNTS[0], at) else {
         return;
     };
-    let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
-    let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
-    let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
-    let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
-    // What the commit counted and this does not give back stays counted
-    // with the neighbours that share it: the figure is pages, not bytes
-    // asked for, and a page two allocations share was counted by each.
-    COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
     if from < to {
         let started = std::time::Instant::now();
         // SAFETY: whole pages of the heap's reservation that no live
