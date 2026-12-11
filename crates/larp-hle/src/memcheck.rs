@@ -8,12 +8,16 @@
 //! size the region; `larp_gpu::host` measured it). Several checks per
 //! call, every frame, cost whole frames; a kept answer costs a lookup.
 //!
-//! The safe access is [`read`] / [`read_bytes`] and [`write`] /
-//! [`write_bytes`]: the bytes move with one instruction a vectored handler
-//! watches, so a page freed, decommitted or made read-only between the
-//! check and the copy fails the call (no crash): the region is forgotten
-//! and the answer is "not readable" / "not written". If the handler could
-//! not be registered, no copy is tried at all (every call fails).
+//! Reads are safe: [`read`] / [`read_bytes`] move the bytes with one
+//! instruction a vectored handler watches, so a page freed, decommitted or
+//! made unreadable between the check and the copy fails the call (no
+//! crash): the region is forgotten and the answer is "not readable". A
+//! source that overlaps the destination buffer is refused. If the handler
+//! could not be registered, no copy is tried at all (every call fails).
+//!
+//! Writes are `unsafe`: [`write`] / [`write_bytes`] use the same watched
+//! copy, so a fault fails the call, but nothing here can tell what lives at
+//! an address, so the caller vouches for it (see their `# Safety`).
 //!
 //! [`readable`] / [`writable`] only answer what the kernel said: nothing
 //! pins the memory after the answer, so they are `unsafe` and advisory (see
@@ -32,8 +36,8 @@
 //!   (`MEM_IMAGE`, which stays while the title runs); private memory and
 //!   mapped views are asked again each time.
 //! - A watched write does not know what lives at `at`: it stops a fault,
-//!   not a write into memory the title freed and gave to something else.
-//!   The caller writes only where it knows the object is alive.
+//!   not a write into memory the title freed and gave to something else,
+//!   nor into this process's own (Rust-owned) memory.
 
 use std::sync::{LazyLock, OnceLock, RwLock};
 use std::time::Instant;
@@ -210,8 +214,9 @@ pub fn forget(at: usize) {
 }
 
 /// Copies `buf.len()` bytes at `at` into `buf` after the check; false if
-/// the memory is not readable, the copy faulted (then the region is
-/// forgotten; part of `buf` may be written) or the copy is not watched.
+/// the memory is not readable, `[at, at + len)` overlaps `buf` (the copy
+/// runs forward only), the copy faulted (then the region is forgotten; part
+/// of `buf` may be written) or the copy is not watched.
 pub fn read_bytes(at: usize, buf: &mut [u8]) -> bool {
     read_bytes_if(handler_registered(), at, buf)
 }
@@ -220,7 +225,7 @@ fn read_bytes_if(watched: bool, at: usize, buf: &mut [u8]) -> bool {
     if buf.is_empty() {
         return true;
     }
-    if !watched || !check(at, buf.len(), Use::GuardedRead) {
+    if !watched || overlap(at, buf.as_ptr() as usize, buf.len()) || !check(at, buf.len(), Use::GuardedRead) {
         return false;
     }
     if watched_copy(buf.as_mut_ptr(), at as *const u8, buf.len()) {
@@ -232,10 +237,23 @@ fn read_bytes_if(watched: bool, at: usize, buf: &mut [u8]) -> bool {
 }
 
 /// Copies `bytes` to `at` after the check; false if the memory is not
-/// writable, the copy faulted (then the region is forgotten; part of the
-/// bytes may be written) or the copy is not watched. A fault is stopped,
-/// not a write into memory freed and reused: see the module's text.
-pub fn write_bytes(at: usize, bytes: &[u8]) -> bool {
+/// writable, `[at, at + len)` overlaps `bytes`, the copy faulted (then the
+/// region is forgotten; part of the bytes may be written) or the copy is
+/// not watched.
+///
+/// # Safety
+///
+/// The check and the watched copy stop a fault, not a wrong write. The
+/// caller guarantees that `[at, at + bytes.len())`:
+/// - is memory of the title (its image, heaps or stacks), or else memory no
+///   Rust owner or reference reads or writes during the call (never a live
+///   `Vec`, `String`, static or value behind a reference: this writes under
+///   them);
+/// - holds an object that is alive for the whole call (not freed and
+///   reused since the address was read), and that the title does not write
+///   at the same time on another thread, or tolerates our write if it does;
+/// - takes `bytes` as a valid value for whatever the title stores there.
+pub unsafe fn write_bytes(at: usize, bytes: &[u8]) -> bool {
     write_bytes_if(handler_registered(), at, bytes)
 }
 
@@ -243,7 +261,7 @@ fn write_bytes_if(watched: bool, at: usize, bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
     }
-    if !watched || !check(at, bytes.len(), Use::GuardedWrite) {
+    if !watched || overlap(at, bytes.as_ptr() as usize, bytes.len()) || !check(at, bytes.len(), Use::GuardedWrite) {
         return false;
     }
     if watched_copy(at as *mut u8, bytes.as_ptr(), bytes.len()) {
@@ -252,6 +270,11 @@ fn write_bytes_if(watched: bool, at: usize, bytes: &[u8]) -> bool {
     forget(at);
     forget(at + bytes.len() - 1);
     false
+}
+
+/// Whether `[a, a + len)` and `[b, b + len)` share a byte (`len` > 0).
+fn overlap(a: usize, b: usize, len: usize) -> bool {
+    a < b.saturating_add(len) && b < a.saturating_add(len)
 }
 
 mod sealed {
@@ -288,11 +311,16 @@ pub fn read<T: Plain>(at: usize) -> Option<T> {
 
 /// Writes a [`Plain`] value at `at` through the watched copy (as
 /// [`write_bytes`]).
-pub fn write<T: Plain>(at: usize, value: T) -> bool {
+///
+/// # Safety
+///
+/// As [`write_bytes`], for `[at, at + size_of::<T>())`.
+pub unsafe fn write<T: Plain>(at: usize, value: T) -> bool {
     // SAFETY: the value's own bytes; `T: Plain` has no padding (integers,
     // floats and arrays of them), so every byte is initialized.
     let bytes = unsafe { std::slice::from_raw_parts((&raw const value).cast::<u8>(), size_of::<T>()) };
-    write_bytes(at, bytes)
+    // SAFETY: the caller's guarantee, passed on.
+    unsafe { write_bytes(at, bytes) }
 }
 
 // ---------------------------------------------------------------------------
