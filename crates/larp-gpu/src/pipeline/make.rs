@@ -2758,6 +2758,30 @@ mod tests {
     }
 
     #[test]
+    fn progress_distinguishes_cache_skips_from_new_creations() {
+        use larp_core::i18n::{display_width, text};
+        let warm = CacheCounts { loaded: 2000, skipped: 80000, new: 0 };
+        for counts in [
+            CacheCounts::default(),
+            CacheCounts { skipped: 100, ..Default::default() },
+            warm,
+            CacheCounts { loaded: 100, skipped: 1900, new: 58000 },
+        ] {
+            let panel = progress_panel(51000, 82000, counts);
+            assert_eq!(panel.rows[0].spans[0].text, text("overlay.preparing_pipelines"));
+            assert_eq!(panel.rows[0].spans[1].text, "51000 / 82000");
+            let detail = &panel.rows[1].spans[0].text;
+            assert!(detail.contains(&format!("{} {}", text("overlay.pipelines_loaded"), counts.loaded)));
+            assert!(detail.contains(&format!("{} {}", text("overlay.pipelines_skipped"), counts.skipped)));
+            assert!(detail.ends_with(&format!("{} {}", text("overlay.pipelines_new"), counts.new)));
+            assert!(display_width(detail) <= usize::from(panel.columns));
+        }
+        assert_eq!(warm.since(warm), CacheCounts::default());
+        let next = CacheCounts { new: 3, ..warm };
+        assert_eq!(next.since(warm), CacheCounts { new: 3, ..Default::default() });
+    }
+
+    #[test]
     fn parse_wait_budget_handles_opt_in_values() {
         assert_eq!(parse_wait_budget(None), None);
         assert_eq!(parse_wait_budget(Some("")), None);
