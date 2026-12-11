@@ -16379,6 +16379,28 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     }
 }
 
+#[cfg(test)]
+mod present_count_tests {
+    use super::{presented, took};
+    use windows::core::HRESULT;
+
+    #[test]
+    fn only_a_present_the_swap_chain_took_is_counted() {
+        // DXGI_STATUS_OCCLUDED and DXGI_STATUS_MODE_CHANGE_IN_PROGRESS
+        // (success codes that showed nothing) and DXGI_ERROR_DEVICE_REMOVED.
+        // The count itself is the process's, which another test may raise:
+        // it is read only where it has to have grown.
+        for refused in [HRESULT(0x087A_0001), HRESULT(0x087A_0008), HRESULT(0x887A_0005_u32 as i32)] {
+            assert!(!took(refused));
+            assert!(!presented(refused));
+        }
+        assert!(took(HRESULT(0)));
+        let before = crate::overlay::perf::presents();
+        assert!(presented(HRESULT(0)));
+        assert!(crate::overlay::perf::presents() > before);
+    }
+}
+
 /// What a list notes as its last use of a texture for every use that
 /// reads it ([`use_class`]): by shaders through a view (both shader read
 /// states), by a depth view that writes no plane (the depth read state),
