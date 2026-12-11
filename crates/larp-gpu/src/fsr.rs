@@ -527,7 +527,17 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_pre_exposure, parse_without_auto_exposure};
+    use super::{missing_slots, parse_pre_exposure, parse_without_auto_exposure, REQUIRED, RESOURCE_COUNT};
+
+    #[test]
+    fn missing_slots_report_only_absent_required_resources_in_dispatch_order() {
+        let mut slots = [0; REQUIRED.len()];
+        for mask in 0u8..128 {
+            let host: [_; RESOURCE_COUNT] = std::array::from_fn(|i| (mask & (1 << i) != 0).then_some(()));
+            let expected: Vec<_> = [0, 1, 2, 6].into_iter().filter(|&i| host[i].is_none()).collect();
+            assert_eq!(missing_slots(&host, &mut slots), expected, "presence mask {mask:#09b}");
+        }
+    }
 
     #[test]
     fn auto_exposure_override_only_disables_explicitly() {
