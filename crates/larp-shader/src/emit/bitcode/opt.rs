@@ -3831,7 +3831,7 @@ mod tests {
 
     #[test]
     fn optimise_single_pass_flags_do_not_panic() {
-        for flag in [DEAD, FOLD, FIRST, 0] {
+        for flag in [DEAD, FOLD, FIRST, HOIST, 0] {
             let mut m = build_random_module(7);
             m.optimise(flag);
             m.write();
@@ -3962,5 +3962,343 @@ mod tests {
         } else {
             println!("validator(wave-coalesce): skipped (no dxil.dll path)");
         }
+    }
+
+    struct Diamond {
+        k: Kit,
+        x: V,
+        y: V,
+        then: usize,
+        other: usize,
+    }
+
+    fn diamond() -> Diamond {
+        let mut k = kit();
+        let entry = k.b;
+        let (zero, one) = (k.m.i32(0), k.m.i32(1));
+        let x = k.m.call(entry, k.reads, vec![zero, zero]);
+        let y = k.m.call(entry, k.reads, vec![one, one]);
+        let cond = k.m.cmp(entry, pred::IULT, x, y);
+        let (then, other, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(entry, Term::CondBr(cond, then, other));
+        k.m.terminate(then, Term::Br(join));
+        k.m.terminate(other, Term::Br(join));
+        k.m.terminate(join, Term::Ret);
+        Diamond {
+            k,
+            x,
+            y,
+            then,
+            other,
+        }
+    }
+
+    fn stores(m: &Module, b: usize) -> Vec<Vec<V>> {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name == "test.writes" => {
+                    Some(args.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn home(m: &Module, v: V) -> Option<usize> {
+        let V::Inst(i) = v else { return None };
+        (0..m.blocks.len()).find(|&b| m.blocks[b].body.contains(&i))
+    }
+
+    fn written(m: &Module) -> usize {
+        m.blocks.iter().map(|b| b.body.len() + b.phis.len()).sum()
+    }
+
+    /// `b -> head (counted to 8, its own latch) -> exit`; the loop's header
+    /// and its counter.
+    fn counted(m: &mut Module, b: usize) -> (usize, V) {
+        let i32t = m.int(32);
+        let (zero, one, eight) = (m.i32(0), m.i32(1), m.i32(8));
+        let (head, exit) = (m.new_block(), m.new_block());
+        m.terminate(b, Term::Br(head));
+        let count = m.phi(head, i32t);
+        let next = m.bin(head, Bin::Add, count, one);
+        let more = m.cmp(head, pred::IULT, next, eight);
+        m.terminate(head, Term::CondBr(more, head, exit));
+        m.set_phi(count, vec![(zero, b), (next, head)]);
+        m.terminate(exit, Term::Ret);
+        (head, count)
+    }
+
+    /// [`HOIST`]: the `dx.op` functions and constants a heap handle is
+    /// made with.
+    struct Heap {
+        cb: V,
+        clamp: V,
+        heap: V,
+        ann: V,
+        op_cb: V,
+        op_umin: V,
+        op_heap: V,
+        op_ann: V,
+        props: V,
+        no: V,
+        yes: V,
+    }
+
+    fn heap_fns(m: &mut Module) -> Heap {
+        let (i32t, i1t) = (m.int(32), m.int(1));
+        let f3 = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(f3);
+        let fh = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        m.ptr(fh);
+        Heap {
+            cb: m.function("dx.op.cbufferLoadLegacy.i32", f3, Some(Attr::ReadOnly), false),
+            clamp: m.function("dx.op.binary.i32", f3, Some(Attr::ReadNone), false),
+            heap: m.function("dx.op.createHandleFromHeap", fh, Some(Attr::ReadNone), false),
+            ann: m.function("dx.op.annotateHandle", f3, Some(Attr::ReadNone), false),
+            op_cb: m.i32(59),
+            op_umin: m.i32(40),
+            op_heap: m.i32(218),
+            op_ann: m.i32(216),
+            props: m.i32(1),
+            no: m.bool(false),
+            yes: m.bool(true),
+        }
+    }
+
+    /// A uniform heap handle in `b` indexed by an entry-block `cbuffer[row]`
+    /// plus 4, clamped to 63, annotated and stored. The CBV load is already
+    /// available above the branch; only its pure index computations move.
+    fn heap_handle(m: &mut Module, h: &Heap, b: usize, row: V, writes: V) -> [V; 5] {
+        let (slot, off, limit) = (m.i32(0), m.i32(4), m.i32(63));
+        let r = m.call(0, h.cb, vec![h.op_cb, slot, row]);
+        let sum = m.bin(b, Bin::Add, r, off);
+        let idx = m.call(b, h.clamp, vec![h.op_umin, sum, limit]);
+        let handle = m.call(b, h.heap, vec![h.op_heap, idx, h.no, h.no]);
+        let ann = m.call(b, h.ann, vec![h.op_ann, handle, h.props]);
+        m.call(b, writes, vec![ann, off]);
+        [r, sum, idx, handle, ann]
+    }
+
+    #[test]
+    fn hoist_lifts_sibling_handles_to_their_dominator_and_keeps_the_rest() {
+        let Diamond {
+            k: Kit {
+                mut m,
+                b: entry,
+                writes,
+                ..
+            },
+            x,
+            y,
+            then,
+            other,
+        } = diamond();
+        let h = heap_fns(&mut m);
+        let (row0, row1, row2, off) = (m.i32(0), m.i32(1), m.i32(2), m.i32(4));
+        let slot = m.i32(0);
+
+        // The same uniform handle in both branches: one, in `entry`.
+        let [r1, sum1, idx1, h1, a1] = heap_handle(&mut m, &h, then, row0, writes);
+        let [r2, sum2, idx2, h2, a2] = heap_handle(&mut m, &h, other, row0, writes);
+        // Handles of different rows: one of each, so each stays.
+        let [r_one, .., h_one, _] = heap_handle(&mut m, &h, then, row1, writes);
+        let [r_two, .., h_two, _] = heap_handle(&mut m, &h, other, row2, writes);
+        // A non-uniform handle of the same index stays.
+        let h_nu = m.call(then, h.heap, vec![h.op_heap, idx1, h.no, h.yes]);
+        m.call(then, writes, vec![h_nu, off]);
+        // A constant buffer row at a dynamic index, and a division (it
+        // can trap on a divisor the branch excluded), stay in both.
+        let mut stays = Vec::new();
+        for b in [then, other] {
+            let dyn_row = m.call(b, h.cb, vec![h.op_cb, slot, x]);
+            let h_dyn = m.call(b, h.heap, vec![h.op_heap, dyn_row, h.no, h.no]);
+            m.call(b, writes, vec![h_dyn, off]);
+            let q = m.bin(b, Bin::UDiv, x, y);
+            let h_div = m.call(b, h.heap, vec![h.op_heap, q, h.no, h.no]);
+            m.call(b, writes, vec![h_div, off]);
+            stays.extend([(dyn_row, b), (h_dyn, b), (q, b), (h_div, b)]);
+        }
+
+        let before = written(&m);
+        m.optimise(HOIST | REUSE | DEAD);
+        let shared = stores(&m, then)[0][0];
+        assert_eq!(shared, stores(&m, other)[0][0], "both branches store one handle");
+        assert!(shared == a1 || shared == a2);
+        for v in [r1, sum1, idx1, h1, a1, r2, sum2, idx2, h2, a2] {
+            assert!(home(&m, v).is_none_or(|b| b == entry), "{v:?} must leave the branch");
+        }
+        assert_eq!(home(&m, shared), Some(entry));
+        assert_eq!(home(&m, r_one), Some(entry));
+        assert_eq!(home(&m, h_one), Some(then));
+        assert_eq!(home(&m, r_two), Some(entry));
+        assert_eq!(home(&m, h_two), Some(other));
+        assert_eq!(home(&m, h_nu), Some(then));
+        for (v, b) in stays {
+            assert_eq!(home(&m, v), Some(b), "{v:?} must stay in its branch");
+        }
+        // The second copy of the row read, sum, clamp, handle, annotation.
+        assert_eq!(written(&m), before - 5);
+        m.write();
+    }
+
+    #[test]
+    fn hoist_lifts_loop_invariant_handles_and_keeps_varying_ones() {
+        let mut k = kit();
+        let (head, count) = counted(&mut k.m, k.b);
+        let h = heap_fns(&mut k.m);
+        let (row, off) = (k.m.i32(4), k.m.i32(4));
+        // Made from a constant buffer row alone: out of the loop.
+        let chain = heap_handle(&mut k.m, &h, head, row, k.writes);
+        // Indexed by the loop's counter: stays.
+        let h_count = k.m.call(head, h.heap, vec![h.op_heap, count, h.no, h.no]);
+        k.m.call(head, k.writes, vec![h_count, off]);
+        // Indexed by a buffer read after a store in the loop: stays (the
+        // read is not moved over the store, nor out of the loop).
+        k.m.call(head, k.writes, vec![off, off]);
+        let read = k.m.call(head, k.reads, vec![off, off]);
+        let h_read = k.m.call(head, h.heap, vec![h.op_heap, read, h.no, h.no]);
+        k.m.call(head, k.writes, vec![h_read, off]);
+        // A shift by an amount not known to be below the width: stays.
+        let shifted = k.m.bin(head, Bin::Shl, chain[1], count);
+        let h_shift = k.m.call(head, h.heap, vec![h.op_heap, shifted, h.no, h.no]);
+        k.m.call(head, k.writes, vec![h_shift, off]);
+
+        k.m.optimise(HOIST);
+        for v in chain {
+            assert_eq!(home(&k.m, v), Some(k.b), "{v:?} must leave the loop");
+        }
+        for v in [h_count, read, h_read, shifted, h_shift] {
+            assert_eq!(home(&k.m, v), Some(head), "{v:?} must stay in the loop");
+        }
+        k.m.write();
+    }
+
+    #[test]
+    fn hoist_keeps_handles_whose_index_a_branch_makes() {
+        let Diamond {
+            k: Kit {
+                mut m, reads, writes, ..
+            },
+            x,
+            y,
+            then,
+            other,
+        } = diamond();
+        let h = heap_fns(&mut m);
+        let (row, off) = (m.i32(3), m.i32(4));
+        // One copy below one branch: no loop to leave, no copy to share.
+        let single = heap_handle(&mut m, &h, then, row, writes);
+        let mut stays = Vec::new();
+        for b in [then, other] {
+            // A buffer read after a store in each branch: alike, but two
+            // values, each made below its branch.
+            m.call(b, writes, vec![off, off]);
+            let read = m.call(b, reads, vec![off, off]);
+            let h_read = m.call(b, h.heap, vec![h.op_heap, read, h.no, h.no]);
+            m.call(b, writes, vec![h_read, off]);
+            // A select (a guarded register write) in each branch.
+            let c = m.cmp(b, pred::IULT, x, y);
+            let sel = m.select(b, c, x, y);
+            let h_sel = m.call(b, h.heap, vec![h.op_heap, sel, h.no, h.no]);
+            m.call(b, writes, vec![h_sel, off]);
+            stays.extend([(read, b), (h_read, b), (sel, b), (h_sel, b)]);
+        }
+
+        m.optimise(HOIST | REUSE | DEAD);
+        assert_eq!(home(&m, single[0]), Some(0));
+        for v in single.into_iter().skip(1) {
+            assert_eq!(home(&m, v), Some(then), "{v:?} must stay in its branch");
+        }
+        for (v, b) in stays {
+            assert_eq!(home(&m, v), Some(b), "{v:?} must stay in its branch");
+        }
+        m.write();
+    }
+
+    #[test]
+    fn hoist_keeps_cbv_load_below_a_loop_entry_guard() {
+        let Kit { mut m, b: entry, reads, writes } = kit();
+        let h = heap_fns(&mut m);
+        let zero = m.i32(0);
+        let x = m.call(entry, reads, vec![zero, zero]);
+        let cbv = m.call(entry, h.heap, vec![h.op_heap, x, h.no, h.no]);
+        let (header, body, exit) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(entry, Term::Br(header));
+        let condition = m.cmp(header, pred::IULT, x, zero);
+        m.terminate(header, Term::CondBr(condition, body, exit));
+        let row = m.call(body, h.cb, vec![h.op_cb, cbv, zero]);
+        let derived = m.call(body, h.heap, vec![h.op_heap, row, h.no, h.no]);
+        m.call(body, writes, vec![derived, zero]);
+        m.terminate(body, Term::Br(header));
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+        assert_eq!(home(&m, row), Some(body), "CBV access must remain below its entry guard");
+        assert_eq!(home(&m, derived), Some(body));
+        m.write();
+    }
+
+    #[test]
+    fn hoist_bounds_shared_index_signatures_across_handles() {
+        let Diamond { k: Kit { mut m, .. }, x, then, .. } = diamond();
+        let h = heap_fns(&mut m);
+        let mut index = x;
+        let mut handles = Vec::new();
+        for _ in 0..48 {
+            index = m.bin(then, Bin::Add, index, index);
+            let V::Inst(handle) = m.call(then, h.heap, vec![h.op_heap, index, h.no, h.no]) else {
+                panic!("expected a handle instruction");
+            };
+            handles.push(handle);
+        }
+        let mut memo = vec![None; m.insts.len()];
+        let mut skipped = 0;
+        for handle in handles {
+            if let Some(sig) = m.inst_handle_sig(handle, 16, &mut memo) {
+                assert!(sig.nodes() <= 256, "shared index expanded beyond the signature budget");
+            } else {
+                skipped += 1;
+            }
+        }
+        assert!(skipped > 0, "oversized index signatures must be skipped");
+    }
+
+    #[test]
+    fn hoist_is_bit_128_and_127_runs_every_other_pass() {
+        assert_eq!(HOIST, 128);
+        assert_eq!((DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED) & HOIST, 0);
+        assert_eq!(MODULE & HOIST, HOIST);
+        assert_eq!(ALL, 255);
+        assert_eq!(crate::emit::parse_shader_opt(None), ALL & !HOIST);
+        assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), ALL & !HOIST);
+        assert_eq!(crate::emit::parse_shader_opt(Some("127")), ALL & !HOIST);
+        assert_eq!(crate::emit::parse_shader_opt(Some("0x80")), HOIST);
+
+        // The module `Shader::finish` optimises, by `LARP_SHADER_OPT`.
+        let build = || {
+            let mut k = kit();
+            let (head, _) = counted(&mut k.m, k.b);
+            let h = heap_fns(&mut k.m);
+            let row = k.m.i32(4);
+            let chain = heap_handle(&mut k.m, &h, head, row, k.writes);
+            (k, head, chain)
+        };
+        let (mut k, head, chain) = build();
+        k.m.optimise(crate::emit::parse_shader_opt(Some("127")) & MODULE);
+        assert_eq!(home(&k.m, chain[0]), Some(k.b));
+        for v in chain.into_iter().skip(1) {
+            assert_eq!(home(&k.m, v), Some(head), "{v:?} must stay with 127");
+        }
+        let without = k.m.write();
+
+        let (mut k, _, chain) = build();
+        k.m.optimise(crate::emit::parse_shader_opt(Some("255")) & MODULE);
+        for v in chain {
+            assert_eq!(home(&k.m, v), Some(k.b), "{v:?} must leave the loop when explicitly enabled");
+        }
+        assert_ne!(k.m.write(), without);
     }
 }
