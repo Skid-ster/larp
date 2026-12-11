@@ -235,10 +235,242 @@ mod tests {
         }
     }
 
+    /// TITLE's places as released: blobs on players' disks are named by
+    /// these places.
+    ///
+    /// Append only, like TITLE: a sampler appended to TITLE is appended here
+    /// too. NEVER reorder, change or remove an entry of this copy or of
+    /// TITLE to make [`the_released_places_are_kept`] pass. If a released
+    /// place moves, every blob already on players' disks is read with its
+    /// samplers in the wrong places: on native Windows NVIDIA the driver
+    /// takes the blob anyway and the pipeline samples through other
+    /// samplers, with no error (blocky shadows, dark skin). Moving a place
+    /// needs a maintainer's decision and a Cache FULL release.
+    const RELEASED: [Words; 27] = [
+        [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x14, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x95, 0x4, 0x4, 0x3, 0x0, 0x1, 0x4, 0x2, 0x0, 0x41400000],
+        [0x15, 0x4, 0x4, 0x3, 0x0, 0x1, 0x1, 0x2, 0x0, 0x41400000],
+        [0x15, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x0, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x95, 0x3, 0x3, 0x3, 0x0, 0x1, 0x4, 0x0, 0x0, 0x41400000],
+        [0x14, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x55, 0x1, 0x1, 0x1, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
+        [0x0, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x15, 0x3, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x14, 0x1, 0x1, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x55, 0x4, 0x4, 0x4, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
+        [0x14, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x55, 0x3, 0x3, 0x3, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
+        [0x55, 0x3, 0x3, 0x3, 0x0, 0x8, 0x1, 0x0, 0x0, 0x41400000],
+        [
+            0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x2, 0x1, 0x0, 0x0, 0x41400000,
+        ],
+        [0x15, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x2, 0x0, 0x41400000],
+        [
+            0x15, 0x1, 0x1, 0x1, 0xbf000000, 0x1, 0x1, 0x0, 0x0, 0x41400000,
+        ],
+        [0x15, 0x3, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x15, 0x2, 0x2, 0x2, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    ];
+
+    const _: () = assert!(
+        TITLE.len() == RELEASED.len(),
+        "TITLE and RELEASED differ in length: append a new sampler to both"
+    );
+
+    /// Moving a place would make every blob named by it sample through
+    /// another sampler: only appending keeps them right.
+    #[test]
+    fn the_released_places_are_kept() {
+        assert_eq!(
+            TITLE, RELEASED,
+            "a released static sampler place moved. NEVER reorder, change or remove an entry of \
+             RELEASED or TITLE: append new samplers at the end of both. A moved place \
+             makes every blob on players' disks sample through the wrong samplers on native \
+             Windows NVIDIA, with no error (blocky shadows, dark skin); it needs a maintainer's \
+             decision and a Cache FULL release"
+        );
+    }
+
     #[test]
     fn the_titles_samplers_are_distinct() {
         let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
         assert_eq!(distinct.len(), TITLE.len());
+    }
+
+    const RUN: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+
+    /// The bytes [`places_in`] gives for one sampler at `place`, with this
+    /// run's number when `own`.
+    fn one(place: usize, own: bool) -> Vec<u8> {
+        encode(&[(place as u32, own.then_some(RUN))])
+    }
+
+    /// The driver refused TITLE's sampler `refused` in [`prime`]: the ones
+    /// before it keep their places, so their blobs are shared with every run;
+    /// it and the ones after it, met later in TITLE's order, are made once
+    /// each and get this run's number, even where each is appended at its
+    /// index in TITLE.
+    fn check_refused_at(refused: usize) {
+        use std::cell::Cell;
+        let made_now = Cell::new(0);
+        let mut list = List::primed(refused);
+        assert_eq!(list.samplers, TITLE[..refused]);
+        for (i, w) in TITLE[..refused].iter().enumerate() {
+            let name = places_in(
+                &mut list,
+                &[sampler(w)],
+                || unreachable!("placed {i}"),
+                |_| unreachable!(),
+            );
+            assert_eq!(name, one(i, false), "placed {i} of {refused}");
+        }
+        for (i, w) in TITLE.iter().enumerate().skip(refused) {
+            let name = places_in(
+                &mut list,
+                &[sampler(w)],
+                || RUN,
+                |m| {
+                    assert_eq!(m, w, "made the one met");
+                    made_now.set(made_now.get() + 1);
+                },
+            );
+            assert_eq!(name, one(i, true), "met {i} after a refusal at {refused}");
+            let again = places_in(&mut list, &[sampler(w)], || RUN, |_| unreachable!());
+            assert_eq!(again, name, "met {i} again after a refusal at {refused}");
+        }
+        assert_eq!(made_now.get(), TITLE.len() - refused);
+        assert_eq!(list.samplers, TITLE);
+    }
+
+    /// [`List::prime`] gives the driver TITLE in order, stops at the first
+    /// refusal, and keeps exactly the samplers placed before it.
+    #[test]
+    fn priming_stops_at_the_first_refusal() {
+        for refused in 0..=TITLE.len() {
+            let mut asked = Vec::new();
+            let (list, refusal) = List::prime(|w| {
+                asked.push(*w);
+                if asked.len() == refused + 1 {
+                    Err("refused")
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(list.placed, refused, "refused at {refused}");
+            assert_eq!(list.samplers, TITLE[..refused]);
+            assert_eq!(
+                asked,
+                TITLE[..(refused + 1).min(TITLE.len())],
+                "asked after a refusal"
+            );
+            assert_eq!(refusal, TITLE.get(refused).map(|w| (w, "refused")));
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_the_next_to_last_keeps_the_places_before_it() {
+        check_refused_at(TITLE.len() - 2);
+    }
+
+    #[test]
+    fn a_refusal_of_the_last_keeps_the_places_before_it() {
+        check_refused_at(TITLE.len() - 1);
+    }
+
+    #[test]
+    fn a_refusal_anywhere_keeps_the_places_before_it() {
+        for refused in 0..TITLE.len() {
+            check_refused_at(refused);
+        }
+    }
+
+    /// The refused sampler met later is appended at its own index in TITLE,
+    /// yet its place there is this run's: the driver may have given the
+    /// refused one a place, so a blob named by it would not be every run's.
+    #[test]
+    fn a_refused_sampler_met_at_its_title_index_is_this_runs() {
+        let at = TITLE.len() - 2;
+        let mut list = List::primed(at);
+        let name = places_in(&mut list, &[sampler(&TITLE[at])], || RUN, |_| {});
+        assert_eq!(list.samplers.len(), at + 1);
+        assert_eq!(name, one(at, true));
+        let both = places_in(
+            &mut list,
+            &[sampler(&TITLE[at - 1]), sampler(&TITLE[at])],
+            || RUN,
+            |_| unreachable!(),
+        );
+        assert_eq!(
+            both,
+            encode(&[(at as u32 - 1, None), (at as u32, Some(RUN))])
+        );
+    }
+
+    /// Met out of order after a refusal, the later samplers land at places
+    /// that may be another one's index in TITLE, or after a sampler not in
+    /// TITLE; every one of them is this run's.
+    #[test]
+    fn samplers_met_out_of_order_after_a_refusal_are_this_runs() {
+        let at = TITLE.len() - 2;
+        let mut other = TITLE[0];
+        other[4] = 0.25f32.to_bits();
+        let mut list = List::primed(at);
+        let met = [other, TITLE[at + 1], TITLE[at]];
+        for (i, w) in met.iter().enumerate() {
+            let name = places_in(&mut list, &[sampler(w)], || RUN, |_| {});
+            assert_eq!(name, one(at + i, true), "met {i}th");
+        }
+        assert_eq!(list.samplers[at..], met);
+        let mut whole = List::primed(TITLE.len());
+        let name = places_in(
+            &mut whole,
+            &[sampler(&TITLE[at])],
+            || RUN,
+            |_| unreachable!(),
+        );
+        assert_eq!(name, one(at, false), "a whole list shares it");
+    }
+
+    /// The manifest's identity is the same for every run that placed as many
+    /// of TITLE, so a driver that refuses the same one at every start still
+    /// keeps a warm manifest; it differs between a whole list and each part,
+    /// so neither reads the other's; and samplers met later leave it as it
+    /// was.
+    #[test]
+    fn the_identity_tells_a_whole_list_from_each_part() {
+        let whole = List::primed(TITLE.len());
+        assert_eq!(whole.identity(), b"title places");
+        let mut seen = std::collections::HashSet::from([whole.identity()]);
+        for placed in 0..TITLE.len() {
+            let mut list = List::primed(placed);
+            let identity = list.identity();
+            assert_eq!(
+                identity,
+                [b"title places".as_slice(), &(placed as u32).to_le_bytes()].concat(),
+                "every run that placed {placed}"
+            );
+            assert!(
+                seen.insert(identity.clone()),
+                "placed {placed} reads another list's manifest"
+            );
+            for w in &TITLE[placed..] {
+                places_in(&mut list, &[sampler(w)], || RUN, |_| {});
+            }
+            assert_eq!(list.samplers, TITLE);
+            assert_eq!(
+                list.identity(),
+                identity,
+                "placed {placed}, then met the rest"
+            );
+        }
     }
 
     /// Needs an NVIDIA card on native Windows, where [`prime`] makes the
