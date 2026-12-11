@@ -328,9 +328,18 @@ impl Drop for Drs {
     }
 }
 
+fn heap_mib(bytes: u32) -> u32 {
+    (((bytes as u64) + (1 << 19)) >> 20) as u32
+}
+
 fn describe(value: Option<u32>) -> String {
     match value {
-        Some(bytes) => format!("{} MiB (0x{bytes:08X})", bytes >> 20),
+        Some(bytes) if bytes % (1 << 20) == 0 => format!("{} MiB (0x{bytes:08X})", bytes >> 20),
+        Some(bytes) => {
+            let mib = bytes as f64 / (1u64 << 20) as f64;
+            let text = format!("{mib:.2}").trim_end_matches('0').trim_end_matches('.').to_owned();
+            format!("{text} MiB (0x{bytes:08X})")
+        }
         None => "not set (the driver's 512 MiB)".to_owned(),
     }
 }
@@ -360,7 +369,7 @@ pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
         Some((handle, _)) => drs.heap(handle).ok()?,
         None => None,
     };
-    Some(bytes.map(|b| b >> 20))
+    Some(bytes.map(heap_mib))
 }
 
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
