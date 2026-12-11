@@ -1238,12 +1238,14 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
 /// From 4× up (three or more pictures waiting), shifting every pending
 /// deadline can consume the entire gap before the next render. Fit them
 /// between the first generated frame and the original title-frame deadline
-/// instead. 2× and 3× keep the uniform shift.
+/// instead. The title frame never moves later: when the first generated frame
+/// is ready only after its deadline, the generated ones are clamped to it and
+/// `take_due` skips them. 2× and 3× keep the uniform shift.
 fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration) {
     let n = waiting.len() as u32;
     if n >= 3 {
-        let first = start + shift;
         let last = waiting.back().unwrap().0;
+        let first = (start + shift).min(last);
         let span = last.saturating_duration_since(first);
         for (i, (at, _)) in waiting.iter_mut().enumerate() {
             *at = first + span * (i as u32 + 1) / n;
