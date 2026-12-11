@@ -2629,6 +2629,17 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
+/// Safety fallback deadline for midframe-paced `Kept(N)` once `Gen(N)` completes
+/// on the GPU at `since + took` (`took >= step / 2`).
+///
+/// While GPU-bound, `graphics_submitted()` normally injects `Kept(N)` earlier at
+/// the 50% command-list mark of frame N+1. If the CPU stalls before reaching that
+/// mark, holding `Kept(N)` past `Gen_completed + step` (`since + took + step`)
+/// cannot improve pacing and only leaves the GPU idle until the stall clears.
+fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> Instant {
+    since + took + step
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -2670,8 +2681,9 @@ fn pacer() {
                     } else {
                         // Deep GPU queue (GPU-bound): keep midframe injection armed so
                         // `graphics_submitted` inserts `Kept` at the 50% GPU-work mark;
-                        // push timer deadline out as a pause/stall safety net only.
-                        let safety = since + p.interval.mul_f32(1.5);
+                        // bound the fallback timer to `Gen_completed + step` so a CPU
+                        // hitch before the 50% mark never leaves the GPU sitting idle.
+                        let safety = midframe_safety_deadline(since, took, step);
                         for (at, _) in p.waiting.iter_mut() {
                             *at = safety;
                         }
