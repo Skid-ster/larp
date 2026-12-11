@@ -276,7 +276,7 @@ def summarize(rows):
 
     changes = [r["interval_change_p95_ms"] for r in rows if r.get("interval_change_p95_ms") is not None]
     metrics = {k: average(k) for k in (*HOST, *CARD, *CPATH, *TEXSEND)}
-    measured = [r for r in rows if r.get("present_us") is not None]
+    measured = [r for r in rows if r.get("present_us", 0) > 0]
     present_us = sum(r["present_us"] for r in measured)
     present_frames = sum(r["frames"] for r in measured)
     return dict(
