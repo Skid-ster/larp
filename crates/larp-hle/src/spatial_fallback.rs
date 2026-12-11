@@ -6,12 +6,11 @@
 //! the title's initializer returns 0, leaving `manager+0x52C == 0` and running
 //! completely silent.
 //!
-//! Fast path: calls the original initializer untouched and returns immediately
-//! on non-zero return (zero overhead and zero behavior change on working
-//! setups).
+//! A successful default initialization clears any previous warning streak and
+//! logs the success without probing the endpoint.
 //!
 //! Failure path (`ret == 0`):
-//! 1. Probes the failed `IMMDevice` to emit one structured `tracing::warn!`
+//! 1. Probes the failed `IMMDevice` and reports changes or periodic counts,
 //!    naming the failing read-only COM step and `HRESULT` when
 //!    `Activate(ISpatialAudioClient)`, `GetSupportedAudioObjectFormatEnumerator`,
 //!    `GetCount`, `GetFormat(0)`, or `IsAudioObjectFormatSupported` fails, or
@@ -188,6 +187,8 @@ unsafe extern "system" fn hook_spatial_init(
     // Fast path (99% of users): run the title's initializer untouched.
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
+    #[cfg(windows)]
+    let ret = win_probe::DEFAULT_WARNINGS.finish_init(ret);
     if ret & 0xFF != 0 {
         return ret;
     }
@@ -199,7 +200,7 @@ unsafe extern "system" fn hook_spatial_init(
             // SAFETY: inside the title's audio init call with valid arguments.
             unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
         })) {
-            Ok(recovered) => recovered,
+            Ok(recovered) => win_probe::DEFAULT_WARNINGS.finish_init(recovered),
             Err(_) => {
                 tracing::warn!("audio: panic during spatial audio fallback recovery");
                 0
@@ -260,7 +261,9 @@ impl SpatialStep {
 mod win_probe {
     use std::ffi::c_void;
     use std::mem::ManuallyDrop;
+    use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
@@ -289,7 +292,7 @@ mod win_probe {
         pid: 0,
     };
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct MixFormatInfo {
         channels: u16,
         sample_rate: u32,
@@ -297,12 +300,63 @@ mod win_probe {
         format_tag: u16,
     }
 
+    #[derive(Clone, PartialEq, Eq)]
     struct DeviceProbe {
         id: Option<String>,
         friendly_name: Option<String>,
         form_factor: Option<u32>,
         mix_format: Option<MixFormatInfo>,
         spatial: SpatialStep,
+    }
+
+    struct LastWarning {
+        probe: DeviceProbe,
+        emitted_at: Instant,
+        pending: u32,
+    }
+
+    #[derive(Default)]
+    pub(super) struct FailureWarnings(OnceLock<Mutex<Option<LastWarning>>>);
+
+    pub(super) static DEFAULT_WARNINGS: FailureWarnings = FailureWarnings(OnceLock::new());
+
+    impl FailureWarnings {
+        fn count(&self, probe: &DeviceProbe, now: Instant) -> Option<u32> {
+            let state = self.0.get_or_init(Mutex::default);
+            let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(last) = state.as_mut()
+                && last.probe == *probe
+            {
+                last.pending = last.pending.saturating_add(1);
+                if now.saturating_duration_since(last.emitted_at) < Duration::from_secs(30) {
+                    return None;
+                }
+                last.emitted_at = now;
+                return Some(std::mem::take(&mut last.pending));
+            }
+            *state = Some(LastWarning {
+                probe: probe.clone(),
+                emitted_at: now,
+                pending: 0,
+            });
+            Some(1)
+        }
+
+        pub(super) fn finish_init(&self, result: u32) -> u32 {
+            if result & 0xFF != 0
+                && let Some(state) = self.0.get()
+            {
+                state.lock().unwrap_or_else(|err| err.into_inner()).take();
+            }
+            result
+        }
+    }
+
+    fn warn_default_failure(probe: &DeviceProbe) {
+        let Some(attempts) = DEFAULT_WARNINGS.count(probe, Instant::now()) else {
+            return;
+        };
+        warn_default_failure(&probe);
     }
 
     /// Probes an `IMMDevice` for diagnostics and spatial capability.
