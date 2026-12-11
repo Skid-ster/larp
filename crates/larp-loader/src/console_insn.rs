@@ -1199,7 +1199,7 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 mod patch_wait_tests {
     use super::{
         MONITORX, MONITORX_PATCHED, MWAITX, MWAITX_PATCHED, Op, SITES, Sites, Span, Splice,
-        classify, span, splice, wait_patch,
+        classify, retry_undecoded, span, splice, wait_patch,
     };
 
     /// A span's bytes as the value [`splice`] takes.
@@ -1353,6 +1353,17 @@ mod patch_wait_tests {
         assert_eq!(sites.find(0x1000 + SITES as u64 - 1), Some(false));
         assert_eq!(sites.find(0x9000), None);
     }
+    #[test]
+    fn undecoded_bytes_retry_when_their_patch_finished_after_the_read() {
+        // Mid-patch, or patched since the bytes were read: run it again.
+        assert!(retry_undecoded(true, true, None));
+        assert!(retry_undecoded(true, false, Some(true)));
+        // Refused, never tried, or patching off: an undecodable instruction.
+        assert!(!retry_undecoded(true, false, Some(false)));
+        assert!(!retry_undecoded(true, false, None));
+        assert!(!retry_undecoded(false, true, Some(true)));
+    }
+
 }
 
 #[cfg(test)]
