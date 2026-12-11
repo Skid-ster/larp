@@ -311,6 +311,27 @@ pub fn run(
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn native_ultrawide_modes_are_explicit_startup_choices() {
+    use larp_game::settings::{SETTINGS, When, size_of};
+
+    let setting = SETTINGS.iter().find(|s| s.env == Some("LARP_RESOLUTION")).unwrap();
+    assert!(matches!(setting.when, When::Start(_)));
+    for (label, size) in [
+        ("3840x1200", (3840, 1200)),
+        ("3440x1440", (3440, 1440)),
+        ("5120x1440", (5120, 1440)),
+    ] {
+        let choice = setting.choices.iter().find(|c| c.text == label);
+        assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
+        assert!(uses_native_ultrawide(size), "{label}");
+    }
+    assert!(!uses_native_ultrawide((3840, 2160)));
+    assert!(!uses_native_ultrawide((2560, 800)));
+    assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
+}
+
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
 /// else `pipeline_cache_dir` of the title's settings file (read here, before
 /// the title starts), else the cache's `pipelines`. A folder asked for that

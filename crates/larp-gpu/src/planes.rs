@@ -477,6 +477,11 @@ mod tests {
     }
 
     #[test]
+    fn aspect_viewport_fills_a_native_32_10_window() {
+        assert!(aspect_viewport_for([3840, 1200], [3840, 1200]).is_none());
+    }
+
+    #[test]
     fn interface_u_scale_maps_the_plane_over_wider_and_taller_outputs() {
         // 32:9 and 21:9 native outputs: the 16:9 plane is the middle part.
         assert_eq!(interface_u_scale([5120, 1440], [3840, 2160]), 2.0);
