@@ -1,6 +1,6 @@
 //! One validator of title memory: whether `[at, at + len)` may be read
 //! or written now, with a short-lived cache of what `VirtualQuery` said,
-//! and a copy that survives a page taken away under it.
+//! and a copy (both ways) that survives a page taken away under it.
 //!
 //! Why: a hook that follows the title's pointers must not fault on one the
 //! title just freed, and a `VirtualQuery` per pointer is slow in the
@@ -8,34 +8,39 @@
 //! size the region; `larp_gpu::host` measured it). Several checks per
 //! call, every frame, cost whole frames; a kept answer costs a lookup.
 //!
+//! The safe access is [`read`] / [`read_bytes`] and [`write`] /
+//! [`write_bytes`]: the bytes move with one instruction a vectored handler
+//! watches, so a page freed, decommitted or made read-only between the
+//! check and the copy fails the call (no crash): the region is forgotten
+//! and the answer is "not readable" / "not written". If the handler could
+//! not be registered, no copy is tried at all (every call fails).
+//!
+//! [`readable`] / [`writable`] only answer what the kernel said: nothing
+//! pins the memory after the answer, so they are `unsafe` and advisory (see
+//! their `# Safety`).
+//!
 //! What is kept, and what is guaranteed:
 //! - A region is what `VirtualQuery` answered: `[BaseAddress, BaseAddress +
-//!   RegionSize)`, its protection and its type. Only committed regions
-//!   are kept, for [`TTL_MS`] (200 ms), at most [`MOST_REGIONS`], shared
-//!   by every thread.
-//! - Nothing is read outside a committed, readable region, and never a
-//!   guard page (`PAGE_GUARD` or `PAGE_NOACCESS` refuse).
-//! - [`readable`] (the caller then reads the bytes itself) takes a kept
-//!   region only if it is not a mapped view (`MEM_MAPPED`): views are
-//!   mapped and taken away by the runtime as the title streams, private
-//!   memory and the image stay. A view is asked again each time.
-//! - [`read`] (of [`Plain`] values only: every bit pattern valid) /
-//!   [`read_bytes`] take any kept region, mapped views too, and
-//!   copy the bytes with one instruction a vectored handler watches: if the
-//!   page went away since it was asked, the copy fails (no crash), the
-//!   region is forgotten and the answer is "not readable".
-//! - [`writable`] takes a kept region only if it is private memory
-//!   (`MEM_PRIVATE`: the title's heaps and stacks, whose protection only
-//!   the title sets, and it never changes one). The layer makes views
-//!   read-only to see the title's writes (`larp_gpu::watch`), so a view is
-//!   asked again before every write.
+//!   RegionSize)`, its protection and its type. Only committed, readable
+//!   regions are kept, for [`TTL_MS`] (200 ms), at most [`MOST_REGIONS`],
+//!   shared by every thread.
+//! - Nothing is touched outside a committed region of the right protection,
+//!   and never a guard page (`PAGE_GUARD` or `PAGE_NOACCESS` refuse).
+//! - The watched copies take any kept region: a stale one only makes the
+//!   copy fault, which fails the call and forgets the region.
+//! - [`readable`] / [`writable`] take a kept region only if it is the image
+//!   (`MEM_IMAGE`, which stays while the title runs); private memory and
+//!   mapped views are asked again each time.
+//! - A watched write does not know what lives at `at`: it stops a fault,
+//!   not a write into memory the title freed and gave to something else.
+//!   The caller writes only where it knows the object is alive.
 
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, OnceLock, RwLock};
 use std::time::Instant;
 
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
 };
 
 /// How long a region stays kept, in ms.
@@ -71,12 +76,14 @@ fn now_us() -> u64 {
 /// What the bytes are checked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Use {
-    /// The caller reads them itself: a kept view is not enough.
+    /// [`readable`]: the caller reads them itself; only a kept image region.
     Raw,
-    /// [`read`]: the copy itself survives a page gone.
-    Guarded,
-    /// The caller writes them: only kept private memory.
+    /// [`writable`]: the caller writes them itself; only a kept image region.
     Write,
+    /// [`read_bytes`]: the watched copy reads them; any kept region.
+    GuardedRead,
+    /// [`write_bytes`]: the watched copy writes them; any kept region.
+    GuardedWrite,
 }
 
 fn protect_reads(protect: u32) -> bool {
@@ -90,16 +97,15 @@ fn protect_writes(protect: u32) -> bool {
 /// Whether a kept region may answer for `use_`.
 fn may_answer(r: &Region, use_: Use) -> bool {
     match use_ {
-        Use::Guarded => true,
-        Use::Raw => r.kind != MEM_MAPPED,
-        Use::Write => r.kind == MEM_PRIVATE,
+        Use::GuardedRead | Use::GuardedWrite => true,
+        Use::Raw | Use::Write => r.kind == MEM_IMAGE,
     }
 }
 
 fn answers(r: &Region, use_: Use) -> bool {
     match use_ {
-        Use::Write => protect_writes(r.protect),
-        Use::Raw | Use::Guarded => protect_reads(r.protect),
+        Use::Write | Use::GuardedWrite => protect_writes(r.protect),
+        Use::Raw | Use::GuardedRead => protect_reads(r.protect),
     }
 }
 
@@ -148,7 +154,9 @@ fn query(at: usize, now: u64, ttl: u64) -> Option<Region> {
 
 fn check(at: usize, len: usize, use_: Use) -> bool {
     let len = len.max(1);
-    let Some(end) = at.checked_add(len) else { return false };
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
     if at < LOWEST || end > HIGHEST {
         return false;
     }
@@ -165,17 +173,33 @@ fn check(at: usize, len: usize, use_: Use) -> bool {
     }
 }
 
-/// `[at, at + len)` is committed, readable memory, no guard page: the
-/// caller may read it at once. A kept answer is taken only for memory that
-/// is not a mapped view (see the module's text).
-pub fn readable(at: usize, len: usize) -> bool {
+/// `[at, at + len)` is committed, readable memory, no guard page, as the
+/// kernel answered (a kept answer only for the image). Advisory: prefer
+/// [`read`] / [`read_bytes`].
+///
+/// # Safety
+///
+/// `true` does not keep the memory there: the title can free, decommit or
+/// protect it on another thread right after the answer. A caller that then
+/// reads it raw (or hands it to the title's own code) must know by other
+/// means that it stays readable until that read ends: the title's image,
+/// or memory the title cannot release while the hook runs (owned by the
+/// call being hooked, or by this thread).
+pub unsafe fn readable(at: usize, len: usize) -> bool {
     check(at, len, Use::Raw)
 }
 
 /// `[at, at + len)` is committed memory this process may write (read-write
-/// or execute-read-write), no guard page. A kept answer is taken only for
-/// private memory.
-pub fn writable(at: usize, len: usize) -> bool {
+/// or execute-read-write), no guard page, as the kernel answered (a kept
+/// answer only for the image). Advisory: prefer [`write`] /
+/// [`write_bytes`].
+///
+/// # Safety
+///
+/// As [`readable`]: `true` does not keep the memory there or writable; a
+/// caller that then writes it raw must know by other means that it stays
+/// so (and alive) until that write ends.
+pub unsafe fn writable(at: usize, len: usize) -> bool {
     check(at, len, Use::Write)
 }
 
@@ -186,20 +210,47 @@ pub fn forget(at: usize) {
 }
 
 /// Copies `buf.len()` bytes at `at` into `buf` after the check; false if
-/// the memory is not readable or the copy faulted (then the region is
-/// forgotten; part of `buf` may be written).
+/// the memory is not readable, the copy faulted (then the region is
+/// forgotten; part of `buf` may be written) or the copy is not watched.
 pub fn read_bytes(at: usize, buf: &mut [u8]) -> bool {
+    read_bytes_if(handler_registered(), at, buf)
+}
+
+fn read_bytes_if(watched: bool, at: usize, buf: &mut [u8]) -> bool {
     if buf.is_empty() {
         return true;
     }
-    if !check(at, buf.len(), Use::Guarded) {
+    if !watched || !check(at, buf.len(), Use::GuardedRead) {
         return false;
     }
-    if guarded_copy(at as *const u8, buf.as_mut_ptr(), buf.len()) {
+    if watched_copy(buf.as_mut_ptr(), at as *const u8, buf.len()) {
         return true;
     }
     forget(at);
     forget(at + buf.len() - 1);
+    false
+}
+
+/// Copies `bytes` to `at` after the check; false if the memory is not
+/// writable, the copy faulted (then the region is forgotten; part of the
+/// bytes may be written) or the copy is not watched. A fault is stopped,
+/// not a write into memory freed and reused: see the module's text.
+pub fn write_bytes(at: usize, bytes: &[u8]) -> bool {
+    write_bytes_if(handler_registered(), at, bytes)
+}
+
+fn write_bytes_if(watched: bool, at: usize, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if !watched || !check(at, bytes.len(), Use::GuardedWrite) {
+        return false;
+    }
+    if watched_copy(at as *mut u8, bytes.as_ptr(), bytes.len()) {
+        return true;
+    }
+    forget(at);
+    forget(at + bytes.len() - 1);
     false
 }
 
@@ -233,6 +284,15 @@ pub fn read<T: Plain>(at: usize) -> Option<T> {
     // SAFETY: every byte written by the copy, and `T: Plain` makes any bytes
     // a valid value.
     Some(unsafe { value.assume_init() })
+}
+
+/// Writes a [`Plain`] value at `at` through the watched copy (as
+/// [`write_bytes`]).
+pub fn write<T: Plain>(at: usize, value: T) -> bool {
+    // SAFETY: the value's own bytes; `T: Plain` has no padding (integers,
+    // floats and arrays of them), so every byte is initialized.
+    let bytes = unsafe { std::slice::from_raw_parts((&raw const value).cast::<u8>(), size_of::<T>()) };
+    write_bytes(at, bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -274,14 +334,34 @@ std::arch::global_asm!(
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
-    /// faulted (part of `dst` may be written).
+    /// faulted on either side (part of `dst` may be written).
     fn larp_hle_memcheck_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
     static larp_hle_memcheck_copy_at: u8;
     static larp_hle_memcheck_copy_fault: u8;
 }
 
+/// Whether the vectored handler that watches the copy is registered:
+/// registered once, the answer kept. Without it a fault in the copy would
+/// crash, so no copy is tried.
+fn handler_registered() -> bool {
+    static REGISTERED: OnceLock<bool> = OnceLock::new();
+    registered_once(&REGISTERED, register_handler)
+}
+
+/// `register` runs once for `cell`; its answer is kept, a failure too (and
+/// told once).
+fn registered_once(cell: &OnceLock<bool>, register: impl FnOnce() -> bool) -> bool {
+    *cell.get_or_init(|| {
+        let done = register();
+        if !done {
+            tracing::warn!("memcheck: the fault handler could not be registered; checked copies are refused");
+        }
+        done
+    })
+}
+
 #[cfg(target_arch = "x86_64")]
-fn install_handler() {
+fn register_handler() -> bool {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
@@ -305,25 +385,30 @@ fn install_handler() {
             EXCEPTION_CONTINUE_EXECUTION
         }
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler moves only a thread that faulted on our copy
-    // instruction to that routine's failure return.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_fault));
-    });
+    // instruction to that routine's failure return. A null handle is a
+    // failed registration.
+    !unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) }.is_null()
 }
 
-fn guarded_copy(src: *const u8, dst: *mut u8, len: usize) -> bool {
+#[cfg(not(target_arch = "x86_64"))]
+fn register_handler() -> bool {
+    false
+}
+
+/// The watched copy of `len` bytes from `src` to `dst`; false if a page
+/// faulted. Only after [`handler_registered`] said yes.
+fn watched_copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install_handler();
-        // SAFETY: `dst` is the caller's writable buffer of `len` bytes; a
-        // fault reading the source goes to the failure return.
+        // SAFETY: one side is the caller's own buffer of `len` bytes, the
+        // other was checked; a fault on either goes to the failure return
+        // (the handler is registered: the callers ask first).
         unsafe { larp_hle_memcheck_copy(dst, src, len) == 0 }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (src, dst, len);
+        let _ = (dst, src, len);
         false
     }
 }
