@@ -2184,6 +2184,46 @@ mod tests {
         assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
     }
 
+    #[test]
+    fn byte_counters_saturate_instead_of_wrapping() {
+        assert_eq!(saturating_add_bytes(5, 3), 8);
+        assert_eq!(saturating_add_bytes(usize::MAX - 1, 1), usize::MAX);
+        assert_eq!(saturating_add_bytes(usize::MAX, 1), usize::MAX);
+        assert_eq!(saturating_sub_bytes(5, 3), 2);
+        assert_eq!(saturating_sub_bytes(3, 5), 0);
+        assert_eq!(saturating_sub_bytes(0, 1), 0);
+        let full = AtomicUsize::new(usize::MAX);
+        counter_add(&full, 1);
+        assert_eq!(full.load(Ordering::Relaxed), usize::MAX);
+        let counter = AtomicUsize::new(1000);
+        counter_sub(&counter, 1000);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        counter_sub(&counter, 1000);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn title_figures_saturate_instead_of_wrapping() {
+        assert_eq!(title_used_total(1, 2, 3), 6);
+        assert_eq!(title_used_total(usize::MAX - 1, 1, 1), usize::MAX);
+        assert_eq!(title_used_total(usize::MAX, 1, 1), usize::MAX);
+        assert_eq!(title_limit_bytes(10, 5, 3), 12);
+        assert_eq!(title_limit_bytes(10, 5, 15), 0);
+        assert_eq!(title_limit_bytes(10, 5, 20), 0);
+        assert_eq!(title_limit_bytes(usize::MAX, 1, 0), usize::MAX);
+        assert_eq!(title_limit_bytes(usize::MAX, usize::MAX, usize::MAX), 0);
+    }
+
+    #[test]
+    fn only_headers_an_allocation_writes_are_accepted_at_a_free() {
+        assert!(header_layout(16, 16).is_some(), "a zero-size request at the least alignment");
+        assert!(header_layout(1016, 16).is_some(), "1000 requested, plus the alignment");
+        assert!(header_layout(1 << 31, 1 << 31).is_some(), "the greatest alignment");
+        for (size, align) in [(16, 0), (16, 3), (24, 8), (16, 1 << 32), (8, 16), (16, 32), (usize::MAX, 16)] {
+            assert!(header_layout(size, align).is_none(), "size {size}, align {align}");
+        }
+    }
+
     /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from
     /// its start), with the placeholders `known` (start and length in
     /// pages) believed, and a view mapped in place of the placeholder that
