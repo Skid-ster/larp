@@ -229,14 +229,22 @@ extern "system" fn create_queue(
     )
 }
 
+/// The staging size override in MiB, clamped to the documented 16..512
+/// (None leaves the title's requested size). The parse is widened to
+/// `u128` so a value past `u64` clamps like a valid-huge one instead of
+/// falling through to the default.
+fn staging_mb(value: Option<&str>) -> Option<u64> {
+    let mb = value?.trim().parse::<u128>().ok()?;
+    Some(mb.clamp(16, 512) as u64)
+}
+
 fn staging_override() -> Option<u64> {
     static BYTES: OnceLock<Option<u64>> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var("LARP_DSTORAGE_STAGING_MB")
+        let value = std::env::var("LARP_DSTORAGE_STAGING_MB")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_STAGING_MB"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|mb| mb.clamp(16, 512) << 20)
+            .ok();
+        staging_mb(value.as_deref()).map(|mb| mb << 20)
     })
 }
 
