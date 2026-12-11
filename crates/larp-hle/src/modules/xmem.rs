@@ -87,6 +87,21 @@ static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Bytes of physical pages allocated and not freed yet.
 static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+fn saturating_add_bytes(current: usize, by: usize) -> usize { current.saturating_add(by) }
+fn saturating_sub_bytes(current: usize, by: usize) -> usize { current.saturating_sub(by) }
+fn counter_add(counter: &AtomicUsize, by: usize) {
+    counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(saturating_add_bytes(v, by))).ok();
+}
+fn counter_sub(counter: &AtomicUsize, by: usize) {
+    counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(saturating_sub_bytes(v, by))).ok();
+}
+fn title_used_total(private: usize, heap: usize, physical: usize) -> usize {
+    saturating_add_bytes(saturating_add_bytes(private, heap), physical)
+}
+fn title_limit_bytes(gpu_optimal: usize, standard: usize, transferred: usize) -> usize {
+    saturating_sub_bytes(saturating_add_bytes(gpu_optimal, standard), transferred)
+}
+
 /// The committed private bytes of `reservations`; a reservation found
 /// released is forgotten and counts nothing.
 ///
@@ -131,11 +146,11 @@ fn committed_private_with(
             }
             let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
             if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
-                committed += next - at;
+                committed = saturating_add_bytes(committed, next.saturating_sub(at));
             }
             at = next;
         }
-        total += committed;
+        total = saturating_add_bytes(total, committed);
         true
     });
     complete.then_some(total)
@@ -218,7 +233,7 @@ fn title_used() -> Option<usize> {
     // `PHYSICAL_BYTES` counts every physical page the title holds, those of
     // its alias pool too, which commit no memory of the process: so this
     // can exceed the process' own committed figure.
-    let used = private + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed);
+    let used = title_used_total(private, HEAP_BYTES.load(Ordering::Relaxed), PHYSICAL_BYTES.load(Ordering::Relaxed));
     *last = Some((Instant::now(), used));
     Some(used)
 }
@@ -584,6 +599,13 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
+fn header_layout(size: usize, align: usize) -> Option<Layout> {
+    if !align.is_power_of_two() || !(16..=(1usize << 31)).contains(&align) || size < align {
+        return None;
+    }
+    Layout::from_size_align(size, align).ok()
+}
+
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
@@ -665,7 +687,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         return block.cast();
     }
-    HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+    counter_add(&HEAP_BYTES, layout.size());
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -696,11 +718,12 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        let Some(layout) = header_layout(size, align) else {
+            tracing::warn!(address = format_args!("{address:p}"), size, align, "XMemFreeDefault: block header is not one an allocation wrote, not freed");
+            return;
+        };
+        counter_sub(&HEAP_BYTES, size);
+        dealloc(user.sub(align), layout);
     }
 }
 
@@ -1122,7 +1145,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     };
-    PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
+    counter_add(&PHYSICAL_BYTES, size);
     for index in 0..n {
         let number = first + index * FRAMES;
         physical.pages.insert(number, Page { section: section.clone(), place: None });
@@ -1146,7 +1169,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
         if physical.pages.remove(&unsafe { *pages.add(i) }).is_some() {
-            PHYSICAL_BYTES.fetch_sub(PAGE, Ordering::Relaxed);
+            counter_sub(&PHYSICAL_BYTES, PAGE);
         }
     }
     1
@@ -1861,7 +1884,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     let own = title.then(title_used).flatten();
     let process = counters.PagefileUsage;
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
+        title_limit: title_limit_bytes(gpu_optimal, standard, TRANSFERRED.load(Ordering::Relaxed)),
         title_used: told(own, process, title),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
