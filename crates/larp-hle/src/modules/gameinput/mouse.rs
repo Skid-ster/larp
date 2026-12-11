@@ -3920,6 +3920,40 @@ mod tests {
     }
 
     #[test]
+    fn first_controls_save_creates_a_missing_file_and_preserves_an_unread_file() {
+        let dir = std::env::temp_dir().join(format!("larp-controls-first-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        let stale = dir.join(format!("controls.ini.{}.0.new", std::process::id()));
+        std::fs::write(&stale, "interrupted save").unwrap();
+        save_atomic(&path, "jump = E", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&stale).unwrap(), "interrupted save");
+        // Another writer won after our complete first save was staged.
+        let other = dir.join("other.new");
+        std::fs::write(&other, "invert_y = 1").unwrap();
+        assert!(publish_new(&other, &path).is_err());
+        assert!(save_atomic(&path, "invert_y = 1", false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "jump = E");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn editing_controls_keeps_the_utf8_bom_and_updates_the_first_key_once() {
+        let raw = "\u{FEFF}invert_y = off\r\njump = E\r\ninvert_y = on\r\n";
+        let edited = upsert_ini_key(raw, "invert_y", &[], "0");
+        assert_eq!(edited, "\u{FEFF}invert_y = 0\r\njump = E\r\n");
+        assert_eq!(remove_ini_keys(&edited, &["jump"]), "\u{FEFF}invert_y = 0\r\n");
+    }
+
+    #[test]
+    fn editing_a_later_key_keeps_one_utf8_bom_on_the_first_line() {
+        let raw = "\u{FEFF}jump = E\r\ninvert_y = off\r\n";
+        let edited = upsert_ini_key(raw, "invert_y", &[], "1");
+        assert_eq!(edited, "\u{FEFF}jump = E\r\ninvert_y = 1\r\n");
+        assert_eq!(remove_ini_keys(&edited, &["invert_y"]), "\u{FEFF}jump = E\r\n");
+    }
+
+    #[test]
     fn upsert_ini_key_preserves_comments_and_deduplicates_aliases() {
         let raw = "# User comment\n[Controls]\na = Shift\nsensitivity = 1.5\njump = Space\n";
         let updated = upsert_ini_key(raw, "sprint", &["a"], "Ctrl");
