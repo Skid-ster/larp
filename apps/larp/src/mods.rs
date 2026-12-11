@@ -526,6 +526,17 @@ mod fg_choice_tests {
         assert!(!lines[0].starts_with(' ') && lines[1..].iter().all(|l| l.starts_with("  ")), "{text}");
     }
 
+    /// The pack's `winmm.dll` dropped into `bin` with the menu's MFG
+    /// Unlocker option off: loaded by `load_winmm` all the same, and then
+    /// frame generation stood at 2x on the NGX path.
+    #[test]
+    fn an_unlocker_in_larps_folder_is_used_unless_said_off_or_asked_for_otherwise() {
+        let dll = || Some(PathBuf::from("winmm.dll"));
+        assert_eq!(installed_unlocker(dll(), false, false), dll());
+        assert_eq!(installed_unlocker(dll(), true, false), None, "LARP_MFG_UNLOCKER=0");
+        assert_eq!(installed_unlocker(dll(), false, true), None, "asked for: the usual search");
+        assert_eq!(installed_unlocker(None, false, false), None, "a stock folder");
+    }
     #[test]
     fn builtin_short_circuit_respects_explicit_dll_and_ampere_turing() {
         use larp_hle::mfg::Arch;

@@ -1127,6 +1127,25 @@ mod tests {
     }
 
     #[test]
+    fn off_in_so_many_words_is_not_unset() {
+        for v in ["0", "false", "OFF", " no\r"] {
+            assert!(parse_off(Some(v)), "{v:?}");
+            assert!(!parse_enabled(Some(v)), "{v:?}");
+        }
+        for v in ["", "1", "on", "auto"] {
+            assert!(!parse_off(Some(v)), "{v:?}");
+        }
+        assert!(!parse_off(None));
+    }
+
+    #[test]
+    fn optiscaler_note_joins_the_unlocker_note() {
+        assert_eq!(join_notes(None, None), None);
+        assert_eq!(join_notes(Some("A.".into()), None).as_deref(), Some("A."));
+        assert_eq!(join_notes(None, Some("B.")).as_deref(), Some("B."));
+        assert_eq!(join_notes(Some("A.".into()), Some("B.")).as_deref(), Some("A. B."));
+    }
+    #[test]
     fn env_parsing_and_status_notes() {
         assert!(parse_enabled(Some("1")));
         assert!(parse_enabled(Some(" true ")));

@@ -1078,6 +1078,28 @@ mod tests {
         }
     }
 
+    /// #4478: MFG Unlocker's own start failed on an RTX 3070; Streamline
+    /// took the options and every present showed the title's frame alone.
+    #[test]
+    fn a_generator_that_never_shows_a_frame_is_said_once_and_not_with_optiscaler() {
+        let mut quiet = 0;
+        let mut said = 0;
+        for _ in 0..QUIET_PRESENTS * 3 {
+            let (next, say) = quiet_step(quiet, 1);
+            quiet = next;
+            said += u32::from(say);
+        }
+        assert_eq!(said, 1, "said once");
+        assert!(refused(quiet, false));
+        assert!(!refused(quiet, true), "OptiScaler's frames are not in DLSS-G's count");
+        assert!(!refused(QUIET_PRESENTS - 1, false));
+        // DLSS-G says 0 before its first present: counted like 1.
+        assert_eq!(quiet_step(5, 0), (6, false));
+        // A generated frame shown starts the count anew, and it is said again later.
+        assert_eq!(quiet_step(quiet, 3), (0, false));
+        assert_eq!(quiet_step(QUIET_PRESENTS - 1, 1), (QUIET_PRESENTS, true));
+        assert_eq!(quiet_step(u32::MAX, 1), (u32::MAX, false));
+    }
     #[test]
     fn plugin_search_paths_includes_distinct_dlss_folder_second() {
         let sl = Path::new(r"C:\Larp\bin\streamline");
