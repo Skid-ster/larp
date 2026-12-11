@@ -95,9 +95,13 @@ fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, LiveRange>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn page_span(at: usize, len: usize) -> (usize, usize) {
-    let len = len.max(1);
-    (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE))
+fn page_up(at: usize) -> Option<usize> {
+    at.checked_add(PAGE - 1).map(|end| end & !(PAGE - 1))
+}
+
+fn page_span(at: usize, len: usize) -> Option<(usize, usize)> {
+    let end = at.checked_add(len.max(1))?;
+    Some((at & !(PAGE - 1), page_up(end)?))
 }
 
 /// Tracks `(at, len)` in `live` before committing `[from, to)`, so a failed
@@ -111,7 +115,9 @@ fn commit_and_track(
     commit: impl FnOnce(usize, usize) -> bool,
 ) -> bool {
     let len = len.max(1);
-    let (from, to) = page_span(at, len);
+    let Some((from, to)) = page_span(at, len) else {
+        return false;
+    };
     if let Some(previous) = live.insert(
         at,
         LiveRange {
@@ -142,15 +148,20 @@ fn untrack_and_decommit_range(
     committed: &AtomicU64,
     at: usize,
 ) -> Option<(usize, usize)> {
-    let range = live.remove(&at)?;
-    let (span_from, span_to) = page_span(at, range.len);
-    let below = live
+    let range = live.get(&at)?;
+    let (span_from, span_to) = page_span(at, range.len)?;
+    let below_end = live
         .range(..at)
         .next_back()
-        .map_or(0, |(&a, range)| a + range.len);
-    let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
-    let from = span_from.max(below.next_multiple_of(PAGE));
+        .map_or(Some(0), |(&a, range)| a.checked_add(range.len))?;
+    let below = page_up(below_end)?;
+    let above = live
+        .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
+        .next()
+        .map_or(usize::MAX, |(&a, _)| a);
+    let from = span_from.max(below);
     let to = span_to.min(above & !(PAGE - 1));
+    let range = live.remove(&at)?;
     if range.committed_bytes > 0 {
         committed.fetch_sub(range.committed_bytes, Relaxed);
     }
