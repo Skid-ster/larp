@@ -486,7 +486,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::local;
+    use super::{local, with_nul};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -503,11 +503,24 @@ mod tests {
             "//?/UNC/server/share/video.mp4",
             r"\\?/UNC/server/share/video.mp4",
             r"\/?/unc\server\share\video.mp4",
+            "///?/UNC/server/share/video.mp4",
         ] {
             assert_eq!(
                 local(&wide(url)),
                 Err(("unc".into(), "server".into())),
                 "expected UNC path to be rejected: {url}"
+            );
+        }
+        for url in [
+            r"\\?\C:\games\video.mp4",
+            "//?/C:/games/video.mp4",
+            r"\\?/C:/games/video.mp4",
+            r"\/?/C:\games\video.mp4",
+        ] {
+            assert_eq!(
+                local(&wide(url)),
+                Ok(with_nul(&wide(r"\\?\C:\games\video.mp4"))),
+                "expected extended drive path to pass: {url}"
             );
         }
         assert!(local(&wide(r"\movies\intro.mp4")).is_ok());
