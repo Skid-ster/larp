@@ -316,6 +316,9 @@ mod tests {
             "c = \"D:\\C# games\"\n",
             "d = \" padded \"\n",
             "e = \"no end ; cut\n",
+            "f = \"\"a\" b\" ; q\n",
+            "g = \"a\"junk ; j\n",
+            "h = a\"b\n",
         ));
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
         assert_eq!(
@@ -326,15 +329,18 @@ mod tests {
                 ("c", "D:\\C# games"),
                 ("d", " padded "),
                 ("e", "\"no end"),
+                ("f", "\"a\" b"),
+                ("g", "\"a\"junk"),
+                ("h", "a\"b"),
             ]
         );
         let comments: Vec<Option<&str>> = file.lines.iter().skip(1).map(|l| inline_comment(l)).collect();
-        assert_eq!(comments, [Some("; mine"), Some("#note"), None, None, Some("; cut")]);
+        assert_eq!(comments, [Some("; mine"), Some("#note"), None, None, Some("; cut"), Some("; q"), Some("; j"), None]);
     }
 
     #[test]
     fn a_folder_saved_from_the_menu_reads_back_whole() {
-        for folder in ["D:\\My #1 games\\cache", "D:\\My ; archive\\cache", "D:\\C# games", "E:\\a;b"] {
+        for folder in ["D:\\My #1 games\\cache", "D:\\My ; archive\\cache", "D:\\C# games", "E:\\a;b", "\"foo", "\"a\" ; b\"", " x\" "] {
             let mut file = File::parse("[untested]\npipeline_cache_dir = D:\\old ; moved\n");
             file.set("pipeline_cache_dir", folder, Page::Untested);
             assert_eq!(file.text(), format!("[untested]\npipeline_cache_dir = \"{folder}\" ; moved\n"));
