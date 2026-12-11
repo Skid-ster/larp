@@ -52,10 +52,18 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+/// What a request reports when running it panicked on a worker
+/// (`execute_guarded`, `landed_guarded`): the worker fails it with this
+/// rather than dying and leaving its lane's staging held, its status
+/// unwritten and `close_lane` waiting on its `running` set forever.
+/// `E_FAIL`: the panic is a fault on our side, not something wrong with
+/// the title's request, so it is not reported as `E_INVALIDARG`.
+const WORKER_PANICKED: HRESULT = E_FAIL;
 
 type Out = *mut *mut c_void;
 
@@ -658,7 +666,7 @@ fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) {
         }
     }
     for job in jobs.iter_mut() {
-        let result = run_one(scheduler, job);
+        let result = run_one(scheduler, job, execute, larp_gpu::mips::landed);
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
         job.request.release_file();
@@ -668,10 +676,22 @@ fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) {
     say_merges();
 }
 
-/// Runs one job's request into its destination.
-fn run_one(scheduler: &'static Scheduler, job: &mut Job) -> Result<(), HRESULT> {
+/// Runs one job's request into its destination. A panic in the request or
+/// the landing fails the request ([`WORKER_PANICKED`]) instead of killing
+/// this worker, after whose death no job of its running ones would finish:
+/// their staging would never be freed, their status never written and their
+/// lane never closed. `finish` (in [`run_merged`]) runs on every path, and
+/// the job's staging is released exactly once on each of them: either the
+/// early [`Lanes::release_staging`] takes it (zeroing `job.staging`, so
+/// `finish` subtracts nothing), or `finish` subtracts it.
+fn run_one(
+    scheduler: &'static Scheduler,
+    job: &mut Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    landed: fn(Destination, bool),
+) -> Result<(), HRESULT> {
     stats::started(job.queued);
-    let result = execute(&job.request, job.into.as_ref());
+    let mut result = execute_guarded(job, execute);
     // Release source staging budget before synchronous mip landing so another
     // queued read can enter staging without waiting on GPU upload scheduling.
     if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -687,11 +707,80 @@ fn run_one(scheduler: &'static Scheduler, job: &mut Job) -> Result<(), HRESULT> 
     // (`Lanes::finish`): a view the title writes after the status never
     // names a level whose copy is not queued. Its hold on the buffer's
     // memory goes with it.
-    if let Some(into) = job.into.take() {
-        larp_gpu::mips::landed(into, result.is_ok());
+    let landed_panicked = match job.into.take() {
+        Some(into) => landed_guarded(job, into, result.is_ok(), landed),
+        None => false,
+    };
+    if landed_panicked && result.is_ok() {
+        result = Err(WORKER_PANICKED);
     }
     stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
     result.map(drop)
+}
+
+/// `execute` with its panic caught: the request fails
+/// ([`WORKER_PANICKED`], said here) and this worker lives to its
+/// `finish` in [`run_merged`]. The request runs without the scheduler
+/// lock held and the job is only read, so unwinding out of it leaves
+/// nothing of the scheduler's locked or borrowed. It costs nothing
+/// when the request returns: `catch_unwind` consults the unwind
+/// table only on a panic.
+fn execute_guarded(
+    job: &Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+) -> Result<Served, HRESULT> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.request, job.into.as_ref()))) {
+        Ok(result) => result,
+        Err(payload) => {
+            tracing::error!(
+                lane = job.lane,
+                seq = job.seq,
+                options = format_args!("{:#x}", job.request.options),
+                offset = job.request.offset,
+                source_size = job.request.source_size,
+                destination_size = job.request.destination_size,
+                intermediate_size = job.request.intermediate_size,
+                tag = job.request.tag,
+                name = text(job.request.name),
+                panic = panic_text(&*payload),
+                hr = format_args!("{:#010x}", WORKER_PANICKED as u32),
+                "dstorage: request panicked; failing it and keeping the worker"
+            );
+            Err(WORKER_PANICKED)
+        }
+    }
+}
+
+/// `larp_gpu::mips::landed` with its panic caught (and said): whether
+/// it panicked. As in [`execute_guarded`], no scheduler lock is held.
+fn landed_guarded(job: &Job, into: Destination, ok: bool, landed: fn(Destination, bool)) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| landed(into, ok))) {
+        Ok(()) => false,
+        Err(payload) => {
+            tracing::error!(
+                lane = job.lane,
+                seq = job.seq,
+                ok,
+                destination_size = job.request.destination_size,
+                name = text(job.request.name),
+                panic = panic_text(&*payload),
+                hr = format_args!("{:#010x}", WORKER_PANICKED as u32),
+                "dstorage: landing a read panicked; failing the request and keeping the worker"
+            );
+            true
+        }
+    }
+}
+
+/// A caught panic's message, for the log.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown".to_owned()
+    }
 }
 
 /// How often the merge counts are said, in seconds.
