@@ -212,3 +212,22 @@ pub(crate) fn line(frames: f64) {
         f(at::UNCLOSED),
     );
 }
+
+#[cfg(test)]
+mod source_bounds_tests {
+    use super::source_bounds;
+
+    #[test]
+    fn the_span_runs_from_the_lowest_source_to_the_highest_end() {
+        assert_eq!(source_bounds(&[]), None);
+        assert_eq!(source_bounds(&[(1, 0x5000, 0), (2, 0x9000, 0)]), None);
+        assert_eq!(source_bounds(&[(1, 0x5000, 0x100)]), Some((0x5000, 0x100)));
+        // Out of order, with a gap and an empty fill outside the others.
+        assert_eq!(
+            source_bounds(&[(1, 0x8000, 0x40), (2, 0x5000, 0x100), (3, 0x1000, 0), (4, 0x6000, 0x1000)]),
+            Some((0x5000, 0x3040))
+        );
+        // A source at the top of memory does not wrap.
+        assert_eq!(source_bounds(&[(1, usize::MAX - 4, 16)]), Some((usize::MAX - 4, 4)));
+    }
+}
