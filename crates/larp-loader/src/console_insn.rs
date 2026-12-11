@@ -727,7 +727,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         // Bytes read while another thread patched them may be a mix of old
         // and new: resume at the same address, to fault again on the old
         // instruction or run the new one.
-        if PATCHING.load(Relaxed) && REPLACING.load(std::sync::atomic::Ordering::Acquire) {
+        let replacing = REPLACING.load(std::sync::atomic::Ordering::Acquire);
+        // The site is remembered before `REPLACING` clears, so a patch that
+        // finished after the bytes were read still shows here.
+        if retry_undecoded(PATCHING.load(Relaxed), replacing, WAIT_SITES.find(rip)) {
             return -1;
         }
         return 0;
@@ -763,6 +766,13 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         );
     }
     -1
+}
+
+/// Whether an instruction that did not decode should be run again rather
+/// than left to crash: while patching is on, when a patch is under way or
+/// the site was patched (its bytes may have been read mid-patch).
+fn retry_undecoded(patching: bool, replacing: bool, site: Option<bool>) -> bool {
+    patching && (replacing || site == Some(true))
 }
 
 /// Does `op`'s work on `ctx`, `next` the address after it. False when it
