@@ -406,7 +406,7 @@ pub(crate) fn second() {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    let passed = PASS_UNSAID.swap(false, Ordering::Relaxed);
+    let passed = take_pass(over, &PASS_UNSAID);
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     line(groups, over, passed);
 }
@@ -419,6 +419,15 @@ pub(crate) fn second() {
 fn wanted(over: bool, debug: bool, now: u64, written: u64) -> bool {
     let due = written == 0 || now >= written + EVERY.as_millis() as u64;
     (over || debug) && due
+}
+
+/// Whether the line written now says the use passed the budget: a pass
+/// not said yet (`unsaid`), while the use is still over it. Any line
+/// clears the pass: one that use went back under before a line was due
+/// is not said on a line under the budget, and a new pass sets it again.
+fn take_pass(over: bool, unsaid: &AtomicBool) -> bool {
+    let pending = unsaid.swap(false, Ordering::Relaxed);
+    over && pending
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
