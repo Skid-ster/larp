@@ -220,6 +220,42 @@ pub(crate) struct Ready {
     pub(crate) base: u32,
 }
 
+/// A directory offset that fits the entry's 32 bits, or `None` where the
+/// page lies past them in its copy: sections of [`SECTION`] and 4 MiB
+/// windows keep real offsets inside, so this guards a larger copy rather
+/// than changing reachable behaviour — such a page stays unmapped (the
+/// fault path) instead of wrapping to a wrong offset in its copy.
+fn directory_offset(offset: u64) -> Option<u32> {
+    u32::try_from(offset).ok()
+}
+
+/// The direct-address path's directory offset for `offset`, or the fault
+/// it returns where the page lies past the directory's 32 bits (the page
+/// is left unmapped, so a shader naming it takes the fault path).
+fn direct_fill_offset(offset: u64) -> Result<u32, &'static str> {
+    directory_offset(offset).ok_or("past the directory's 32-bit offsets")
+}
+
+/// The `(page, offset)` pairs filling a whole copy spanning
+/// `[first, first + len)`: each page-aligned page the copy holds whole
+/// that has no copy yet (`has_copy`) and whose offset fits the directory's
+/// 32 bits. A page past them is left out, so it stays unmapped (copy
+/// number 0) instead of wrapping to a wrong offset in the copy; the last
+/// directory entry likewise stays empty.
+fn whole_copy_fills(first: u64, len: u64, has_copy: impl Fn(u64) -> bool) -> Vec<(u64, u32)> {
+    let mut fills = Vec::new();
+    let mut at = first.next_multiple_of(PAGE);
+    while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
+        if !has_copy(at / PAGE)
+            && let Some(off) = directory_offset(at - first)
+        {
+            fills.push((at / PAGE, off));
+        }
+        at += PAGE;
+    }
+    fills
+}
+
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
@@ -358,17 +394,13 @@ impl Memory {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
-                let mut at = first.next_multiple_of(PAGE);
-                while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.copy_number(at / PAGE) == 0 {
-                        self.fill(
-                            at / PAGE,
-                            CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                            (at - first) as u32,
-                        );
-                        pages.push((at / PAGE) as u32);
-                    }
-                    at += PAGE;
+                for (page, off) in whole_copy_fills(first, len, |page| self.copy_number(page) != 0) {
+                    self.fill(
+                        page,
+                        CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+                        off,
+                    );
+                    pages.push(page as u32);
                 }
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
@@ -382,10 +414,23 @@ impl Memory {
         };
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
         if self.copy_number(page) == 0 {
+            let off = match direct_fill_offset(offset) {
+                Ok(off) => off,
+                Err(fault) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(
+                            offset,
+                            "title memory by address: a page past the directory's 32-bit offsets is left unmapped"
+                        )
+                    });
+                    return Err(fault);
+                }
+            };
             self.fill(
                 page,
                 CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                offset as u32,
+                off,
             );
             if let Some(Some(c)) = self.copies.get_mut(n) {
                 c.pages.push(page as u32);
