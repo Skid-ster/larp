@@ -346,16 +346,42 @@ fn describe(value: Option<u32>) -> String {
 
 pub fn status(exes: &[String]) -> Result<()> {
     let drs = Drs::open()?;
-    for exe in exes {
-        match drs.profile_of(exe)? {
-            Some((handle, name)) => {
-                println!(
-                    "{exe}: profile \"{name}\", shader heap {}",
-                    describe(drs.heap(handle)?)
-                );
+    report_each(
+        exes,
+        |exe| {
+            match drs.profile_of(exe)? {
+                Some((handle, name)) => {
+                    println!(
+                        "{exe}: profile \"{name}\", shader heap {}",
+                        describe(drs.heap(handle)?)
+                    );
+                }
+                None => println!("{exe}: in no profile, shader heap not set (the driver's 512 MiB)"),
             }
-            None => println!("{exe}: in no profile, shader heap not set (the driver's 512 MiB)"),
+            Ok(())
+        },
+        |row| println!("{row}"),
+    )
+}
+
+/// Runs `report` for every exe of `larp nv-profile --status`. A query that
+/// fails for one exe becomes that exe's row and the loop moves on, so the
+/// driver refusing one answer does not hide the exes after it. The command
+/// still fails if any query failed, so scripts keep a non-zero exit.
+fn report_each(
+    exes: &[String],
+    mut report: impl FnMut(&str) -> Result<()>,
+    mut emit: impl FnMut(&str),
+) -> Result<()> {
+    let mut failed = 0usize;
+    for exe in exes {
+        if let Err(problem) = report(exe) {
+            failed += 1;
+            emit(&format!("{exe}: could not be read ({problem})"));
         }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} profile queries failed", exes.len());
     }
     Ok(())
 }
