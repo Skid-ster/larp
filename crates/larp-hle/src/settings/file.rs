@@ -289,24 +289,51 @@ mod tests {
     }
 
     #[test]
-    fn a_hash_or_semicolon_inside_a_folder_is_part_of_the_value() {
-        let file = File::parse(
-            "[untested]\npipeline_cache_dir = D:\\C# games\\cache\nother = E:\\a;b ; mine\nnote = x #boost\nempty = ; nothing\n",
-        );
+    fn a_plain_value_ends_at_its_first_semicolon_or_hash_as_before() {
+        let file = File::parse("[picture]\na = x;note\nb = x#note\nc = x ; note\nd = ; nothing\ne = D:\\C# games\n");
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(
-            entries,
-            [("pipeline_cache_dir", "D:\\C# games\\cache"), ("other", "E:\\a;b"), ("note", "x"), ("empty", "")]
-        );
+        assert_eq!(entries, [("a", "x"), ("b", "x"), ("c", "x"), ("d", ""), ("e", "D:\\C")]);
     }
 
     #[test]
-    fn a_folder_with_a_hash_saved_from_the_menu_reads_back_whole() {
-        let mut file = File::parse("[untested]\npipeline_cache_dir = D:\\old ; moved\n");
-        file.set("pipeline_cache_dir", "D:\\C# games\\cache", Page::Untested);
-        assert_eq!(file.text(), "[untested]\npipeline_cache_dir = D:\\C# games\\cache ; moved\n");
+    fn a_quoted_value_keeps_its_semicolons_and_hashes() {
+        let file = File::parse(concat!(
+            "[untested]\n",
+            "a = \"D:\\My #1 games\\cache\" ; mine\n",
+            "b = \"E:\\a ; b\"#note\n",
+            "c = \"D:\\C# games\"\n",
+            "d = \" padded \"\n",
+            "e = \"no end ; cut\n",
+        ));
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(entries, [("pipeline_cache_dir", "D:\\C# games\\cache")]);
+        assert_eq!(
+            entries,
+            [
+                ("a", "D:\\My #1 games\\cache"),
+                ("b", "E:\\a ; b"),
+                ("c", "D:\\C# games"),
+                ("d", " padded "),
+                ("e", "\"no end"),
+            ]
+        );
+        let comments: Vec<Option<&str>> = file.lines.iter().skip(1).map(|l| inline_comment(l)).collect();
+        assert_eq!(comments, [Some("; mine"), Some("#note"), None, None, Some("; cut")]);
+    }
+
+    #[test]
+    fn a_folder_saved_from_the_menu_reads_back_whole() {
+        for folder in ["D:\\My #1 games\\cache", "D:\\My ; archive\\cache", "D:\\C# games", "E:\\a;b"] {
+            let mut file = File::parse("[untested]\npipeline_cache_dir = D:\\old ; moved\n");
+            file.set("pipeline_cache_dir", folder, Page::Untested);
+            assert_eq!(file.text(), format!("[untested]\npipeline_cache_dir = \"{folder}\" ; moved\n"));
+            let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+            assert_eq!(entries, [("pipeline_cache_dir", folder)], "{folder}");
+            file.set("pipeline_cache_dir", folder, Page::Untested);
+            assert_eq!(file.text(), format!("[untested]\npipeline_cache_dir = \"{folder}\" ; moved\n"));
+        }
+        let mut file = File::parse("[untested]\npipeline_cache_dir = \"D:\\x #1\"\n");
+        file.set("pipeline_cache_dir", "D:\\larp cache", Page::Untested);
+        assert_eq!(file.text(), "[untested]\npipeline_cache_dir = D:\\larp cache\n");
     }
 
     #[test]
