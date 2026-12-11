@@ -2928,7 +2928,7 @@ impl ForStreamline {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, Instant, anchor_wait_cap, clamp_step, midframe_safety_deadline};
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
@@ -2964,6 +2964,19 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+
+    #[test]
+    fn midframe_safety_deadline_matches_gen_completed_plus_step() {
+        let since = Instant::now();
+        let interval = Duration::from_millis(30);
+        let step = interval / 2; // 15 ms
+        // Borderline CPU/GPU case: Gen(N) finishes after 10 ms (took >= step/2).
+        // Safety deadline must be Gen_completed + step (25 ms), not 1.5 * interval (45 ms).
+        let took = Duration::from_millis(10);
+        let deadline = midframe_safety_deadline(since, took, step);
+        assert_eq!(deadline.duration_since(since), Duration::from_millis(25));
+        assert!(deadline < since + interval.mul_f32(1.5));
     }
 }
 
