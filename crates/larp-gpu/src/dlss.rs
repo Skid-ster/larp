@@ -854,6 +854,10 @@ fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
     }
     let named = Some(r"C:\Larp\bin\dlss".to_owned());
     assert_eq!(folder_of(named.clone()), named);
+    for value in [r#""C:\Larp\bin\dlss""#, r"C:\Larp\bin\dlss ", r#" "C:\Larp\bin\dlss" "#] {
+        assert_eq!(folder_of(Some(value.to_owned())), named, "{value:?}");
+    }
+    assert_eq!(folder_of(Some(r#""""#.to_owned())), None);
 }
 
 /// NGX's own log lines (`LARP_DLSS_LOG=1`).

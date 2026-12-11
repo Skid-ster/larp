@@ -451,3 +451,24 @@ fn load(library: Library) -> Result<String, String> {
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
     }
 }
+
+#[cfg(test)]
+mod path_tests {
+    use super::{Library, library_path_in};
+
+    #[test]
+    fn a_quoted_folder_variable_names_the_folder_inside_the_quotes() {
+        // As `library_path` reads it: cmd keeps the quotes of
+        // `set LARP_DITTOSR_PATH="D:\My Games\dittosr"`.
+        let quoted = |var: &str| {
+            (var == "LARP_DITTOSR_PATH")
+                .then(|| larp_core::config::env_path_value(std::ffi::OsStr::new(r#" "D:\My Games\dittosr\" "#)))
+                .flatten()
+                .map(|p| p.display().to_string())
+        };
+        assert_eq!(
+            library_path_in(Library::Ditto, quoted).as_deref(),
+            Ok(r"D:\My Games\dittosr\amd_fidelityfx_dx12.dll")
+        );
+    }
+}

@@ -1321,7 +1321,7 @@ mod env_tests {
 
     #[test]
     fn the_off_values_are_read_whatever_their_case_and_spaces() {
-        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
+        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 ", "\"off\""] {
             assert!(off_value(v), "{v:?} turns the replacements off");
         }
         for v in ["1", r"D:\shaders", "offline"] {
@@ -1335,7 +1335,13 @@ mod env_tests {
         // before `&&`; Windows names never end in a space.
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace ")), Some(PathBuf::from(r"D:\larp\shader-replace")));
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
-        // Only spaces: as if unset, the default folders are looked for.
+        // cmd keeps the quotes of `set X="D:\My Games\shader-replace"`.
+        assert_eq!(
+            named_folder(OsStr::new(r#""D:\My Games\shader-replace" "#)),
+            Some(PathBuf::from(r"D:\My Games\shader-replace"))
+        );
+        // Only spaces or quotes: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+        assert_eq!(named_folder(OsStr::new(r#""""#)), None);
     }
 }
