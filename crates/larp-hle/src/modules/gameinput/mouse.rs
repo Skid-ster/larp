@@ -811,6 +811,7 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
 
 struct LiveStore {
     path: PathBuf,
+    loaded_from_disk: bool,
     raw_text: String,
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
@@ -1085,18 +1086,59 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     }
     let mut joined = out_lines.join(eol);
     joined.push_str(eol);
+    if text.starts_with('\u{FEFF}') {
+        joined.insert(0, '\u{FEFF}');
+    }
     joined
 }
 
-fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+/// Publish a complete first save without replacing a file the store never read.
+#[cfg(windows)]
+fn publish_new(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    // canonicalize supplies the extended-length prefix for long Windows paths.
+    let from = tmp.canonicalize()?;
+    let to = from.with_file_name(path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?);
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
+    let (from, to) = (wide(&from), wide(&to));
+    // SAFETY: both buffers are NUL-terminated and live for the duration of the call.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_new(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(tmp, path)
+}
+
+fn save_atomic(path: &Path, text: &str, can_replace: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("ini.new");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    let mut attempt = 0;
+    let (tmp, mut file) = loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}.{attempt}.new", std::process::id()));
+        let tmp = PathBuf::from(name);
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = std::io::Write::write_all(&mut file, text.as_bytes());
+    drop(file);
+    let result = written.and_then(|()| {
+        if can_replace { std::fs::rename(&tmp, path) } else { publish_new(&tmp, path) }
+    });
+    let _ = std::fs::remove_file(tmp);
+    result
 }
 
 fn sync_atomics(s: &LiveStore) {
@@ -1289,6 +1331,7 @@ fn store() -> &'static Mutex<LiveStore> {
         );
 
         let live = LiveStore {
+            loaded_from_disk: loaded_path.is_some(),
             path: loaded_path.unwrap_or_else(default_controls_save_path),
             raw_text,
             entries: custom,
@@ -1332,16 +1375,19 @@ fn load_config() -> Arc<Bindings> {
 }
 
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
-    let (path, text) = {
+    // Serialize writers through the rename, without making input polling wait for disk I/O.
+    static SAVED: Mutex<bool> = Mutex::new(false);
+    let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    let (path, text, loaded) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
         guard.bindings = Arc::new(build_bindings(&guard.entries));
         sync_atomics(&guard);
-        (guard.path.clone(), guard.raw_text.clone())
+        (guard.path.clone(), guard.raw_text.clone(), guard.loaded_from_disk)
     };
-    save_atomic(&path, &text)
-        .map(|()| path)
-        .map_err(|e| e.to_string())
+    save_atomic(&path, &text, loaded || *saved).map_err(|e| e.to_string())?;
+    *saved = true;
+    Ok(path)
 }
 
 pub(crate) fn controls_path() -> PathBuf {
@@ -1813,6 +1859,9 @@ fn remove_ini_keys(text: &str, names: &[&str]) -> String {
     let mut joined = kept.join(eol);
     if !joined.is_empty() {
         joined.push_str(eol);
+    }
+    if text.starts_with('\u{FEFF}') {
+        joined.insert(0, '\u{FEFF}');
     }
     joined
 }
