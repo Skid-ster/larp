@@ -27,6 +27,12 @@ use super::{
     UP, VIEW, X, Y, KeyState,
 };
 
+#[cfg(windows)]
+mod pad_cursor;
+
+#[cfg(windows)]
+pub(crate) use pad_cursor::{on_controller_gesture, on_settings_opened};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlsMode {
     Auto,
@@ -4357,6 +4363,52 @@ mod tests {
             std::path::Path::new("settings.ini"),
         );
         assert_eq!(got, vec![PathBuf::from("controls.ini")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opening_settings_restores_the_stationary_pointer_after_releasing_capture() {
+        // Adapted to local test style (no MockOs locally): real handler with
+        // capture state set directly, as in the syskeydown test below.
+        let _guard = CAPTURE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct Reset {
+            captured: bool,
+            registered: bool,
+            menu_open: bool,
+            menu_capture: u8,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CAPTURED.store(self.captured, Ordering::Relaxed);
+                REGISTERED.store(self.registered, Ordering::Relaxed);
+                crate::settings::set_menu_open_for_test(self.menu_open);
+                MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
+                MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+                RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+            }
+        }
+        let _reset = Reset {
+            captured: CAPTURED.load(Ordering::Relaxed),
+            registered: REGISTERED.load(Ordering::Relaxed),
+            menu_open: crate::settings::is_open(),
+            menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
+        };
+
+        REGISTERED.store(true, Ordering::Relaxed);
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        CAPTURED.store(true, Ordering::Relaxed);
+        let hwnd = std::ptr::null_mut::<std::ffi::c_void>() as windows_sys::Win32::Foundation::HWND;
+
+        crate::settings::set_menu_open_for_test(true);
+        assert!(handle_window_message(hwnd, pad_cursor::SETTINGS_OPENED, 0, 0));
+        assert!(!mouse_captured());
+
+        crate::settings::set_menu_open_for_test(false);
+        assert!(handle_window_message(hwnd, pad_cursor::SETTINGS_OPENED, 0, 0));
+        assert!(!mouse_captured());
     }
 
     #[cfg(windows)]

@@ -338,17 +338,31 @@ fn maps_keys() -> bool {
 
 #[cfg(test)]
 #[test]
+fn a_late_pad_sample_cannot_shorten_an_active_burst() {
+    use mouse::ControlsMode::Auto;
+    let activity = PadActivity::new();
+    let pressed = PadState { buttons: A, ..Default::default() };
+
+    assert!(activity.observe(0, &pressed, 200_000));
+    assert!(!activity.observe(0, &pressed, 100_000));
+    assert!(!activity.maps_keys(Auto, true, 499_999));
+    assert!(activity.maps_keys(Auto, true, 500_000));
+    assert!(activity.observe(0, &pressed, 500_000));
+}
+
+#[cfg(test)]
+#[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
     use mouse::ControlsMode::{Auto, Mnk, Pad};
     let activity = PadActivity::new();
     let pressed = PadState { buttons: A, ..Default::default() };
-    activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
+    assert!(!activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10));
     assert!(activity.maps_keys(Auto, false, 10));
-    activity.observe(0, &pressed, 100);
+    assert!(activity.observe(0, &pressed, 100));
     assert!(!activity.maps_keys(Auto, true, 101));
     assert!(activity.maps_keys(Mnk, true, 101));
     // Polling a held, unchanged packet renews its priority.
-    activity.observe(0, &pressed, 290_100);
+    assert!(!activity.observe(0, &pressed, 290_100));
     activity.observe(1, &pressed, 300_000);
     activity.gone(0);
     assert!(!activity.maps_keys(Auto, true, 599_999));
