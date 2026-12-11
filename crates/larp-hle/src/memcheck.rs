@@ -8,16 +8,16 @@
 //! size the region; `larp_gpu::host` measured it). Several checks per
 //! call, every frame, cost whole frames; a kept answer costs a lookup.
 //!
-//! Reads are safe: [`read`] / [`read_bytes`] move the bytes with one
-//! instruction a vectored handler watches, so a page freed, decommitted or
-//! made unreadable between the check and the copy fails the call (no
-//! crash): the region is forgotten and the answer is "not readable". A
-//! source that overlaps the destination buffer is refused. If the handler
-//! could not be registered, no copy is tried at all (every call fails).
-//!
-//! Writes are `unsafe`: [`write`] / [`write_bytes`] use the same watched
-//! copy, so a fault fails the call, but nothing here can tell what lives at
-//! an address, so the caller vouches for it (see their `# Safety`).
+//! Every access is `unsafe`, because nothing here can tell what lives at
+//! an address: the caller vouches that it is the title's memory (see each
+//! `# Safety`). What the module adds is that a fault cannot crash:
+//! [`read`] / [`read_bytes`] and [`write`] / [`write_bytes`] move the bytes
+//! with one instruction a vectored handler watches, so a page freed,
+//! decommitted or reprotected between the check and the copy fails the
+//! call: the region is forgotten and the answer is "not readable" / "not
+//! written". A range that overlaps the other side of the copy is refused.
+//! If the handler could not be registered, no copy is tried at all (every
+//! call fails).
 //!
 //! [`readable`] / [`writable`] only answer what the kernel said: nothing
 //! pins the memory after the answer, so they are `unsafe` and advisory (see
@@ -28,13 +28,21 @@
 //!   RegionSize)`, its protection and its type. Only committed, readable
 //!   regions are kept, for [`TTL_MS`] (200 ms), at most [`MOST_REGIONS`],
 //!   shared by every thread.
-//! - Nothing is touched outside a committed region of the right protection,
-//!   and never a guard page (`PAGE_GUARD` or `PAGE_NOACCESS` refuse).
-//! - The watched copies take any kept region: a stale one only makes the
-//!   copy fault, which fails the call and forgets the region.
-//! - [`readable`] / [`writable`] take a kept region only if it is the image
-//!   (`MEM_IMAGE`, which stays while the title runs); private memory and
-//!   mapped views are asked again each time.
+//! - A copy starts only on a range that was committed, of the right
+//!   protection and inside one region when it was checked, never a guard
+//!   page (`PAGE_GUARD` or `PAGE_NOACCESS` refuse). A later change makes
+//!   the copy fault, which fails the call and forgets the region.
+//! - The watched copies take any kept region (a stale one only fails).
+//! - [`readable`] takes a kept region only if it is the image (`MEM_IMAGE`,
+//!   mapped while the title runs; its protection may change, but stays
+//!   readable); private memory and mapped views are asked again each time.
+//!   [`writable`] always asks again: the layer's hooks reprotect the image.
+//! - The handler is registered on first use, at the front of the vectored
+//!   list. A fault on the copy reaches it before the layer's own handlers
+//!   (a view being remapped, memory committed on demand), so such a read
+//!   fails ("not readable") where a raw read would have been completed;
+//!   it never crashes. A guard page made after the check is not ours to
+//!   take: its exception goes on to its owner, as for any other access.
 //! - A watched write does not know what lives at `at`: it stops a fault,
 //!   not a write into memory the title freed and gave to something else,
 //!   nor into this process's own (Rust-owned) memory.
@@ -54,7 +62,9 @@ pub const MOST_REGIONS: usize = 64;
 
 const READ_FLAGS: u32 =
     PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-const WRITE_FLAGS: u32 = PAGE_READWRITE | PAGE_EXECUTE_READWRITE;
+/// Copy-on-write pages (an image's `.data` before its first write) are
+/// writable: the kernel copies the page on the write.
+const WRITE_FLAGS: u32 = PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY;
 /// The lowest and past-the-highest user addresses a check accepts.
 const LOWEST: usize = 0x1_0000;
 const HIGHEST: usize = 0x8000_0000_0000;
@@ -82,7 +92,7 @@ fn now_us() -> u64 {
 enum Use {
     /// [`readable`]: the caller reads them itself; only a kept image region.
     Raw,
-    /// [`writable`]: the caller writes them itself; only a kept image region.
+    /// [`writable`]: the caller writes them itself; asked again each time.
     Write,
     /// [`read_bytes`]: the watched copy reads them; any kept region.
     GuardedRead,
@@ -102,7 +112,8 @@ fn protect_writes(protect: u32) -> bool {
 fn may_answer(r: &Region, use_: Use) -> bool {
     match use_ {
         Use::GuardedRead | Use::GuardedWrite => true,
-        Use::Raw | Use::Write => r.kind == MEM_IMAGE,
+        Use::Raw => r.kind == MEM_IMAGE,
+        Use::Write => false,
     }
 }
 
@@ -177,9 +188,9 @@ fn check(at: usize, len: usize, use_: Use) -> bool {
     }
 }
 
-/// `[at, at + len)` is committed, readable memory, no guard page, as the
-/// kernel answered (a kept answer only for the image). Advisory: prefer
-/// [`read`] / [`read_bytes`].
+/// `[at, at + len)` is committed, readable memory inside one region, no
+/// guard page, as the kernel answered (a kept answer only for the image).
+/// Advisory: prefer [`read`] / [`read_bytes`].
 ///
 /// # Safety
 ///
@@ -193,10 +204,10 @@ pub unsafe fn readable(at: usize, len: usize) -> bool {
     check(at, len, Use::Raw)
 }
 
-/// `[at, at + len)` is committed memory this process may write (read-write
-/// or execute-read-write), no guard page, as the kernel answered (a kept
-/// answer only for the image). Advisory: prefer [`write`] /
-/// [`write_bytes`].
+/// `[at, at + len)` is committed memory this process may write (read-write,
+/// execute-read-write or copy-on-write) inside one region, no guard page,
+/// as the kernel answers now (never a kept answer). Advisory: prefer
+/// [`write`] / [`write_bytes`].
 ///
 /// # Safety
 ///
@@ -208,7 +219,7 @@ pub unsafe fn writable(at: usize, len: usize) -> bool {
 }
 
 /// Forgets every kept region holding `at` (a copy there failed).
-pub fn forget(at: usize) {
+fn forget(at: usize) {
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     regions.retain(|r| !(r.start <= at && at < r.end));
 }
@@ -217,7 +228,15 @@ pub fn forget(at: usize) {
 /// the memory is not readable, `[at, at + len)` overlaps `buf` (the copy
 /// runs forward only), the copy faulted (then the region is forgotten; part
 /// of `buf` may be written) or the copy is not watched.
-pub fn read_bytes(at: usize, buf: &mut [u8]) -> bool {
+///
+/// # Safety
+///
+/// The check and the watched copy stop a fault, not a racy read. The caller
+/// guarantees that `[at, at + buf.len())` is memory of the title (its
+/// image, heaps or stacks), or else memory no Rust owner or reference
+/// writes during the call and whose bytes are initialized (never a live
+/// `Vec`'s spare capacity or a value being written through `&mut`).
+pub unsafe fn read_bytes(at: usize, buf: &mut [u8]) -> bool {
     read_bytes_if(handler_registered(), at, buf)
 }
 
@@ -297,11 +316,16 @@ impl<T: Plain, const N: usize> Plain for [T; N] {}
 
 /// A [`Plain`] value (integers, floats, pointers as integers, arrays of
 /// them) at `at`, read after the check through the watched copy.
-pub fn read<T: Plain>(at: usize) -> Option<T> {
+///
+/// # Safety
+///
+/// As [`read_bytes`], for `[at, at + size_of::<T>())`.
+pub unsafe fn read<T: Plain>(at: usize) -> Option<T> {
     let mut value = std::mem::MaybeUninit::<T>::zeroed();
     // SAFETY: the value's own bytes, `size_of::<T>()` of them.
     let bytes = unsafe { std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), size_of::<T>()) };
-    if !read_bytes(at, bytes) {
+    // SAFETY: the caller's guarantee, passed on.
+    if !unsafe { read_bytes(at, bytes) } {
         return None;
     }
     // SAFETY: every byte written by the copy, and `T: Plain` makes any bytes
@@ -382,7 +406,7 @@ fn registered_once(cell: &OnceLock<bool>, register: impl FnOnce() -> bool) -> bo
     *cell.get_or_init(|| {
         let done = register();
         if !done {
-            tracing::warn!("memcheck: the fault handler could not be registered; checked copies are refused");
+            tracing::warn!("memcheck: no watched copy (no fault handler); checked copies are refused");
         }
         done
     })
@@ -441,6 +465,8 @@ fn watched_copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     }
 }
 
+/// The copies are x86_64 only: elsewhere every copy is refused, so the tests
+/// that expect one to succeed run on x86_64.
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
