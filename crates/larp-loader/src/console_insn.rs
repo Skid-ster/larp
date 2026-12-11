@@ -855,6 +855,166 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 }
 
 #[cfg(test)]
+mod patch_wait_tests {
+    use super::{
+        MONITORX, MONITORX_PATCHED, MWAITX, MWAITX_PATCHED, Op, SITES, Sites, Span, Splice,
+        classify, span, splice, wait_patch,
+    };
+
+    /// A span's bytes as the value [`splice`] takes.
+    fn value(bytes: [u8; 16]) -> u128 {
+        u128::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn the_wait_instructions_and_their_patches_are_told_apart() {
+        let op = |bytes: &[u8]| classify(bytes, 0x1000).op;
+        assert_eq!(op(&MONITORX), Some(Op::Monitorx));
+        assert_eq!(op(&MWAITX), Some(Op::Mwaitx));
+        assert_eq!(op(&MONITORX_PATCHED), Some(Op::Patched { mwaitx: false }));
+        assert_eq!(op(&MWAITX_PATCHED), Some(Op::Patched { mwaitx: true }));
+        // A lone `pause` or another nop is nothing of ours.
+        assert_eq!(op(&[0xf3, 0x90, 0xc3]), None);
+        assert_eq!(op(&[0x0f, 0x1f, 0x40, 0x00]), None);
+        // Patches are as long as what they replace.
+        assert_eq!(classify(&MONITORX, 0x1000).next, 0x1003);
+        assert_eq!(classify(&MWAITX, 0x1000).next, 0x1003);
+    }
+
+    #[test]
+    fn only_the_wait_instructions_are_patched() {
+        assert_eq!(wait_patch(Op::Monitorx), Some((MONITORX, MONITORX_PATCHED)));
+        assert_eq!(wait_patch(Op::Mwaitx), Some((MWAITX, MWAITX_PATCHED)));
+        assert_eq!(wait_patch(Op::Rdpru), None);
+        assert_eq!(wait_patch(Op::Patched { mwaitx: true }), None);
+    }
+
+    #[test]
+    fn a_patch_inside_an_aligned_8_bytes_takes_those() {
+        for (at, offset) in [(0x1000, 0), (0x1003, 3), (0x1005, 5), (0x100d, 5)] {
+            assert_eq!(
+                span(at, 3),
+                Some(Span {
+                    at: at - offset as u64,
+                    width: 8,
+                    offset
+                }),
+                "{at:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_patch_across_8_bytes_takes_the_aligned_16() {
+        assert_eq!(
+            span(0x1006, 3),
+            Some(Span {
+                at: 0x1000,
+                width: 16,
+                offset: 6
+            })
+        );
+        assert_eq!(
+            span(0x100f - 2, 3),
+            Some(Span {
+                at: 0x1008,
+                width: 8,
+                offset: 5
+            })
+        );
+        assert_eq!(
+            span(0x1007, 3),
+            Some(Span {
+                at: 0x1000,
+                width: 16,
+                offset: 7
+            })
+        );
+    }
+
+    #[test]
+    fn a_patch_across_16_bytes_or_a_page_is_refused() {
+        assert_eq!(span(0x100e, 3), None);
+        assert_eq!(span(0x100f, 3), None);
+        // The last bytes of a page: a 16-byte boundary too.
+        assert_eq!(span(0x1ffe, 3), None);
+        assert_eq!(span(0x1ffd, 3).map(|s| s.at + s.width as u64), Some(0x2000));
+    }
+
+    #[test]
+    fn the_old_bytes_are_replaced_and_the_rest_kept() {
+        let mut bytes: [u8; 16] = std::array::from_fn(|i| i as u8 + 1);
+        bytes[7..10].copy_from_slice(&MWAITX);
+        let mut want = bytes;
+        want[7..10].copy_from_slice(&MWAITX_PATCHED);
+        assert_eq!(
+            splice(value(bytes), 7, &MWAITX, &MWAITX_PATCHED),
+            Splice::Write(value(want))
+        );
+    }
+
+    #[test]
+    fn an_8_byte_span_keeps_its_high_bytes_clear() {
+        let mut bytes = [0xccu8; 16];
+        bytes[8..].fill(0);
+        bytes[2..5].copy_from_slice(&MONITORX);
+        let Splice::Write(next) = splice(value(bytes), 2, &MONITORX, &MONITORX_PATCHED) else {
+            panic!("not written");
+        };
+        assert_eq!(next >> 64, 0);
+        assert_eq!(&next.to_le_bytes()[2..5], &MONITORX_PATCHED);
+        assert_eq!(&next.to_le_bytes()[..2], &[0xcc, 0xcc]);
+    }
+
+    #[test]
+    fn a_patched_site_is_found_patched() {
+        let mut bytes = [0x90u8; 16];
+        bytes[4..7].copy_from_slice(&MWAITX_PATCHED);
+        assert_eq!(
+            splice(value(bytes), 4, &MWAITX, &MWAITX_PATCHED),
+            Splice::Done
+        );
+    }
+
+    #[test]
+    fn other_bytes_are_left_alone() {
+        let mut bytes = [0x90u8; 16];
+        // A prefixed `monitorx` (address size): not the plain encoding.
+        bytes[4..8].copy_from_slice(&[0x67, 0x0f, 0x01, 0xfa]);
+        assert_eq!(
+            splice(value(bytes), 4, &MONITORX, &MONITORX_PATCHED),
+            Splice::Changed
+        );
+        // A patch that would run past the span.
+        assert_eq!(splice(0, 14, &MWAITX, &MWAITX_PATCHED), Splice::Changed);
+    }
+
+    #[test]
+    fn sites_are_remembered_with_how_they_went() {
+        let sites = Sites::new();
+        assert_eq!(sites.find(0x7ff6_1234_5678), None);
+        assert!(sites.put(0x7ff6_1234_5678, true));
+        assert!(sites.put(0x7ff6_1234_9000, false));
+        assert_eq!(sites.find(0x7ff6_1234_5678), Some(true));
+        assert_eq!(sites.find(0x7ff6_1234_9000), Some(false));
+        assert_eq!(sites.find(0x7ff6_1234_5679), None);
+        assert!(!sites.full());
+    }
+
+    #[test]
+    fn sites_stop_being_taken_when_full() {
+        let sites = Sites::new();
+        for i in 0..SITES as u64 {
+            assert!(sites.put(0x1000 + i, i % 2 == 0));
+        }
+        assert!(sites.full());
+        assert!(!sites.put(0x9000, true));
+        assert_eq!(sites.find(0x1000 + SITES as u64 - 1), Some(false));
+        assert_eq!(sites.find(0x9000), None);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
