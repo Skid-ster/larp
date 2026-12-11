@@ -10,12 +10,6 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".larp-root";
 
-/// The source tree this binary was compiled from.
-fn compiled_workspace_root() -> PathBuf {
-    // crates/larp-core -> workspace root
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
@@ -32,10 +26,15 @@ pub enum PolicyError {
 
 /// Returns `Ok` only if `path` is outside every larp source tree.
 ///
-/// `path` does not have to exist yet. Two checks are made:
-/// 1. it is not below the source tree this binary was built from;
-/// 2. none of its ancestors contains the [`ROOT_MARKER`] file (catches
-///    other clones/copies of the repository).
+/// `path` does not have to exist yet. It is refused when one of its
+/// ancestors contains the [`ROOT_MARKER`] file: the tree this binary was
+/// built from, or any other clone or copy of the repository.
+///
+/// The tree is found by its marker at run time and not by
+/// the manifest directory cargo gives at build time: that would put the build machine's
+/// absolute source path in every binary, and such a path can name the
+/// account of whoever built it. (A tree counted only when its marker was
+/// there, so the marker alone refuses the same paths.)
 ///
 /// Existing symlink components in the not-yet-existing tail are expanded
 /// first (bounded, failing closed on loops), so a dangling link such as
@@ -44,16 +43,6 @@ pub enum PolicyError {
 /// it returns is a documented residual race.
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
-
-    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
-        && root.join(ROOT_MARKER).is_file()
-        && resolved.starts_with(&root)
-    {
-        return Err(PolicyError::InsideRepo {
-            path: path.to_path_buf(),
-            root,
-        });
-    }
 
     for ancestor in resolved.ancestors() {
         if ancestor.join(ROOT_MARKER).is_file() {
