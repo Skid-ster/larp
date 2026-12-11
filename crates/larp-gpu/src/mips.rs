@@ -1826,6 +1826,47 @@ pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
 }
 
+#[test]
+fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
+    let mips = Mutex::new(None);
+    let trimmed = AtomicU64::new(0);
+    let mut checks = 0;
+    for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
+        trim_store_for_submission(&mips, &trimmed, || frame, |_| checks += 1);
+    }
+    assert_eq!(checks, 3);
+}
+
+#[test]
+fn concurrent_mip_submissions_recheck_under_the_store_lock() {
+    let mips = Mutex::new(None);
+    let trimmed = AtomicU64::new(0);
+    let frame = AtomicU64::new(0);
+    let checks = AtomicU64::new(0);
+    let ready = std::sync::Barrier::new(3);
+    let wait = std::sync::Barrier::new(3);
+
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                // Both callers miss the fast path in frame zero.
+                assert!(trimmed.load(Relaxed) <= frame.load(Relaxed));
+                ready.wait();
+                wait.wait();
+                trim_store_for_submission(&mips, &trimmed, || frame.load(Relaxed), |_| {
+                    checks.fetch_add(1, Relaxed);
+                });
+            });
+        }
+        ready.wait();
+        frame.store(1, Relaxed);
+        wait.wait();
+    });
+
+    assert_eq!(checks.load(Relaxed), 1);
+    assert_eq!(trimmed.load(Relaxed), 2);
+}
+
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
 /// answered from the store is still read and detiled as before, and the
 /// hash of each piece it detiles is compared with the hash of what filled
