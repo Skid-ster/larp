@@ -835,4 +835,125 @@ mod tests {
             assert_eq!(equipped_weapon_hash_in(base), Some(0xd5dc_4865));
         }
     }
+
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing::span::Id;
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    /// Collects `(level, message)` of every event dispatched on this
+    /// thread, so a test can assert what a call logged. Hand-rolled on
+    /// `tracing` alone: no subscriber dependency for tests.
+    #[derive(Clone)]
+    struct Capture {
+        events: Arc<Mutex<Vec<(Level, String)>>>,
+        next_span: Arc<AtomicU64>,
+    }
+
+    impl Subscriber for Capture {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> Id {
+            Id::from_u64(self.next_span.fetch_add(1, Ordering::Relaxed))
+        }
+
+        fn record(&self, _span: &Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            struct Message(String);
+
+            impl Visit for Message {
+                fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.events.lock().unwrap().push((*event.metadata().level(), message.0));
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+    }
+
+    #[test]
+    fn seat_and_cinematic_camera_changes_are_logged_at_info_only_on_change() {
+        // An arena covering every `.data` global `seat` and
+        // `is_cinematic_camera_active` read through `BASE`: in play, the
+        // local ped in a vehicle's passenger seat (no seat registry entry
+        // for its handle, so not the driver), and the gameplay director
+        // dominant.
+        let mut arena = vec![0u8; PED_COMP_POOLS + 16];
+        let mut player = vec![0u8; 0x100];
+        player[0x30] = ENTITY_TYPE_PED;
+        let ped_idx = 1usize;
+        write_u32(&mut player, 0x9c, 0x0046_0000 | ped_idx as u32);
+
+        let stride = PED_COMP_VEHICLE + 2;
+        let comp_map = vec![0u16; (ped_idx + 1) * stride];
+        let mut veh_comp = vec![0u8; 0x900];
+        write_u32(&mut veh_comp, 0x10, PED_IN_VEHICLE_BIT);
+        let mut veh = vec![0u8; 0x200];
+        veh[0x30] = ENTITY_TYPE_VEHICLE;
+        write_u64(&mut veh_comp, 0x898, veh.as_ptr() as u64);
+        let mut pools = vec![0u64; stride * 2];
+        pools[PED_COMP_VEHICLE * 2] = veh_comp.as_ptr() as u64;
+        pools[PED_COMP_VEHICLE * 2 + 1] = 0x900;
+
+        let gameplay = vec![0u64; 0x60];
+        let mut cin_a = vec![0u64; 0x60];
+        let mut cin_b = vec![0u64; 0x60];
+        let set_rs = |dir: &mut Vec<u64>, val: u32| {
+            // SAFETY: `dir` holds 0x60 u64s (0x300 bytes), covering `+0x258`.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(dir.as_mut_ptr().cast::<u8>(), dir.len() * 8) };
+            write_u32(bytes, CAM_DIR_RENDER_STATE_OFF as usize, val);
+        };
+        set_rs(&mut cin_a, 3);
+        set_rs(&mut cin_b, 3);
+
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+        write_u32(&mut arena, PED_COMP_STRIDE, stride as u32);
+        write_u64(&mut arena, PED_COMP_MAP, comp_map.as_ptr() as u64);
+        write_u64(&mut arena, PED_COMP_POOLS, pools.as_ptr() as u64);
+        write_u64(&mut arena, CAM_GAMEPLAY_DIRECTOR, gameplay.as_ptr() as u64);
+        write_u64(&mut arena, CAM_CINEMATIC_DIRECTOR, cin_a.as_ptr() as u64);
+        write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, cin_b.as_ptr() as u64);
+        write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, gameplay.as_ptr() as u64);
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let capture = Capture { events: captured.clone(), next_span: Arc::new(AtomicU64::new(1)) };
+        let previous = BASE.swap(arena.as_ptr() as usize, Ordering::AcqRel);
+        tracing::subscriber::with_default(capture, || {
+            assert_eq!(seat(), Seat::Passenger);
+            assert_eq!(seat(), Seat::Passenger);
+            assert!(!is_cinematic_camera_active());
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, cin_a.as_ptr() as u64);
+            assert!(is_cinematic_camera_active());
+            assert!(is_cinematic_camera_active());
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, gameplay.as_ptr() as u64);
+            assert!(!is_cinematic_camera_active());
+        });
+        BASE.store(previous, Ordering::Release);
+
+        let events = captured.lock().unwrap();
+        let shown = |message: &str| events.iter().filter(|(_, m)| m == message).collect::<Vec<_>>();
+        let seat_events = shown("vehicle controls: seat changed");
+        assert_eq!(seat_events.len(), 1, "the seat line fires once, on change only: {events:?}");
+        assert_eq!(seat_events[0].0, Level::INFO, "a seat change is info, so a release play.log keeps it");
+        let camera_events = shown("vehicle controls: cinematic camera changed");
+        assert_eq!(camera_events.len(), 2, "the camera line fires once per toggle: {events:?}");
+        assert!(
+            camera_events.iter().all(|(level, _)| *level == Level::INFO),
+            "a cinematic camera change is info, so a release play.log keeps it: {camera_events:?}"
+        );
+    }
 }
