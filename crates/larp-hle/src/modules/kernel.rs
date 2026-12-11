@@ -303,10 +303,12 @@ pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     host::abort()
 }
 
-/// Logs where the host C runtime's `abort` was called from: an exit with
-/// code 3 that the title's own hooks above never see, from inside a host
-/// DLL the title passes through to (its C++ runtime terminating on an
-/// exception nothing catches, a library's own fatal check) or from ours.
+/// Logs where the host C runtime's `abort` was called from: an exit (code 3,
+/// or the fast-fail exception 0xC0000409 when the C runtime reports the
+/// fault, as the Windows C runtime does by default in release builds) that
+/// the title's own hooks above never see, from inside a host DLL the title
+/// passes through to (its C++ runtime terminating on an exception nothing
+/// catches, a library's own fatal check) or from ours.
 /// Under Proton the title vanished this way during its first load with
 /// nothing in any log. The handler returns, and the abort goes on.
 pub fn report_host_aborts() {
@@ -324,17 +326,23 @@ pub fn report_host_aborts() {
             .iter()
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
-        let thread = std::thread::current();
-        larp_loader::log_crash(&format!(
-            "host abort (the process exits with code 3) on thread {:?} ({}): {}",
-            thread.id(),
-            thread.name().unwrap_or("unnamed"),
-            stack.join(" < ")
-        ));
+        larp_loader::log_crash(&host_abort_line(&std::thread::current(), &stack));
     }
     const SIGABRT: i32 = 22;
     // SAFETY: the C runtime's `signal` with a handler of the right type.
     unsafe { signal(SIGABRT, on_abort) };
+}
+
+/// The crash-log line for a host abort on `thread`, its stack innermost
+/// first.
+fn host_abort_line(thread: &std::thread::Thread, stack: &[String]) -> String {
+    format!(
+        "host abort (the process ends with exit code 3, or 0xC0000409 if the C runtime reports \
+         the fault) on thread {:?} ({}): {}",
+        thread.id(),
+        thread.name().unwrap_or("unnamed"),
+        stack.join(" < ")
+    )
 }
 
 /// The title's unhandled-exception filter. Ours stands in front of it and
