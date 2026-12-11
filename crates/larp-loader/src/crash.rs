@@ -1328,3 +1328,22 @@ mod readable_metadata_tests {
         assert_eq!(read_tls_block_words(base, 0), Some((valid_block, expected)));
     }
 }
+
+#[cfg(test)]
+mod path_name_tests {
+    use super::*;
+
+    #[test]
+    fn path_name_clamps_to_buffer() {
+        let buf = [7u16; 260];
+        // Valid length: the first `len` units, unchanged.
+        let got = path_name(&buf, 10);
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(|&u| u == 7));
+        // An out-of-range `len` would panic on `&buf[..len]` without the
+        // clamp; now the whole buffer comes back.
+        assert_eq!(path_name(&buf, 300).len(), 260);
+        assert_eq!(path_name(&buf, 260).len(), 260);
+        assert_eq!(path_name(&buf, 0).len(), 0);
+    }
+}
