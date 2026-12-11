@@ -591,7 +591,11 @@ fn dlssg_version() -> String {
 
 #[cfg(test)]
 mod dlssg_version_tests {
-    use super::{NO_UPSCALER, count_note, dlssg_version, dlssg_version_said, file_version, models_place, no_upscaler};
+    use super::{
+        LoadedDll, NO_UPSCALER, VersionMismatchCheck, count_note, dlssg_version,
+        dlssg_version_said, file_version, format_version, models_place, no_upscaler,
+        version_mismatch, version_mismatch_warning,
+    };
 
     /// A `VS_FIXEDFILEINFO` up to its file version.
     fn fixed(structure: u32, version: [u16; 4]) -> Vec<u8> {
@@ -735,6 +739,155 @@ mod dlssg_version_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn format_version_joins_all_four_parts() {
+        assert_eq!(format_version([310, 9, 16, 0]), "310.9.16.0");
+        assert_eq!(format_version([310, 2, 1, 0]), "310.2.1.0");
+        assert_eq!(format_version([3, 7, 20, 4]), "3.7.20.4");
+    }
+
+    #[test]
+    fn matching_dlss_versions_are_not_mismatched() {
+        assert!(!version_mismatch([310, 9, 16, 0], [310, 9, 16, 0]));
+        assert!(!version_mismatch([3, 7, 20, 4], [3, 7, 20, 4]));
+    }
+
+    #[test]
+    fn differing_dlss_and_dlssg_versions_are_mismatched() {
+        assert!(version_mismatch([310, 9, 16, 0], [310, 2, 1, 0]));
+        assert!(version_mismatch([310, 9, 16, 0], [310, 9, 15, 0]));
+        assert!(version_mismatch([310, 9, 16, 0], [310, 9, 16, 1]));
+        assert!(version_mismatch([3, 7, 20, 0], [310, 2, 1, 0]));
+    }
+
+    #[test]
+    fn version_mismatch_warning_names_both_paths_versions_and_remediation() {
+        let sr = LoadedDll {
+            path: r"Z:\larp\dlss\nvngx_dlss.dll".to_owned(),
+            version: [310, 9, 16, 0],
+        };
+        let fg_old = LoadedDll {
+            path: r"C:\windows\system32\nvngx_dlssg.dll".to_owned(),
+            version: [310, 2, 1, 0],
+        };
+        let fg_same = LoadedDll {
+            path: r"Z:\larp\dlss\nvngx_dlssg.dll".to_owned(),
+            version: [310, 9, 16, 0],
+        };
+
+        assert_eq!(
+            version_mismatch_warning(&sr, &fg_same, Some(r"Z:\larp\dlss"), true),
+            None
+        );
+
+        let warned_wine = version_mismatch_warning(&sr, &fg_old, Some(r"Z:\larp\dlss"), true)
+            .expect("mismatch warning on Wine");
+        assert!(warned_wine.contains("310.9.16.0"), "{warned_wine}");
+        assert!(warned_wine.contains("310.2.1.0"), "{warned_wine}");
+        assert!(warned_wine.contains(&sr.path), "{warned_wine}");
+        assert!(warned_wine.contains(&fg_old.path), "{warned_wine}");
+        assert!(warned_wine.contains("0xbad00005"), "{warned_wine}");
+        assert!(warned_wine.contains(r"Z:\larp\dlss"), "{warned_wine}");
+        assert!(warned_wine.contains("Wine/Proton"), "{warned_wine}");
+
+        let warned_win = version_mismatch_warning(&sr, &fg_old, None, false)
+            .expect("mismatch warning on native Windows");
+        assert!(warned_win.contains("larp.exe's folder"), "{warned_win}");
+        assert!(warned_win.contains("LARP_DLSS_PATH"), "{warned_win}");
+        assert!(!warned_win.contains("Wine/Proton"), "{warned_win}");
+    }
+
+    #[test]
+    fn mismatch_check_caches_present_dll_across_retries_until_companion_loads() {
+        use std::cell::Cell;
+
+        let sr = LoadedDll {
+            path: r"Z:\larp\dlss\nvngx_dlss.dll".to_owned(),
+            version: [310, 9, 16, 0],
+        };
+        let fg = LoadedDll {
+            path: r"C:\windows\system32\nvngx_dlssg.dll".to_owned(),
+            version: [310, 2, 1, 0],
+        };
+
+        let mut check = VersionMismatchCheck::new();
+        let sr_lookups = Cell::new(0usize);
+        let fg_lookups = Cell::new(0usize);
+        let fg_loaded = Cell::new(false);
+
+        let lookup = |name: &str| match name {
+            "nvngx_dlss.dll" => {
+                sr_lookups.set(sr_lookups.get() + 1);
+                Some(sr.clone())
+            }
+            "nvngx_dlssg.dll" => {
+                fg_lookups.set(fg_lookups.get() + 1);
+                fg_loaded.get().then(|| fg.clone())
+            }
+            other => panic!("unexpected module query: {other}"),
+        };
+
+        // First two retries: only nvngx_dlss.dll is loaded. It must be read once and cached.
+        assert!(check.evaluate(lookup, || panic!("folder queried early"), true).is_none());
+        assert!(check.evaluate(lookup, || panic!("folder queried early"), true).is_none());
+        assert!(!check.done);
+        assert_eq!(sr_lookups.get(), 1);
+        assert_eq!(fg_lookups.get(), 2);
+
+        // Third retry: companion DLL loads; cached SR metadata is reused and warning fires once.
+        fg_loaded.set(true);
+        let (sr_ver, fg_ver, msg) = check
+            .evaluate(lookup, || Some(r"Z:\larp\dlss".to_owned()), true)
+            .expect("mismatch warning once both DLLs are loaded");
+        assert_eq!(sr_ver, [310, 9, 16, 0]);
+        assert_eq!(fg_ver, [310, 2, 1, 0]);
+        assert!(msg.contains("310.9.16.0") && msg.contains("310.2.1.0"), "{msg}");
+        assert!(check.done);
+        assert_eq!(sr_lookups.get(), 1);
+        assert_eq!(fg_lookups.get(), 3);
+
+        // Subsequent retries after completion must perform zero lookups.
+        assert!(check.evaluate(lookup, || panic!("folder queried after done"), true).is_none());
+        assert_eq!(sr_lookups.get(), 1);
+        assert_eq!(fg_lookups.get(), 3);
+    }
+
+    #[test]
+    fn mismatch_check_does_not_reread_fg_dll_when_sr_is_never_loaded() {
+        let fg = LoadedDll {
+            path: r"C:\windows\system32\nvngx_dlssg.dll".to_owned(),
+            version: [310, 2, 1, 0],
+        };
+
+        let mut check = VersionMismatchCheck::new();
+        let mut sr_lookups = 0usize;
+        let mut fg_lookups = 0usize;
+
+        for _ in 0..8 {
+            let res = check.evaluate(
+                |name| match name {
+                    "nvngx_dlss.dll" => {
+                        sr_lookups += 1;
+                        None
+                    }
+                    "nvngx_dlssg.dll" => {
+                        fg_lookups += 1;
+                        Some(fg.clone())
+                    }
+                    other => panic!("unexpected module query: {other}"),
+                },
+                || panic!("folder queried while SR absent"),
+                false,
+            );
+            assert!(res.is_none());
+        }
+
+        // Only nvngx_dlss.dll (not loaded) is probed on retries; loaded nvngx_dlssg.dll is read once.
+        assert_eq!(sr_lookups, 8);
+        assert_eq!(fg_lookups, 1);
+        assert!(!check.done);
     }
 }
 
