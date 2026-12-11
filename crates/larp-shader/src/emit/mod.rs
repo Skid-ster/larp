@@ -805,6 +805,83 @@ thread_local! {
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The refusal text of [`BARRIER_IN_WIDE`].
+const BARRIER_IN_WIDE_WHAT: &str =
+    "a group barrier in a wave-wide branch in a thread group of several console waves";
+
+/// What [`widen`] stops with for a group barrier in a widened branch's region in a thread group
+/// of several console waves.
+const BARRIER_IN_WIDE: ShaderError = ShaderError::Unsupported {
+    offset: 0,
+    what: BARRIER_IN_WIDE_WHAT,
+};
+
+/// Whether a group barrier (`s_barrier`) is in a widened branch's region or its loop header
+/// reached again from that region. With an indirect exit, any group barrier is considered guarded.
+fn barrier_in_wide(
+    p: &ir::Program,
+    st: &structure::Structured,
+    wide: &std::collections::HashSet<usize>,
+) -> bool {
+    let barrier = |blk: &ir::Block| blk.insts.iter().any(|i| i.name() == "s_barrier");
+    if wide.is_empty() || !p.blocks.iter().any(barrier) {
+        return false;
+    }
+    let Some(regions) = lower::branch_regions(st, true) else {
+        return true;
+    };
+    let can_reach = |starts: &[usize], target: usize| -> bool {
+        let mut seen = vec![false; st.exits.len()];
+        let mut stack = Vec::new();
+        for &from in starts {
+            match st.exits.get(from) {
+                Some(&structure::LaneExit::Jump(t)) => stack.push(t),
+                Some(&structure::LaneExit::Branch { taken, not_taken, .. }) => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                Some(&structure::LaneExit::Indirect) => return true,
+                _ => {}
+            }
+        }
+        while let Some(u) = stack.pop() {
+            if u == target {
+                return true;
+            }
+            if u >= seen.len() {
+                return true;
+            }
+            if seen[u] {
+                continue;
+            }
+            seen[u] = true;
+            match st.exits[u] {
+                structure::LaneExit::Jump(t) => stack.push(t),
+                structure::LaneExit::Branch { taken, not_taken, .. } => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                structure::LaneExit::Indirect => return true,
+                _ => {}
+            }
+        }
+        false
+    };
+    regions.into_iter().filter(|(b, _)| wide.contains(b)).any(|(d, region)| {
+        region
+            .iter()
+            .enumerate()
+            .any(|(blk, &inside)| inside && p.blocks.get(blk).is_some_and(barrier))
+            || (p.blocks.get(d).is_some_and(barrier)
+                && (region.get(d).copied().unwrap_or(true) || {
+                    let starts: Vec<usize> = (0..st.exits.len())
+                        .filter(|&b| b == d || region.get(b).copied().unwrap_or(true))
+                        .collect();
+                    can_reach(&starts, d)
+                }))
+    })
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -812,6 +889,13 @@ thread_local! {
 /// it translates or a branch cannot be widened. Only where a thread group is one console
 /// wave: with several, the waves of a group would decide differently and a barrier inside
 /// such a branch would wait for threads that never come.
+///
+/// A program whose console waves are the host's (the first arm of [`widen_with`]) is taken
+/// wave-wide in a group of several waves too: each wave then takes a widened branch on its
+/// own, as the console's waves do, and nothing has the waves meet. That holds only while no
+/// group barrier (`s_barrier`) stands in a widened branch's region or a loop header it can
+/// reach again. A wave that skips the region or exits the loop could leave the others waiting.
+/// Widening then stops with [`BARRIER_IN_WIDE`] and `emit_forms` tries the program's other forms.
 ///
 /// `per_lane_resources`: the resources are tracked on the per-lane form of the program
 /// instead of the widened one. A waterfall loop is proven on what a lane knows where it
@@ -831,9 +915,11 @@ fn widen(
     widen_with(c, native, p, per_lane_resources, Vec::new(), first)
 }
 
-/// [`widen`], with the branches of `initial_wide` wide from the first round on. `first`: the
-/// caller's structure, IO and resources of `p` (`structure(p)`, no branch wide), taken for the
-/// first round when it has none wide rather than made again.
+/// [`widen`], with the branches of `initial_wide` wide from the first round on (stopping with
+/// [`BARRIER_IN_WIDE`] on the first round too when one holds a group barrier in a group of
+/// several console waves). `first`: the caller's structure, IO and resources of `p`
+/// (`structure(p)`, no branch wide), taken for the first round when it has none wide rather
+/// than made again.
 fn widen_with(
     c: &Container,
     native: &NativeProgram,
@@ -846,12 +932,21 @@ fn widen_with(
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
     };
+    #[cfg(test)]
+    WIDENED.set(0);
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && host_uses_wave32()) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         _ => return Err(NOT),
     }
+    // (a thread group of several console waves: see `widen`)
+    let several_waves = match native.io {
+        crate::native::StageIo::Cs(cs) => {
+            cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 }
+        }
+        _ => false,
+    };
     let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
@@ -878,6 +973,11 @@ fn widen_with(
                 (&made_st, &made_io, res)
             }
         };
+        if several_waves && barrier_in_wide(p, st, &wide) {
+            #[cfg(test)]
+            WIDENED.set(0);
+            return Err(BARRIER_IN_WIDE);
+        }
         lower::take_needs();
         let r = emit_program(c, native, p, st, io, res);
         let needs = lower::take_needs();
@@ -1242,8 +1342,6 @@ mod widen_tests {
     const S_BARRIER: u32 = 0xBF8A_0000;
     const VCC_LO: u32 = 106;
     const EXEC_LO: u32 = 126;
-    const BARRIER_IN_WIDE_WHAT: &str =
-        "a group barrier in a wave-wide branch in a thread group of several console waves";
 
     /// SOP1 `s_mov_b32 sdst, src0`.
     const fn s_mov_b32(sdst: u32, src0: u32) -> u32 {
@@ -1600,7 +1698,7 @@ mod widen_tests {
     /// With an `s_barrier` in the region, in a group of several console waves: a wave with no
     /// lane in the region would not reach the barrier the others wait at. Not taken wave-wide
     /// (both [`super::widen`] and seeded [`super::widen_with`] stop with
-    /// the BARRIER_IN_WIDE refusal); the per-lane form cannot read the SCC either, so the program
+    /// [`super::BARRIER_IN_WIDE`]); the per-lane form cannot read the SCC either, so the program
     /// is refused, not translated into a group barrier only some waves reach.
     #[test]
     fn an_scc_join_around_a_group_barrier_in_several_waves_is_refused_not_widened() {
@@ -1632,7 +1730,7 @@ mod widen_tests {
                             );
                             match result {
                                 Err(ShaderError::Unsupported { offset: 0, what })
-                                    if what == BARRIER_IN_WIDE_WHAT => {}
+                                    if what == super::BARRIER_IN_WIDE_WHAT => {}
                                 other => panic!(
                                     "host_wave32 {host_wave32}, {entry}, {threads} threads, wave64 {wave64}: expected BARRIER_IN_WIDE, got {:?}",
                                     other.map(|_| "translated"),
@@ -1655,6 +1753,21 @@ mod widen_tests {
                     }
                     let body = scc_in_loop(wave64, true);
                     let threads = wave_threads * 2;
+                    let b = build_fixture(&body, threads, wave64);
+                    let header = b
+                        .p
+                        .blocks
+                        .iter()
+                        .position(|block| block.insts.iter().any(|inst| inst.name() == "s_barrier"))
+                        .expect("loop header barrier");
+                    let wide: std::collections::HashSet<_> =
+                        initial_wide(&empty_container(), &b).into_iter().collect();
+                    assert!(wide.contains(&header), "the loop header must be widened");
+                    assert!(
+                        super::barrier_in_wide(&b.p, &b.st, &wide),
+                        "the backedge makes the header barrier conditional",
+                    );
+
                     for (entry, translate) in ENTRY_POINTS {
                         let result = translate(&body, threads, wave64);
                         assert_eq!(super::WIDENED.get(), 0, "{entry} widened a loop header barrier");
@@ -1663,7 +1776,7 @@ mod widen_tests {
                                 &result,
                                 Err(ShaderError::Unsupported { offset, what })
                                     if entry == "emit"
-                                        || (*offset == 0 && *what == BARRIER_IN_WIDE_WHAT)
+                                        || (*offset == 0 && *what == super::BARRIER_IN_WIDE_WHAT)
                             ),
                             "{entry}: expected barrier refusal, got {:?}",
                             result.map(|_| "translated"),
@@ -1687,4 +1800,84 @@ mod widen_tests {
         }
     }
 
+    #[test]
+    fn barrier_in_wide_fails_closed_on_indirect_exit_and_out_of_range_wide_index() {
+        let body = scc_in_loop(false, true);
+        let mut b = build_fixture(&body, 64, false);
+        let mut wide = std::collections::HashSet::new();
+        // Out-of-range block id in `wide` must not panic.
+        wide.insert(b.p.blocks.len() + 99);
+        assert!(!super::barrier_in_wide(&b.p, &b.st, &wide));
+
+        // Indirect exit in structured metadata must fail closed (true) when a barrier exists.
+        if let Some(exit) = b.st.exits.first_mut() {
+            *exit = structure::LaneExit::Indirect;
+        }
+        wide.clear();
+        wide.insert(0);
+        assert!(super::barrier_in_wide(&b.p, &b.st, &wide));
+    }
+
+    #[test]
+    fn barrier_in_wide_catches_backedge_through_post_dominator() {
+        // CFG shape from review: d (barrier) -> body/q, body -> q, q -> d or exit.
+        // q post-dominates d so branch_regions excludes q from d's region, yet q can
+        // branch back to d on the next iteration.
+        let body = scc_in_loop(false, true);
+        let base = build_fixture(&body, 64, false);
+        let barrier_block = base
+            .p
+            .blocks
+            .iter()
+            .find(|blk| blk.insts.iter().any(|i| i.name() == "s_barrier"))
+            .expect("barrier block")
+            .clone();
+        let plain_block = base
+            .p
+            .blocks
+            .iter()
+            .find(|blk| !blk.insts.iter().any(|i| i.name() == "s_barrier"))
+            .expect("plain block")
+            .clone();
+
+        let p = ir::Program {
+            blocks: vec![barrier_block, plain_block.clone(), plain_block.clone(), plain_block],
+            wave64: false,
+            vgprs: base.p.vgprs,
+            inputs: base.p.inputs.clone(),
+        };
+        let when = base
+            .st
+            .exits
+            .iter()
+            .find_map(|e| match e {
+                structure::LaneExit::Branch { when, .. } => Some(when.clone()),
+                _ => None,
+            })
+            .expect("branch condition");
+        let mut st = base.st.clone();
+        st.exits = vec![
+            structure::LaneExit::Branch { when: when.clone(), taken: 1, not_taken: 2 },
+            structure::LaneExit::Jump(2),
+            structure::LaneExit::Branch { when, taken: 0, not_taken: 3 },
+            structure::LaneExit::End,
+        ];
+        // Verify q=2 is indeed excluded from d=0's branch region.
+        let regions = super::lower::branch_regions(&st, true).expect("structured regions");
+        let (_, region0) = regions.iter().find(|(b, _)| *b == 0).expect("region for d=0");
+        assert!(!region0[2], "post-dominator q=2 must be outside d=0's region");
+
+        let wide: std::collections::HashSet<usize> = [0].into_iter().collect();
+        assert!(
+            super::barrier_in_wide(&p, &st, &wide),
+            "backedge through post-dominator q=2 back to barrier header d=0 must be refused",
+        );
+
+        // Negative control: without the backedge from q=2 to d=0, d=0 runs once unconditionally.
+        st.exits[2] = structure::LaneExit::Jump(3);
+        assert!(
+            !super::barrier_in_wide(&p, &st, &wide),
+            "acyclic post-dominator q=2 -> exit must not refuse widening",
+        );
+    }
 }
