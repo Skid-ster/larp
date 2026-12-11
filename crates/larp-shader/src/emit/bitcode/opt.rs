@@ -36,6 +36,13 @@
 //!   stays there. Not by the view's kind alone: a program can hold a
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
+//! - [`HOIST`]: a `dx.op.createHandleFromHeap` of a uniform index, its
+//!   `dx.op.annotateHandle`, and the pure instructions that cannot trap
+//!   its index is made from move up to a block that dominates them: out of
+//!   a loop whose blocks do not make the index, or to the nearest common
+//!   dominator of the blocks that make the same handle, where [`REUSE`]
+//!   makes the copies one. A handle is made, not read: making it on paths
+//!   that never use it reads and writes nothing.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -66,8 +73,11 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Uniform heap handles, and the pure instructions their index is made
+/// from, made once in a block above the loops and branches that use them.
+pub const HOIST: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -330,6 +340,54 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Per block: its immediate dominator (the entry's own; `usize::MAX`
+    /// for a block not reached).
+    idom: Vec<usize>,
+}
+
+/// Whether block `a` dominates block `b` (both reached; see [`Tree::idom`]).
+fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
+    if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
+        return false;
+    }
+    let mut cur = b;
+    loop {
+        if cur == a {
+            return true;
+        }
+        if cur == 0 {
+            return false;
+        }
+        cur = idom[cur];
+    }
+}
+
+/// [`HOIST`]: the shape of a handle and of the instructions its index is
+/// made from, so that copies in different blocks compare equal. A value
+/// [`Module::hoistable_index`] does not look through stays itself
+/// ([`HandleSig::Inst`]).
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum HandleSig {
+    Global(u32),
+    Func(u32),
+    Int(u32, u64),
+    Const(u32),
+    Inst(u32),
+    Bin(u8, Ty, Box<HandleSig>, Box<HandleSig>),
+    Cast(u8, Ty, Box<HandleSig>),
+    Extract(Box<HandleSig>, u32),
+    Call(u32, Vec<HandleSig>),
+}
+
+impl HandleSig {
+    fn nodes(&self) -> usize {
+        match self {
+            Self::Bin(_, _, a, b) => 1 + a.nodes() + b.nodes(),
+            Self::Cast(_, _, a) | Self::Extract(a, _) => 1 + a.nodes(),
+            Self::Call(_, args) => 1 + args.iter().map(Self::nodes).sum::<usize>(),
+            _ => 1,
+        }
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -457,16 +515,22 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
+        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | HOIST) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | HOIST) != 0 {
             let effects = effects.as_deref().expect("effects computed");
+            let merges = passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0;
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
-                let mut changed = self.merge(passes, effects);
+                // Handles first: the copies lifted to one block are one
+                // value for this round's [`REUSE`].
+                let mut changed = passes & HOIST != 0 && self.hoist_handles();
+                if merges {
+                    changed |= self.merge(passes, effects);
+                }
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
@@ -604,6 +668,7 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
     }
 
@@ -969,6 +1034,400 @@ impl Module {
             Op::Phi(_) => Effect::Lanes,
             Op::Call(f, _) => effects[*f as usize],
         }
+    }
+
+    /// Whether instruction `i` is a pure operation whose value is the same
+    /// wherever it runs, and which does not trap on a value a branch
+    /// excluded: [`HOIST`] moves the instructions a handle's index is made
+    /// from above the branches that make it, so they run on paths that
+    /// never reached them.
+    fn hoistable_index(&self, i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, _) => false,
+            // A shift by the width or more has no defined result.
+            Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, _, amount) => self
+                .int_k(*amount)
+                .zip(self.int_bits(self.insts[i as usize].ty))
+                .is_some_and(|((_, k), bits)| k < u64::from(bits)),
+            Op::Bin(..) | Op::Cast(..) | Op::Extract(..) => true,
+            Op::Call(f, args) => {
+                let full = self.funcs[*f as usize].name.as_str();
+                let name = full.strip_prefix("dx.op.").unwrap_or(full);
+                match name {
+                    // A constant row does not prove that the CBV is accessible
+                    // above the branch or loop guard protecting the load.
+                    name if name.starts_with("cbufferLoadLegacy") => false,
+                    name if name.starts_with("createHandleForLib")
+                        || name == "createHandleFromBinding" =>
+                    {
+                        true
+                    }
+                    // `IMax`, `IMin`, `UMax`, `UMin` (37-40): the clamps of
+                    // a heap index.
+                    "binary.i32" => args
+                        .first()
+                        .and_then(|&op| self.int_k(op))
+                        .is_some_and(|(_, op)| matches!(op, 37..=40)),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// [`HOIST`]: the [`HandleSig`] of `v`, looking through at most
+    /// `rem_depth` instructions [`Self::hoistable_index`] takes.
+    fn handle_sig(
+        &self,
+        v: V,
+        rem_depth: u8,
+        memo: &mut [Option<HandleSig>],
+        remaining: &mut usize,
+    ) -> Option<HandleSig> {
+        if let V::Inst(op) = v
+            && rem_depth > 0
+            && self.hoistable_index(op)
+        {
+            if let Some(cached) = &memo[op as usize] {
+                *remaining = remaining.checked_sub(cached.nodes())?;
+                return Some(cached.clone());
+            }
+            let sig = self.inst_handle_sig_bounded(op, rem_depth - 1, memo, remaining)?;
+            memo[op as usize] = Some(sig.clone());
+            return Some(sig);
+        }
+        *remaining = remaining.checked_sub(1)?;
+        Some(match v {
+            V::Global(g) => HandleSig::Global(g),
+            V::Func(f) => HandleSig::Func(f),
+            V::Const(c) => match self.int_k(v) {
+                Some((bits, k)) => HandleSig::Int(bits, k),
+                None => HandleSig::Const(c),
+            },
+            V::Inst(op) => HandleSig::Inst(op),
+        })
+    }
+
+    /// [`HOIST`]: the [`HandleSig`] of instruction `i` itself.
+    fn inst_handle_sig(
+        &self,
+        i: u32,
+        rem_depth: u8,
+        memo: &mut [Option<HandleSig>],
+    ) -> Option<HandleSig> {
+        // A shared index DAG can expand exponentially even at a fixed recursion
+        // depth. Charge cached subtrees too, before cloning them.
+        self.inst_handle_sig_bounded(i, rem_depth, memo, &mut 256)
+    }
+
+    fn inst_handle_sig_bounded(
+        &self,
+        i: u32,
+        rem_depth: u8,
+        memo: &mut [Option<HandleSig>],
+        remaining: &mut usize,
+    ) -> Option<HandleSig> {
+        *remaining = remaining.checked_sub(1)?;
+        let inst = &self.insts[i as usize];
+        Some(match &inst.op {
+            Op::Bin(op, a, b) => {
+                let mut sa = self.handle_sig(*a, rem_depth, memo, remaining)?;
+                let mut sb = self.handle_sig(*b, rem_depth, memo, remaining)?;
+                let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                    && self.int_bits(inst.ty).is_some();
+                if commutes && sb < sa {
+                    std::mem::swap(&mut sa, &mut sb);
+                }
+                HandleSig::Bin(*op as u8, inst.ty, Box::new(sa), Box::new(sb))
+            }
+            Op::Cast(op, a) => {
+                let sa = self.handle_sig(*a, rem_depth, memo, remaining)?;
+                HandleSig::Cast(*op as u8, inst.ty, Box::new(sa))
+            }
+            Op::Extract(a, n) => {
+                let sa = self.handle_sig(*a, rem_depth, memo, remaining)?;
+                HandleSig::Extract(Box::new(sa), *n)
+            }
+            Op::Call(f, args) => {
+                let mut sargs = Vec::with_capacity(args.len());
+                for &a in args {
+                    sargs.push(self.handle_sig(a, rem_depth, memo, remaining)?);
+                }
+                HandleSig::Call(*f, sargs)
+            }
+            _ => return None,
+        })
+    }
+
+    /// [`HOIST`]: the greatest dominator-tree depth of the blocks that make
+    /// the values `v` is made from, looking through at most `rem_depth`
+    /// instructions [`Self::hoistable_index`] takes (`None`: one is made in
+    /// a block not reached).
+    fn min_handle_depth(
+        &self,
+        v: V,
+        rem_depth: u8,
+        def_block: &[usize],
+        depth: &[usize],
+        memo: &mut [Option<Option<usize>>],
+    ) -> Option<usize> {
+        let V::Inst(op) = v else {
+            return Some(0);
+        };
+        let b = def_block[op as usize];
+        if b == usize::MAX {
+            return None;
+        }
+        if rem_depth == 0 || !self.hoistable_index(op) {
+            return Some(depth[b]);
+        }
+        if let Some(cached) = memo[op as usize] {
+            return cached;
+        }
+        let mut need = Some(0usize);
+        for_each_operand(&self.insts[op as usize].op, |child| {
+            let Some(cur) = need else { return };
+            need = self
+                .min_handle_depth(child, rem_depth - 1, def_block, depth, memo)
+                .map(|d| cur.max(d));
+        });
+        memo[op as usize] = Some(need);
+        need
+    }
+
+    /// [`HOIST`]: moves a `dx.op.createHandleFromHeap` of a uniform index,
+    /// its `dx.op.annotateHandle` and the instructions its index is made
+    /// from (those [`Self::hoistable_index`] takes) up the dominator tree:
+    /// out of the natural loops whose blocks make none of the values it is
+    /// made from, and, where several blocks make the same handle, to their
+    /// nearest common dominator. Returns whether anything moved.
+    fn hoist_handles(&mut self) -> bool {
+        if self.blocks.len() <= 1 {
+            return false;
+        }
+        let Some(heap) = self
+            .funcs
+            .iter()
+            .position(|f| f.name == "dx.op.createHandleFromHeap")
+        else {
+            return false;
+        };
+        let heap = heap as u32;
+        let annotate = self.funcs.iter().position(|f| f.name == "dx.op.annotateHandle");
+        // A heap handle whose index is uniform (`nonUniformIndex` false).
+        let uniform = |m: &Self, i: u32| {
+            matches!(&m.insts[i as usize].op, Op::Call(f, args)
+                if *f == heap && args.len() >= 4 && m.int_k(args[3]).is_some_and(|(_, k)| k == 0))
+        };
+        if !self
+            .blocks
+            .iter()
+            .any(|b| b.body.iter().any(|&i| uniform(self, i)))
+        {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let mut depth = vec![0usize; n];
+        let mut stack = vec![0usize];
+        while let Some(b) = stack.pop() {
+            for &c in &tree.children[b] {
+                depth[c] = depth[b] + 1;
+                stack.push(c);
+            }
+        }
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+        // Natural loops: per header, the blocks of its back edges' loops.
+        let mut loops: Vec<(usize, Vec<bool>)> = Vec::new();
+        for &b in &tree.order {
+            for &h in successors(self.blocks[b].term).iter() {
+                if !dominates(&tree.idom, h, b) {
+                    continue;
+                }
+                let at = match loops.iter().position(|l| l.0 == h) {
+                    Some(at) => at,
+                    None => {
+                        let mut blocks = vec![false; n];
+                        blocks[h] = true;
+                        loops.push((h, blocks));
+                        loops.len() - 1
+                    }
+                };
+                let mut lstack = vec![b];
+                while let Some(x) = lstack.pop() {
+                    if !loops[at].1[x] {
+                        loops[at].1[x] = true;
+                        lstack.extend(tree.preds[x].iter().copied());
+                    }
+                }
+            }
+        }
+        let common = |mut a: usize, mut b: usize| {
+            while depth[a] > depth[b] {
+                a = tree.idom[a];
+            }
+            while depth[b] > depth[a] {
+                b = tree.idom[b];
+            }
+            while a != b {
+                a = tree.idom[a];
+                b = tree.idom[b];
+            }
+            a
+        };
+
+        let mut handles: Vec<(u32, usize, HandleSig)> = Vec::new();
+        let mut groups: FxHashMap<HandleSig, usize> = FxHashMap::default();
+        let mut sig_memo: Vec<Option<HandleSig>> = vec![None; self.insts.len()];
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                if uniform(self, i)
+                    && let Some(sig) = self.inst_handle_sig(i, 16, &mut sig_memo)
+                {
+                    groups
+                        .entry(sig.clone())
+                        .and_modify(|dom| *dom = common(*dom, b))
+                        .or_insert(b);
+                    handles.push((i, b, sig));
+                }
+            }
+        }
+        if handles.is_empty() {
+            return false;
+        }
+
+        let mut depth_memo: Vec<Option<Option<usize>>> = vec![None; self.insts.len()];
+        let handle_min_depth = |h: u32, memo: &mut [Option<Option<usize>>]| -> Option<usize> {
+            let mut need = Some(0usize);
+            for_each_operand(&self.insts[h as usize].op, |child| {
+                let Some(cur) = need else { return };
+                need = self
+                    .min_handle_depth(child, 16, &def_block, &depth, memo)
+                    .map(|d| cur.max(d));
+            });
+            need
+        };
+
+        // Per instruction: the block it is to move to, the shallowest so far.
+        let mut goals: Vec<Option<usize>> = vec![None; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let tighten = |goals: &mut [Option<usize>], inst: u32, cand: usize| -> bool {
+            match goals[inst as usize] {
+                Some(old) if depth[cand] >= depth[old] => false,
+                _ => {
+                    goals[inst as usize] = Some(cand);
+                    true
+                }
+            }
+        };
+
+        for (h, b, sig) in handles {
+            let Some(min_d) = handle_min_depth(h, &mut depth_memo) else {
+                continue;
+            };
+            let mut goal: Option<usize> = None;
+            // The same handle made in other blocks: their common dominator,
+            // where every value it is made from is already made.
+            if let Some(&lca) = groups.get(&sig)
+                && min_d <= depth[lca]
+                && depth[lca] < depth[b]
+            {
+                goal = Some(lca);
+            }
+            // Out of every loop whose blocks make none of its values.
+            for (header, in_loop) in &loops {
+                if !in_loop[b] || *header == 0 {
+                    continue;
+                }
+                let exit_dom = tree.idom[*header];
+                if exit_dom != usize::MAX
+                    && min_d <= depth[exit_dom]
+                    && depth[exit_dom] < depth[b]
+                    && goal.is_none_or(|g| depth[exit_dom] < depth[g])
+                {
+                    goal = Some(exit_dom);
+                }
+            }
+            if let Some(g) = goal
+                && tighten(&mut goals, h, g)
+            {
+                work.push(h);
+            }
+        }
+        if work.is_empty() {
+            return false;
+        }
+        // A moved handle's annotation goes with it.
+        if let Some(annotate) = annotate {
+            for &b in &tree.order {
+                for &i in &self.blocks[b].body {
+                    if let Op::Call(f, args) = &self.insts[i as usize].op
+                        && *f as usize == annotate
+                        && let Some(&V::Inst(h)) = args.get(1)
+                        && let Some(g) = goals[h as usize]
+                    {
+                        tighten(&mut goals, i, g);
+                    }
+                }
+            }
+        }
+        // And the instructions its index is made from.
+        while let Some(i) = work.pop() {
+            let Some(g) = goals[i as usize] else { continue };
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                let V::Inst(op) = v else { return };
+                if def_block[op as usize] == usize::MAX || !self.hoistable_index(op) {
+                    return;
+                }
+                if tighten(&mut goals, op, g) {
+                    work.push(op);
+                }
+            });
+        }
+        // Dominators first, each block's body in order: an operand moves to
+        // its block before the instruction that reads it. An instruction
+        // goes no higher than the deepest block an operand of it is made in.
+        let mut moved = false;
+        for &b in &tree.order {
+            if b == 0 {
+                continue;
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = Vec::with_capacity(body.len());
+            for i in body {
+                let Some(mut target) = goals[i as usize] else {
+                    kept.push(i);
+                    continue;
+                };
+                let mut ok = true;
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    let V::Inst(op) = v else { return };
+                    match def_block[op as usize] {
+                        usize::MAX => ok = false,
+                        ob if depth[ob] > depth[target] => target = ob,
+                        _ => {}
+                    }
+                });
+                if !ok
+                    || target == b
+                    || depth[target] >= depth[b]
+                    || !dominates(&tree.idom, target, b)
+                {
+                    kept.push(i);
+                    continue;
+                }
+                self.blocks[target].body.push(i);
+                def_block[i as usize] = target;
+                moved = true;
+            }
+            self.blocks[b].body = kept;
+        }
+        moved
     }
 
     /// Whether the program holds a store to a buffer or an atomic (texture
