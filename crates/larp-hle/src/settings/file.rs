@@ -20,15 +20,18 @@ pub(super) struct Entry<'a> {
 /// and where its inline comment starts, if it has one.
 ///
 /// As before, a `;` or `#` anywhere in a plain value starts a comment
-/// (`x;note`, `x ; note`). A value in double quotes is read up to the closing
-/// quote, so it can hold either: `"D:\My #1 games\cache" ; mine` is the
-/// folder and a comment. A value with no closing quote is read the plain
-/// way. The menu's save writes quotes itself when a value needs them
-/// ([`written`]).
+/// (`x;note`, `x ; note`). A value in double quotes is read up to its
+/// closing quote, so it can hold either: `"D:\My #1 games\cache" ; mine` is
+/// the folder and a comment. The closing quote is the last quote followed
+/// only by spaces or a comment, so a value may hold quotes itself
+/// (`""a" b"` is `"a" b`). A value with no such quote (`"a"junk`, `"no end`)
+/// is read the plain way, whole up to its comment. The menu's save writes
+/// quotes itself when a value needs them ([`written`]), and what it writes
+/// always reads back.
 fn split_value(value: &str) -> (&str, Option<usize>) {
     let start = value.len() - value.trim_start().len();
     if let Some(rest) = value[start..].strip_prefix('"')
-        && let Some(end) = rest.find('"')
+        && let Some(end) = rest.rmatch_indices('"').map(|(at, _)| at).find(|&at| ends_value(&rest[at + 1..]))
     {
         let after = start + 1 + end + 1;
         let comment = value[after..].find([';', '#']).map(|at| after + at);
@@ -36,6 +39,13 @@ fn split_value(value: &str) -> (&str, Option<usize>) {
     }
     let comment = value.find([';', '#']);
     (value[..comment.unwrap_or(value.len())].trim(), comment)
+}
+
+/// Whether `after`, the text after a quote, lets that quote close a quoted
+/// value: nothing but spaces, or spaces and then a comment.
+fn ends_value(after: &str) -> bool {
+    let t = after.trim_start();
+    t.is_empty() || t.starts_with([';', '#'])
 }
 
 /// `value` as the menu's save writes it: in double quotes when, written
