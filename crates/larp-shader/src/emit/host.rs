@@ -67,6 +67,21 @@ fn err(e: windows::core::Error) -> String {
 }
 
 impl Host {
+    /// DXVK can return its first hardware adapter from EnumWarpAdapter.
+    /// Reject that substitution when the caller explicitly asks for WARP.
+    pub(crate) fn warp_adapter(factory: &IDXGIFactory4) -> Result<IDXGIAdapter1, String> {
+        // SAFETY: both COM calls return owned values and take no input pointers.
+        let adapter: IDXGIAdapter1 = unsafe { factory.EnumWarpAdapter() }.map_err(err)?;
+        let desc = unsafe { adapter.GetDesc1() }.map_err(err)?;
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+            return Err(format!(
+                "WARP unavailable: DXGI returned {:04x}:{:04x} with adapter flags {:#x}",
+                desc.VendorId, desc.DeviceId, desc.Flags
+            ));
+        }
+        Ok(adapter)
+    }
+
     /// The default adapter, or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
         let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
@@ -86,7 +101,7 @@ impl Host {
             if warp {
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+                let adapter = Host::warp_adapter(&factory)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
