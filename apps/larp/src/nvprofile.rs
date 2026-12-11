@@ -416,6 +416,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn describe_keeps_whole_mib_reports_byte_identical() {
+        assert_eq!(describe(Some(1024 << 20)), "1024 MiB (0x40000000)");
+        assert_eq!(describe(Some(2048 << 20)), "2048 MiB (0x80000000)");
+        assert_eq!(describe(None), "not set (the driver's 512 MiB)");
+    }
+
+    #[test]
+    fn describe_shows_a_fractional_heap_exactly() {
+        assert_eq!(describe(Some(1_835_008)), "1.75 MiB (0x001C0000)");
+        assert_eq!(describe(Some(1_835_009)), "1.75 MiB (0x001C0001)");
+        assert_eq!(heap_mib(1_835_008), 2);
+        assert_eq!(heap_mib(1024 << 20), 1024);
+        assert_eq!(heap_mib(2048 << 20), 2048);
+    }
+
+    #[test]
     fn a_refused_write_asks_for_an_administrator_prompt() {
         let refused = write_failed("NvAPI_DRS_SetSetting", INVALID_USER_PRIVILEGE).to_string();
         assert!(refused.contains("administrator prompt"), "{refused}");
