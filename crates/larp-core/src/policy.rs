@@ -75,7 +75,15 @@ const MAX_SYMLINK_HOPS: u32 = 40;
 /// not exist yet can still be compared.
 fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
     let mut hops = MAX_SYMLINK_HOPS;
-    resolve_inner(path, &mut hops)
+    // Errors deep in a link chain name the link target being resolved;
+    // report the path the caller asked about instead.
+    resolve_inner(path, &mut hops).map_err(|err| match err {
+        PolicyError::Io { source, .. } => PolicyError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+        other => other,
+    })
 }
 
 fn resolve_inner(path: &Path, hops: &mut u32) -> Result<PathBuf, PolicyError> {
@@ -158,7 +166,15 @@ fn expand_tail(
             Ok(metadata) => metadata.file_type().is_symlink(),
             // Not there yet (or under a missing/file component): the
             // plain missing-tail case, appended lexically as before.
-            Err(_) => false,
+            Err(err) if is_absent(&err) => false,
+            // Permission denied, I/O failure, ...: the component could not
+            // be inspected, so it may be a link into the repo. Fail closed.
+            Err(source) => {
+                return Err(PolicyError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
         };
         if !is_symlink {
             current = candidate;
@@ -186,6 +202,19 @@ fn expand_tail(
         current = resolve_inner(&target, hops)?;
     }
     Ok(current)
+}
+
+/// Whether a `symlink_metadata` failure means there is no entry at the path.
+///
+/// `NotFound` is the plain missing component. `NotADirectory` means an
+/// earlier component is a regular file, so nothing can exist below it and
+/// there is no link to follow. Every other error means the entry could not
+/// be inspected, which the guard must not treat as "not a symlink".
+fn is_absent(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 #[cfg(test)]
