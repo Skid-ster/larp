@@ -597,3 +597,22 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         slot_views: Vec::new(),
     }
 }
+
+#[cfg(test)]
+#[test]
+fn explicit_warp_selection_requires_a_software_adapter() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: DXGI returns owned interfaces and a copied description.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let enumerated = factory.EnumWarpAdapter::<IDXGIAdapter1>().and_then(|adapter| adapter.GetDesc1());
+        let selected = Host::warp_adapter(&factory);
+        match enumerated {
+            Ok(desc) if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 => {
+                let actual = selected.expect("software adapter is available").GetDesc1().unwrap();
+                assert_eq!(actual.AdapterLuid, desc.AdapterLuid);
+            }
+            _ => assert!(selected.is_err(), "explicit WARP accepted a substitute adapter"),
+        }
+    }
+}
