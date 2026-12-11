@@ -793,7 +793,15 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+    use super::{IN_PARTS, PART, SPLIT, SOURCE, make_for, record_clamp_at};
+
+    #[test]
+    fn split_covers_the_final_gather_at_4k() {
+        // Authored characterization test (upstream diff 2c855224 carries no test hunk):
+        // four parts must hold the 259,200-group final gather at 3840x2160.
+        assert_eq!(SPLIT, 4);
+        assert!(u64::from(SPLIT) * u64::from(PART) >= 259_200);
+    }
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
