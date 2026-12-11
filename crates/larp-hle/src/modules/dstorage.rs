@@ -1702,6 +1702,28 @@ mod queue_tests {
         assert!(STAGING >= 256 << 20);
     }
 
+    #[test]
+    fn staging_mb_is_clamped_to_the_documented_range() {
+        assert_eq!(staging_mb(Some("16")), Some(16));
+        assert_eq!(staging_mb(Some("512")), Some(512));
+        assert_eq!(staging_mb(Some("15")), Some(16));
+        assert_eq!(staging_mb(Some("513")), Some(512));
+        assert_eq!(staging_mb(Some(" 100 ")), Some(100));
+    }
+
+    #[test]
+    fn a_staging_size_past_u64_clamps_like_a_valid_huge_one() {
+        // u64::MAX, 2^64, and u128::MAX: past the old parse width a value
+        // used to fall through to the title's size instead of clamping.
+        assert_eq!(staging_mb(Some("18446744073709551615")), Some(512));
+        assert_eq!(staging_mb(Some("18446744073709551616")), Some(512));
+        assert_eq!(staging_mb(Some("340282366920938463463374607431768211455")), Some(512));
+        assert_eq!(staging_mb(Some("abc")), None);
+        assert_eq!(staging_mb(Some("-5")), None);
+        assert_eq!(staging_mb(Some("")), None);
+        assert_eq!(staging_mb(None), None);
+    }
+
     fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
         let mut raw = std::ptr::null_mut();
