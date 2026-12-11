@@ -396,6 +396,16 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
 }
 
 #[cfg(test)]
+#[test]
+fn pause_hooks_are_not_installed_without_the_dispatcher() {
+    assert_eq!(
+        install_pause_after_dispatcher(Err("slot write failed"), || panic!("pause hooks ran")),
+        Err("slot write failed"),
+    );
+    assert_eq!(install_pause_after_dispatcher(Ok(()), || Ok(())), Ok(()));
+}
+
+#[cfg(test)]
 mod pipeline_residency_tests {
     use super::keep_graphics_pipelines;
     use std::ffi::OsStr;
