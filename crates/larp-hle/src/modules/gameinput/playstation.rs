@@ -1126,6 +1126,39 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
     Sony::of(vendor, product)
 }
 
+/// Read every XInput slot first: a takeover must release its HID owner before
+/// even the lowest vacant slot tries to claim that device in this poll.
+#[cfg(any(windows, test))]
+pub(super) fn read_xinput_slots<T>(
+    mut read: impl FnMut(usize) -> Option<T>,
+    mut release_hid: impl FnMut(usize),
+) -> [Option<T>; super::PADS] {
+    std::array::from_fn(|slot| {
+        let state = read(slot);
+        if state.is_some() {
+            release_hid(slot);
+        }
+        state
+    })
+}
+
+/// Keep the device already routed to this slot, or take an unclaimed HID pad.
+#[cfg(any(windows, test))]
+pub(super) fn hid_for_slot(
+    slot: usize,
+    pads: &[(u64, PadState)],
+    owner: impl Fn(usize) -> u64,
+) -> Option<(u64, PadState)> {
+    if pads.is_empty() {
+        return None;
+    }
+    let current = owner(slot);
+    pads.iter()
+        .find(|(id, _)| *id == current)
+        .or_else(|| pads.iter().find(|(id, _)| !(0..super::PADS).any(|i| owner(i) == *id)))
+        .copied()
+}
+
 /// XInput does not identify the corresponding physical HID device. Prefer
 /// it in automatic mode. If both sources are requested, retain the slot of
 /// every connected HID pad unless that slot has been claimed by XInput.
