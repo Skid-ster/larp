@@ -665,6 +665,78 @@ pub const SETTINGS: &[Setting] = &[
 ];
 
 #[cfg(test)]
+mod picture_effect_tests {
+    use super::{Kind, SETTINGS, Setting, Target, When};
+
+    fn option(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"))
+    }
+
+    #[test]
+    fn the_screen_effects_are_switches_of_the_menu_and_the_file_with_no_variable() {
+        for (key, target) in
+            [("vignette", Target::Vignette), ("film_grain", Target::FilmGrain), ("lens_flares", Target::LensFlares)]
+        {
+            let s = option(key);
+            assert_eq!(s.target, target);
+            // F10 and settings.ini only: no variable for a look of the title's.
+            assert_eq!(s.env, None);
+            assert_eq!(s.when, When::Now);
+            assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+            // Left at default, the effect is as the title draws it.
+            assert_eq!(target.layer_default(), Some("on"));
+            assert!(!target.in_block());
+        }
+    }
+
+    #[test]
+    fn motion_blur_is_the_titles_own_field_and_has_no_variable() {
+        let s = option("motion_blur");
+        assert_eq!(s.target, Target::Field { at: 0x56C, kind: Kind::Bool });
+        assert_eq!(s.env, None);
+        // A field's default is the title's value.
+        assert_eq!(s.target.layer_default(), None);
+    }
+
+    #[test]
+    fn the_hdr_rows_are_the_variables_and_their_ranges() {
+        let hdr = option("hdr");
+        assert_eq!((hdr.target, hdr.env), (Target::HdrOutput, Some("LARP_HDR")));
+        assert!(matches!(hdr.when, When::Start(_)));
+        assert_eq!(hdr.target.layer_default(), Some("off"));
+        let white = option("hdr_paper_white");
+        assert_eq!((white.target, white.env, white.when), (Target::HdrPaperWhite, Some("LARP_HDR_PAPER_WHITE"), When::Now));
+        assert!(white.choices.iter().all(|c| (80.0..=500.0).contains(&c.value)));
+        // The default the layer has with nothing set is among the choices.
+        assert!(white.choices.iter().any(|c| c.value == 150.0));
+        let peak = option("hdr_peak_nits");
+        assert_eq!((peak.target, peak.env), (Target::HdrPeakNits, Some("LARP_HDR_MAX_NITS")));
+        assert!(matches!(peak.when, When::Start(_)));
+        assert!(peak.choices.iter().all(|c| (200.0..=10_000.0).contains(&c.value)));
+        for s in [hdr, white, peak] {
+            assert!(!s.target.in_block());
+        }
+    }
+}
+
+#[cfg(test)]
+mod weather_fix_tests {
+    use super::{SETTINGS, Target, When};
+
+    #[test]
+    fn the_weather_fix_is_a_switch_of_the_menu_the_file_and_its_variable_read_at_start() {
+        let s = SETTINGS.iter().find(|s| s.key == "weather_fix").expect("weather_fix is no option");
+        assert_eq!((s.target, s.env), (Target::WeatherFix, Some("LARP_WEATHER_FIX")));
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        // The hook is placed before the title runs, or not at all.
+        assert!(matches!(s.when, When::Start(_)));
+        // The layer's own: nothing of it goes into the title's settings block.
+        assert!(!s.target.in_block());
+        assert!(s.target.layer_default().is_some());
+    }
+}
+
+#[cfg(test)]
 mod when_tests {
     use super::{SETTINGS, When};
 
