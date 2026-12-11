@@ -1307,6 +1307,9 @@ mod tests {
         assert!(r.u16().is_err());
     }
 
+    /// Pins the size gate in `parse_with` that keeps every slice reaching
+    /// the `Reader` exactly `TABLES_SIZE` long (this passed before the
+    /// `Reader` became fallible too).
     #[test]
     fn parse_with_rejects_wrong_size() {
         assert!(Tables::parse_with(&BUILTIN[..BUILTIN.len() - 1], false).is_err());
