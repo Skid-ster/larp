@@ -3366,6 +3366,85 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
     }
 
+    /// 9soqko, 2026-12-09: on a bike, Tab opened the item wheel but Q (its
+    /// "next panel" RB prompt) did nothing, because Q was the radio key there.
+    #[test]
+    fn vehicle_keys_keep_their_on_foot_action_while_the_wheel_key_is_held() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let tab_q = [ks(0x09), ks(b'Q')];
+        // At the wheel, Tab + Q is LB + RB (switch the wheel's panel), not LB + D-pad Left.
+        assert_eq!(eval_buttons(&b, &tab_q, 0, true, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Q alone at the wheel is still the radio / vehicle menu.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        // On foot nothing changes.
+        assert_eq!(eval_buttons(&b, &tab_q, 0, false, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Tab + H at the wheel: H has no on-foot action, so no headlights (B) either.
+        assert_eq!(eval_buttons(&b, &[ks(0x09), ks(b'H')], 0, true, false, false), LEFT_SHOULDER);
+    }
+
+    /// #3227 / #3449: in a non-gameplay vehicle camera (Cinematic Camera, shop
+    /// menus) Classic PC Ctrl is B, Shift is L3, and the left stick is left alone.
+    /// From #3247 by guhttps.
+    #[test]
+    fn lean_keys_keep_their_bindings_in_non_gameplay_vehicle_cameras() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        for vk in [0xA2u8, 0xA3] {
+            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, true, false);
+            assert_eq!(buttons, B);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.25);
+            apply_driving_overrides(&b, &[ks(vk)], 0, false, true, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, 0.25, "no lean in a non-gameplay camera");
+            // With the gameplay camera Ctrl still only leans.
+            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, false, false);
+            assert_eq!(buttons, 0);
+            apply_driving_overrides(&b, &[ks(vk)], 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, -1.0);
+        }
+        assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, true, true, false), LEFT_STICK);
+    }
+
+    /// The radial wheel guard covers the triggers only: with the gameplay
+    /// camera, Shift / Ctrl still lean while the wheel is open, and in a
+    /// non-gameplay camera they do not lean with it open either.
+    #[test]
+    fn the_radial_wheel_leaves_the_lean_to_the_camera() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        for (vk, lean) in [(0xA0u8, 1.0), (0xA2, -1.0)] {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.25);
+            apply_driving_overrides(
+                &b,
+                &[ks(vk)],
+                0,
+                true,
+                false,
+                &mut buttons,
+                &mut lt,
+                &mut rt,
+                &mut ly,
+            );
+            assert_eq!(
+                ly, lean,
+                "lean with the wheel open, gameplay camera ({vk:#x})"
+            );
+            let mut ly = 0.25;
+            apply_driving_overrides(
+                &b,
+                &[ks(vk)],
+                0,
+                true,
+                true,
+                &mut buttons,
+                &mut lt,
+                &mut rt,
+                &mut ly,
+            );
+            assert_eq!(
+                ly, 0.25,
+                "no lean with the wheel open, non-gameplay camera ({vk:#x})"
+            );
+        }
+    }
+
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
     #[test]
     fn the_gas_and_brake_rows_name_the_keyboard_driving_toggle() {
