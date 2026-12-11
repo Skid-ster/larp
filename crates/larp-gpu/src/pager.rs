@@ -1241,6 +1241,130 @@ fn title_use() -> (u64, u64) {
     }
 }
 
+
+/// The shortest time between two lines of content given up once the session's
+/// first has gone out at INFO.
+const GIVEN_UP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Content given up since the last line about it, so a pool losing pages shows
+/// in the log of every build (the frame line below is DEBUG only, and its own
+/// window counters are compiled out of a release build) without a line each
+/// second.
+///
+/// The first line of a session is INFO and the rest DEBUG, because giving
+/// pages back is **routine**: [`crate::streamed::placed`] discards the
+/// texture pages of every chunk it places, so a healthy pool feeding a moving
+/// camera does this constantly. Said at INFO every minute it would bury the
+/// file it is meant to help read, and it would stop meaning "something went
+/// missing". One INFO line states the fact once; the rate is what the log is
+/// for, and `LARP_LOG` can turn the rest on.
+struct GivenUp {
+    /// When the last line was said; `None` before the first.
+    said: Option<std::time::Instant>,
+    /// [`crate::mips::given_up_bytes`] as of the last report.
+    seen: u64,
+    /// Bytes given up since the last line: added to at each report, said
+    /// (and reset) when the line goes out.
+    pending: u64,
+}
+
+impl GivenUp {
+    const fn new() -> Self {
+        Self { said: None, seen: 0, pending: 0 }
+    }
+
+    /// Adds one report's total and returns the bytes to say now with the
+    /// time since the last line (`None` for the first) and whether this is
+    /// the session's first line, at most once a [`GIVEN_UP_EVERY`]; the bytes
+    /// start again from zero once said.
+    fn note(
+        &mut self,
+        now: std::time::Instant,
+        total: u64,
+    ) -> Option<(u64, Option<std::time::Duration>, bool)> {
+        // Saturating: the total counts from the start, so this cannot go
+        // back, but a garbage figure must not panic a debug build.
+        self.pending = self.pending.saturating_add(total.saturating_sub(self.seen));
+        // Monotonic even if two reports arrive out of order: a caller samples
+        // the total before taking the lock, so an older sample can reach
+        // `note` after a newer one. Setting `seen` backwards would make the
+        // next report count the same bytes again (a double count in a line
+        // meant to be conservative). The total only ever rises, so the larger
+        // sample is always the newer one.
+        self.seen = self.seen.max(total);
+        if self.pending == 0 {
+            return None;
+        }
+        let since = self.said.map(|s| now.saturating_duration_since(s));
+        let first = self.said.is_none();
+        if since.is_some_and(|d| d < GIVEN_UP_EVERY) {
+            return None;
+        }
+        self.said = Some(now);
+        Some((std::mem::take(&mut self.pending), since, first))
+    }
+}
+
+static GIVEN_UP: Mutex<GivenUp> = Mutex::new(GivenUp::new());
+
+/// Takes this report's [`crate::mips::given_up_bytes`] and returns the bytes
+/// given up to say now, or `None` if no line is due.
+///
+/// The lock is taken on every report, with no atomics in front of it. A
+/// fast path that skipped the lock when "nothing moved and nothing is held"
+/// cannot be made correct with two relaxed counters: a report can read
+/// `held = false` before another thread's report sets `held = true` and
+/// advances `seen`, then read that new `seen`, and skip the lock while bytes
+/// are held for a line. If the total never rose again those bytes would
+/// never be said. One counter would have to carry both facts, i.e. be the
+/// same lock under another name.
+///
+/// What the unlock costs is nothing worth the care: [`line`] runs off the
+/// meter's frame, so this is a few times a second on the presenter's own
+/// thread, and `note` returns before doing any work when there is nothing to
+/// say.
+///
+/// The window figure has to be a difference taken here. `mips` counts the
+/// total since the start in every build ([`crate::mips::given_up_bytes`]),
+/// but the per-window counters for the same quantity beside it
+/// (`DISCARDED_BYTES`, `RESET_BYTES`) are compiled out of a release build
+/// (`crate::mips::add`), and the one line that prints them is DEBUG.
+fn given_up_since(
+    now: std::time::Instant,
+) -> Option<(u64, Option<std::time::Duration>, bool)> {
+    let total = crate::mips::given_up_bytes();
+    let mut g = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    // `note` keeps `seen` monotonic itself, so a sample taken before another
+    // caller's is harmless: it adds nothing and says nothing.
+    g.note(now, total)
+}
+
+/// The line of `bytes` of loaded textures' pages given up `since` the last
+/// line (`None`: since the process started).
+///
+/// It does not say whether anything was also refused for the budget: that
+/// has a line of its own (#631), and guessing here could contradict it. What
+/// it does say is where the bytes went, because that is the part a reader of
+/// the log would otherwise have to infer from silence.
+///
+/// The first line counts from process start, not from the layer's start:
+/// [`crate::mips::given_up_bytes`] is a plain atomic that begins at zero, and
+/// nothing seeds it, so the only interval the first figure can honestly be is
+/// the whole process's.
+fn given_up_line(bytes: u64, since: Option<std::time::Duration>) -> String {
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let since = since.map_or_else(
+        || "since the process started".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: {:.1} MB of loaded textures' pages given up to the system {since}; those bytes are still \
+         committed and their textures are on the card, so a texture read again from there is fetched from storage \
+         rather than found in the PC's memory",
+        mb(bytes)
+    )
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -1268,6 +1392,20 @@ pub(crate) fn line(frames: f64) {
         let (used, budget) = title_use();
         let from = budget_from(BUDGET_FROM.load(Relaxed));
         tracing::info!("{}", refusals_line(r, since, used, budget, from));
+    }
+    // Content the pool gave back to the system while refusing nothing: the
+    // case the refusal line above (#631) cannot cover, and the common one once
+    // the pool rests at its budget rather than above it. Above the DEBUG return
+    // below, so it can be said in every build - at INFO once a session, since
+    // `crate::streamed::placed` gives pages up routinely and a repeating INFO
+    // line would both bury the log and stop meaning anything; every later
+    // line is DEBUG.
+    if let Some((bytes, since, first)) = given_up_since(std::time::Instant::now()) {
+        if first {
+            tracing::info!("{}", given_up_line(bytes, since));
+        } else {
+            tracing::debug!("{}", given_up_line(bytes, since));
+        }
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
