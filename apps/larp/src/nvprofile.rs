@@ -448,4 +448,61 @@ mod tests {
         let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
         assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
     }
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn status_reads_every_exe_when_all_queries_succeed() {
+        let (mut queried, mut emitted) = (Vec::new(), Vec::<String>::new());
+        report_each(
+            &names(&["larp.exe", "other.exe"]),
+            |exe| {
+                queried.push(exe.to_string());
+                Ok(())
+            },
+            |row| emitted.push(row.to_string()),
+        )
+        .unwrap();
+        assert_eq!(queried, ["larp.exe", "other.exe"]);
+        assert!(emitted.is_empty(), "{emitted:?}");
+    }
+
+    #[test]
+    fn a_failed_query_is_reported_and_the_exes_after_it_are_still_read() {
+        let (mut queried, mut emitted) = (Vec::new(), Vec::<String>::new());
+        let err = report_each(
+            &names(&["larp.exe", "other.exe", "third.exe"]),
+            |exe| {
+                queried.push(exe.to_string());
+                if exe == "other.exe" {
+                    bail!("NvAPI_DRS_FindApplicationByName(other.exe) failed (-1)");
+                }
+                Ok(())
+            },
+            |row| emitted.push(row.to_string()),
+        )
+        .expect_err("a failed query must fail the command");
+        assert_eq!(queried, ["larp.exe", "other.exe", "third.exe"]);
+        assert_eq!(
+            emitted,
+            ["other.exe: could not be read (NvAPI_DRS_FindApplicationByName(other.exe) failed (-1))"]
+        );
+        assert_eq!(err.to_string(), "1 of 3 profile queries failed");
+    }
+
+    #[test]
+    fn every_failed_query_gets_a_row() {
+        let mut emitted = Vec::<String>::new();
+        let err = report_each(
+            &names(&["larp.exe", "other.exe"]),
+            |exe| bail!("NvAPI_DRS_GetSetting({exe}) failed (-160)"),
+            |row| emitted.push(row.to_string()),
+        )
+        .expect_err("all failed");
+        assert_eq!(emitted.len(), 2);
+        assert!(emitted[0].starts_with("larp.exe: could not be read ("), "{emitted:?}");
+        assert!(emitted[1].starts_with("other.exe: could not be read ("), "{emitted:?}");
+        assert_eq!(err.to_string(), "2 of 2 profile queries failed");
+    }
 }
