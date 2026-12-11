@@ -731,6 +731,12 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// Where the picture is in a back buffer of `size`: the part `bars` (the
+/// window's aspect viewport) covers, or all of it where there are no bars.
+fn picture_in(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
+    bars.map_or(abi::Extent::sized(size), |v| picture_extent(&v))
+}
+
 /// The back buffer's pixels a viewport covers (the pixels whose centres
 /// are inside it), as Streamline's extent.
 fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
@@ -787,7 +793,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             // bars included, so they miss the picture and every edge that moves
             // gets a halo in the generated frames (a 2560x1440 swap chain on a
             // 3440x1440 monitor: each vector 1.34x too wide).
-            let picture = crate::planes::aspect_viewport(size).map(|v| picture_extent(&v)).unwrap_or_default();
+            let picture = picture_in(crate::planes::aspect_viewport(size), size);
             let tags = [
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
