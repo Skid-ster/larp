@@ -43,19 +43,20 @@ static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 /// zeros until [`reserved`].
 static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
-/// A live allocation and the eager-commit bytes currently credited to it in `COUNTS[0]`.
+/// A live allocation and the eager-commit bytes credited to it in `COUNTS[0]`.
+/// Credits are per range, so a shared page can be counted more than once.
 struct LiveRange {
     len: usize,
-    committed_bytes: u64,
+    eager_commit_credit: u64,
 }
 
 /// Live allocations by address.
 static LIVE: Mutex<BTreeMap<usize, LiveRange>> = Mutex::new(BTreeMap::new());
-/// Bytes committed now and at most, pages committed by the handler, and
-/// commits the host refused; then, since [`figures`] last took them, the
-/// commits of [`allocated`], nanoseconds in them, the decommits of
-/// [`freeing`] and nanoseconds in them (each under the live allocations'
-/// lock, in every build).
+/// Eager-commit credits for live ranges now and at most (a shared page may
+/// count once per range), pages committed by the handler, and commits the
+/// host refused; then, since [`figures`] last took them, the commits of
+/// [`allocated`], nanoseconds in them, the decommits of [`freeing`] and
+/// nanoseconds in them (each under the live allocations' lock, in every build).
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 const COMMITS: usize = 4;
 const COMMIT_NS: usize = 5;
@@ -122,11 +123,11 @@ fn commit_and_track(
         at,
         LiveRange {
             len,
-            committed_bytes: 0,
+            eager_commit_credit: 0,
         },
-    ) && previous.committed_bytes > 0
+    ) && previous.eager_commit_credit > 0
     {
-        committed.fetch_sub(previous.committed_bytes, Relaxed);
+        committed.fetch_sub(previous.eager_commit_credit, Relaxed);
     }
     if !commit(from, to - from) {
         return false;
@@ -134,7 +135,7 @@ fn commit_and_track(
     let bytes = (to - from) as u64;
     live.get_mut(&at)
         .expect("the range was just inserted")
-        .committed_bytes = bytes;
+        .eager_commit_credit = bytes;
     let now = committed.fetch_add(bytes, Relaxed) + bytes;
     peak.fetch_max(now, Relaxed);
     true
@@ -162,8 +163,8 @@ fn untrack_and_decommit_range(
     let from = span_from.max(below);
     let to = span_to.min(above & !(PAGE - 1));
     let range = live.remove(&at)?;
-    if range.committed_bytes > 0 {
-        committed.fetch_sub(range.committed_bytes, Relaxed);
+    if range.eager_commit_credit > 0 {
+        committed.fetch_sub(range.eager_commit_credit, Relaxed);
     }
     Some((from, to))
 }
@@ -219,12 +220,13 @@ pub fn freeing(allocator: usize, at: usize) {
     }
 }
 
-/// Bytes of the heap committed for live allocations now and at most (a
-/// page two allocations share counted for each), pages the handler
-/// committed for an access outside a live allocation, and commits the host
-/// refused; then per frame since the last call, commits, milliseconds in
-/// them, decommits and milliseconds in them. `None` while the heap is the
-/// title's own commit.
+/// Per-range eager-commit credits for live allocations now and at most (a
+/// page shared by allocations is counted once for each range), pages the
+/// handler committed for an access outside a live allocation, and commits
+/// the host refused; then per frame since the last call, commits, milliseconds
+/// in them, decommits and milliseconds in them. These diagnostic credits are
+/// not a unique-page total or a budget measurement. `None` while the heap is
+/// the title's own commit.
 pub(crate) fn figures() -> Option<([u64; 4], [f64; 4])> {
     if RANGE[0].load(Relaxed) == 0 {
         return None;
