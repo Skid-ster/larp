@@ -15,8 +15,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
-    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread,
+    ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+    THREAD_SUSPEND_RESUME,
 };
 
 use crate::crash::{MAX_FRAMES, locate, unwind_copy};
@@ -123,6 +124,30 @@ pub fn dump_stacks() {
     }
 }
 
+/// Reads `(StackBase, StackLimit)` from a thread's `NT_TIB` (`teb + 8`,
+/// `teb + 0x10`) through `ReadProcessMemory`, so an unmapped TEB of an
+/// exiting thread fails cleanly instead of faulting inside the stack dumper.
+fn read_stack_bounds(teb: *const usize) -> Option<(usize, usize)> {
+    if teb.is_null() {
+        return None;
+    }
+    let base_ptr = (teb as usize).checked_add(size_of::<usize>())?;
+    let mut bounds = [0usize; 2];
+    let mut read = 0usize;
+    // SAFETY: reads our own process through the kernel into a stack buffer;
+    // fails cleanly with 0 if `teb` was unmapped as the thread exited.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            base_ptr as *const c_void,
+            bounds.as_mut_ptr().cast(),
+            size_of::<[usize; 2]>(),
+            &mut read,
+        )
+    } != 0;
+    (ok && read == size_of::<[usize; 2]>()).then_some((bounds[0], bounds[1]))
+}
+
 /// The thread's frames and its current and base scheduling priority (0-31).
 fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
@@ -150,9 +175,6 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     if status != 0 || info.teb.is_null() {
         return (frames, (0, 0));
     }
-    // SAFETY: the TEB of a live thread of this process: its NT_TIB holds
-    // the stack base at +8 and the stack limit at +0x10.
-    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
@@ -171,7 +193,9 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
             if SuspendThread(thread) == u32::MAX {
                 return;
             }
-            if GetThreadContext(thread, &mut context.0) != 0 {
+            if GetThreadContext(thread, &mut context.0) != 0
+                && let Some((high, low)) = read_stack_bounds(info.teb)
+            {
                 let rsp = context.0.Rsp as usize;
                 let want = high.saturating_sub(rsp).min(COPY_BYTES);
                 let mut read = 0usize;
