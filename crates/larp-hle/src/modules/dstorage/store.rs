@@ -165,7 +165,9 @@ struct Loc {
 
 impl Loc {
     fn record_len(&self) -> u64 {
-        (RECORD_HEAD + self.path_len as usize + self.len as usize) as u64
+        // In u64, not usize: a corrupt index record's `path_len` and `len`
+        // must not wrap the sum (and thus the bounds check) on 32-bit.
+        RECORD_HEAD as u64 + u64::from(self.path_len) + u64::from(self.len)
     }
 }
 
