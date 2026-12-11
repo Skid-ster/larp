@@ -432,4 +432,33 @@ mod tests {
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
     }
+
+    #[test]
+    fn interface_u_scale_maps_the_plane_over_wider_and_taller_outputs() {
+        // 32:9 and 21:9 native outputs: the 16:9 plane is the middle part.
+        assert_eq!(interface_u_scale([5120, 1440], [3840, 2160]), 2.0);
+        assert!((interface_u_scale([3440, 1440], [3840, 2160]) - 3440.0 / 2560.0).abs() < 1e-6);
+        // 16:9 outputs keep the plane over the whole target.
+        assert_eq!(interface_u_scale([3840, 2160], [3840, 2160]), 0.0);
+        assert_eq!(interface_u_scale([2560, 1440], [3840, 2160]), 0.0);
+        // A 16:10 output crops the plane's sides, as the widened viewport did.
+        assert!((interface_u_scale([1920, 1200], [3840, 2160]) - 0.9).abs() < 1e-6);
+        assert!((interface_u_scale([2560, 1600], [3840, 2160]) - 0.9).abs() < 1e-6);
+        // A plane that is not 16:9, or an empty size, is left alone.
+        assert_eq!(interface_u_scale([5120, 1440], [5120, 1440]), 0.0);
+        assert_eq!(interface_u_scale([5120, 1440], [0, 0]), 0.0);
+        assert_eq!(interface_u_scale([0, 0], [3840, 2160]), 0.0);
+    }
+
+    #[test]
+    fn maps_interface_only_for_the_blended_plane_at_the_native_output() {
+        let native = Some((5120, 1440));
+        assert!(maps_interface(true, false, native, [5120, 1440]));
+        // the scene plane, a HUD layout of the user's, no native output, or
+        // a back buffer of another size (a resize in flight) is left alone
+        assert!(!maps_interface(false, false, native, [5120, 1440]));
+        assert!(!maps_interface(true, true, native, [5120, 1440]));
+        assert!(!maps_interface(true, false, None, [5120, 1440]));
+        assert!(!maps_interface(true, false, native, [3440, 1440]));
+    }
 }
