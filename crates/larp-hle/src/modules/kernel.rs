@@ -677,7 +677,7 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    use super::wide_to_code_page;
+    use super::{host_abort_line, wide_to_code_page};
 
     #[test]
     fn module_filename_a_uses_the_requested_ansi_code_page() {
@@ -686,4 +686,23 @@ mod tests {
             b"C:\\Larp\\caf\xe9.exe"
         );
     }
-}
+    #[test]
+    fn host_abort_line_names_both_ways_the_process_ends() {
+        let stack = ["larp.exe+0x10".to_owned(), "ucrtbase.dll+0x20".to_owned()];
+        let victim = std::thread::Builder::new().name("victim".to_owned());
+        let (line, id) = victim
+            .spawn(move || {
+                let thread = std::thread::current();
+                (host_abort_line(&thread, &stack), thread.id())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "host abort (the process ends with exit code 3, or 0xC0000409 if the C runtime \
+                 reports the fault) on thread {id:?} (victim): larp.exe+0x10 < ucrtbase.dll+0x20"
+            )
+        );
+    }}
