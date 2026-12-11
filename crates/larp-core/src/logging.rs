@@ -93,7 +93,8 @@ fn filter(larp: Option<String>, rust: Option<String>) -> EnvFilter {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT, filter};
+    use super::{DEFAULT, filter, filter_to};
+    use std::io::Write;
     use tracing_subscriber::filter::LevelFilter;
 
     fn read(larp: Option<&str>, rust: Option<&str>) -> String {
@@ -128,5 +129,60 @@ mod tests {
         assert_eq!(read(Some("warn"), Some("trace")), "warn");
         assert_eq!(read(None, Some("trace")), "trace");
         assert_eq!(read(None, None), DEFAULT);
+    }
+
+    fn read_warning(larp: Option<&str>, rust: Option<&str>) -> (String, String) {
+        let mut buf = Vec::new();
+        let f = filter_to(larp.map(str::to_owned), rust.map(str::to_owned), &mut buf);
+        (f.to_string(), String::from_utf8(buf).expect("UTF-8 warning"))
+    }
+
+    #[test]
+    fn an_unparseable_value_warns_and_falls_back_to_default() {
+        let (filter, warning) = read_warning(Some("larp_gpu=trac"), None);
+        assert_eq!(filter, DEFAULT);
+        assert!(warning.contains("\"larp_gpu=trac\""));
+        assert!(warning.contains("default filter"));
+    }
+
+    #[test]
+    fn the_selected_value_is_the_one_reported() {
+        // LARP_LOG wins, so a good RUST_LOG does not rescue a bad LARP_LOG.
+        let (filter, warning) = read_warning(Some("larp_gpu=trac"), Some("warn"));
+        assert_eq!(filter, DEFAULT);
+        assert!(warning.contains("larp_gpu=trac"));
+        // A bad RUST_LOG behind an unset LARP_LOG is reported too.
+        let (_, warning) = read_warning(Some(" "), Some("larp_gpu=trac"));
+        assert!(warning.contains("larp_gpu=trac"));
+    }
+
+    #[test]
+    fn unset_empty_and_valid_values_do_not_warn() {
+        for (larp, rust) in [
+            (None, None),
+            (Some(""), None),
+            (Some("  "), Some("")),
+            (Some("info "), None),
+            (None, Some("warn")),
+        ] {
+            let (_, warning) = read_warning(larp, rust);
+            assert!(warning.is_empty(), "{larp:?}/{rust:?} warned: {warning}");
+        }
+    }
+
+    #[test]
+    fn the_warning_survives_a_broken_stderr() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // Must not panic when stderr is closed.
+        let f = filter_to(Some("larp_gpu=trac".into()), None, &mut Broken);
+        assert_eq!(f.to_string(), DEFAULT);
     }
 }
