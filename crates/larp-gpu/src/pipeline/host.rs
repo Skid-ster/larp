@@ -1627,3 +1627,208 @@ mod quad_mask_tests {
         assert!(!GraphicsState::default().takes_quad_mask());
     }
 }
+
+#[cfg(test)]
+mod replacement_fallback_tests {
+    use super::*;
+    use larp_shader::{HwStage, emit::{HostShader, UserData}};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::core::s;
+
+    fn host_shader(stage: HwStage, dxil: Vec<u8>, user_data_count: u32) -> HostShader {
+        HostShader {
+            stage,
+            dxil,
+            user_data: (0..user_data_count)
+                .map(|i| UserData {
+                    index: i,
+                    root: larp_shader::RootType::Table,
+                    slot: 0,
+                    dword: i,
+                })
+                .collect(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn translated(stage: HwStage, dxil: Vec<u8>, user_data_count: u32, replaced: bool) -> Translated {
+        Translated {
+            host: host_shader(stage, dxil, user_data_count),
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced,
+        }
+    }
+
+    #[test]
+    fn quad_mask_without_pixel_uses_fallback_vertex_translation() {
+        let replaced_dxil = vec![1, 2, 3];
+        let fallback_dxil = vec![4, 5, 6];
+        // With no title pixel shader, quad=true synthesizes one from the
+        // first (vertex/mesh) stage. Its source must follow that stage on retry.
+        let vertex = Shader::for_test(
+            "vertex",
+            "0000000000000001",
+            translated(HwStage::Vs, replaced_dxil.clone(), 0, true),
+            Some(translated(HwStage::Vs, fallback_dxil.clone(), 0, false)),
+        );
+        assert_eq!(
+            super::super::quad_mask_source(&vertex, false).unwrap().host.dxil,
+            replaced_dxil
+        );
+        assert_eq!(
+            super::super::quad_mask_source(&vertex, true).unwrap().host.dxil,
+            fallback_dxil
+        );
+    }
+
+    #[test]
+    fn refused_replacement_falls_back_to_translated_stage_on_healthy_device() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("device");
+        let vs_code = crate::host::compile(
+            "struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+             Out main(uint id : SV_VertexID) {
+                 Out o; o.pos = float4(0, 0, 0, 1); o.uv = float2(0, 0); return o;
+             }",
+            s!("main"),
+            s!("vs_5_1"),
+        )
+        .expect("vs");
+        let ps_original = crate::host::compile(
+            "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+                 return float4(uv, 0, 1);
+             }",
+            s!("main"),
+            s!("ps_5_1"),
+        )
+        .expect("ps_original");
+        let ps_mismatched = crate::host::compile(
+            "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD1) : SV_Target {
+                 return float4(uv, 0, 1);
+             }",
+            s!("main"),
+            s!("ps_5_1"),
+        )
+        .expect("ps_mismatched");
+
+        let vs = Shader::for_test("vertex", "0000000000000001", translated(HwStage::Vs, vs_code.clone(), 0, false), None);
+        let ps = Shader::for_test(
+            "pixel",
+            "0000000000000002",
+            translated(HwStage::Ps, ps_mismatched.clone(), 0, true),
+            Some(translated(HwStage::Ps, ps_original.clone(), 1, false)),
+        );
+
+        let mut g = GraphicsState::default();
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.depth.DepthEnable = false.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        // Distinct user_data size on the translated fallback proves the retry
+        // rebuilds bindings, root signature, and blob identity from it.
+        let fallback_pso = HostPipeline::make_on(
+            &device,
+            false,
+            false,
+            false,
+            || {},
+            &[vs.clone(), ps.clone()],
+            Some(&g),
+            false,
+        )
+        .expect("healthy device should fall back to translated PS after replacement is refused");
+        let fallback_blob = super::super::blobs::take_last_name().expect("fallback blob name");
+
+        assert!(!fallback_pso.stages[1].translated().replaced);
+        assert_eq!(fallback_pso.stages[1].translated().host.dxil, ps_original);
+        assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));
+        assert!(!fallback_pso.stages[1].heap_structures);
+        let cached_fallback = ps.translate_unreplaced(false).expect("fallback translation cached on Shader");
+        assert!(std::ptr::eq(fallback_pso.stages[1].translated(), cached_fallback));
+
+        // A second distinct PSO for the same shader must share the cached translation.
+        let original_sample_mask = g.sample_mask;
+        g.sample_mask ^= 1;
+        let repeated_pso = HostPipeline::make_on(
+            &device,
+            false,
+            false,
+            false,
+            || {},
+            &[vs.clone(), ps.clone()],
+            Some(&g),
+            false,
+        )
+        .expect("second PSO should reuse the cached fallback translation");
+        assert!(std::ptr::eq(cached_fallback, repeated_pso.stages[1].translated()));
+        g.sample_mask = original_sample_mask;
+
+        // Compare against building directly with the unreplaced PS: blob identity must match.
+        let direct_ps = Shader::for_test(
+            "pixel",
+            "0000000000000002",
+            translated(HwStage::Ps, ps_original.clone(), 1, false),
+            None,
+        );
+        let _direct_pso = HostPipeline::make_on(
+            &device,
+            false,
+            false,
+            false,
+            || {},
+            &[vs, direct_ps],
+            Some(&g),
+            false,
+        )
+        .expect("direct unreplaced PS builds");
+        let direct_blob = super::super::blobs::take_last_name().expect("direct blob name");
+        assert_eq!(fallback_blob, direct_blob, "fallback must use the translated stage's blob identity");
+
+        // An unreplaced mismatch must not trigger a fallback translation.
+        let unreplaced_ps = Shader::for_test(
+            "pixel",
+            "0000000000000003",
+            translated(HwStage::Ps, ps_mismatched, 0, false),
+            None,
+        );
+        let refused = HostPipeline::make_on(
+            &device,
+            false,
+            false,
+            false,
+            || {},
+            &[
+                Shader::for_test("vertex", "0000000000000001", translated(HwStage::Vs, vs_code, 0, false), None),
+                unreplaced_ps.clone(),
+            ],
+            Some(&g),
+            false,
+        );
+        assert!(refused.is_none());
+        assert!(unreplaced_ps.unreplaced.get().is_none(), "unreplaced mismatch must not attempt a fallback translation");
+        assert!(!should_retry_without_replacement(false, true));
+        assert!(!should_retry_without_replacement(true, false));
+        assert!(should_retry_without_replacement(true, true));
+    }
+}
