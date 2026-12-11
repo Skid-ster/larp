@@ -3174,6 +3174,21 @@ mod tests {
         assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
     }
 
+    #[test]
+    fn the_clip_is_checked_at_most_every_50_ms_unless_forced() {
+        assert!(clip_check_due(1_000_000, 0, false));
+        assert!(!clip_check_due(1_000_000 + CLIP_CHECK_US - 1, 1_000_000, false));
+        assert!(clip_check_due(1_000_000 + CLIP_CHECK_US, 1_000_000, false));
+        assert!(clip_check_due(1_000_001, 1_000_000, true));
+    }
+
+    #[test]
+    fn a_minimized_window_has_no_centre_to_clip_to() {
+        assert_eq!(client_centre(0, 0, 3440, 1440), Some((1720, 720)));
+        assert_eq!(client_centre(0, 0, 0, 0), None);
+        assert_eq!(client_centre(10, 10, 10, 500), None);
+    }
+
     fn ks(vk: u8) -> KeyState {
         KeyState {
             virtual_key: vk,
