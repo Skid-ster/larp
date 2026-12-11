@@ -1627,4 +1627,190 @@ mod tests {
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
     }
+
+    static REFRESH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn for_each_missing_matches_reference_across_layouts() {
+        fn collect(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            for_each_missing(parts, a, b, |x, y| out.push((x, y)));
+            out
+        }
+
+        assert_eq!(collect(&[], 10, 10), vec![]);
+        assert_eq!(collect(&[], 20, 10), vec![]);
+        assert_eq!(collect(&[], 10, 50), vec![(10, 50)]);
+        // Single covering interval fast path
+        assert_eq!(collect(&[(10, 50)], 10, 50), vec![]);
+        assert_eq!(collect(&[(0, 100)], 10, 50), vec![]);
+        // Partial single interval
+        assert_eq!(collect(&[(0, 20)], 10, 50), vec![(20, 50)]);
+        assert_eq!(collect(&[(30, 60)], 10, 50), vec![(10, 30)]);
+        assert_eq!(collect(&[(20, 40)], 10, 50), vec![(10, 20), (40, 50)]);
+        // Multiple intervals with gaps and contiguous full coverage
+        assert_eq!(
+            collect(&[(0, 5), (15, 25), (35, 45), (60, 70)], 10, 50),
+            vec![(10, 15), (25, 35), (45, 50)]
+        );
+        assert_eq!(collect(&[(10, 30), (30, 50)], 10, 50), vec![]);
+    }
+
+    #[test]
+    fn refresh_scoped_eviction_and_batch_mark_preserve_outside_entries() {
+        let _serial = REFRESH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x5_0000_0000usize;
+        end(base, base + 0x2_0000, Ended::Released);
+
+        let g1 = make(Class::WcHeap, base + 0x1000, base + 0x3000, base, "t1");
+        let _g2 = make(Class::WcHeap, base + 0x5000, base + 0x7000, base, "t2");
+        let _g_out = make(Class::WcHeap, base + 0x1_0000, base + 0x1_2000, base + 0x1_0000, "out");
+
+        let held = Held::default();
+        // Warm outside range first so we verify scoped eviction never drops entries outside [from, to).
+        let (plain_out, copied_out) =
+            refresh(&held, base + 0x1_0000, base + 0x1_2000, Path::Refresh, |a, b| b - a).unwrap();
+        assert!(plain_out.is_empty());
+        assert_eq!(copied_out, 0x2000);
+
+        // First refresh spanning plain gaps + two WcHeap finals copies both and batches mark_batch.
+        let mut copied_ranges = Vec::new();
+        let (plain, copied) = refresh(&held, base, base + 0x8000, Path::Refresh, |a, b| {
+            copied_ranges.push((a, b));
+            b - a
+        })
+        .unwrap();
+        assert_eq!(plain, vec![(base, base + 0x1000), (base + 0x3000, base + 0x5000), (base + 0x7000, base + 0x8000)]);
+        assert_eq!(copied_ranges, vec![(base + 0x1000, base + 0x3000), (base + 0x5000, base + 0x7000)]);
+        assert_eq!(copied, 0x4000);
+
+        // Second refresh is a steady-state hit: 0 bytes copied.
+        let (plain2, copied2) = refresh(&held, base, base + 0x8000, Path::Refresh, |_, _| {
+            panic!("already held ranges must not be re-copied")
+        })
+        .unwrap();
+        assert_eq!(plain2, plain);
+        assert_eq!(copied2, 0);
+
+        // End the first range and replace the second with a new generation:
+        // stale entry for g1 must be evicted, g2's entry must reuse its Vec slot at the new generation,
+        // and the outside entry at base+0x1_0000 must remain intact.
+        end(base + 0x1000, base + 0x3000, Ended::Released);
+        let g2_new = make(Class::WcHeap, base + 0x5000, base + 0x7000, base, "t2-new");
+        assert_ne!(g1, g2_new);
+
+        let mut copied3 = Vec::new();
+        let (plain3, bytes3) = refresh(&held, base, base + 0x8000, Path::Refresh, |a, b| {
+            copied3.push((a, b));
+            b - a
+        })
+        .unwrap();
+        assert_eq!(plain3, vec![(base, base + 0x5000), (base + 0x7000, base + 0x8000)]);
+        assert_eq!(copied3, vec![(base + 0x5000, base + 0x7000)]);
+        assert_eq!(bytes3, 0x2000);
+
+        {
+            let h = held.lock();
+            assert!(!h.contains_key(&(base + 0x1000)), "ended entry inside [from, to) must be evicted");
+            assert_eq!(h.get(&(base + 0x5000)).map(|e| e.0), Some(g2_new));
+            assert!(h.contains_key(&(base + 0x1_0000)), "entry outside [from, to) must be preserved");
+        }
+
+        // Outside entry still hits with 0 copies.
+        let (_, c_out2) = refresh(&held, base + 0x1_0000, base + 0x1_2000, Path::Refresh, |_, _| {
+            panic!("outside entry should remain cached")
+        })
+        .unwrap();
+        assert_eq!(c_out2, 0);
+
+        end(base, base + 0x2_0000, Ended::Released);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_finals_refresh_scoped_vs_retain() {
+        use std::time::Instant;
+
+        let _serial = REFRESH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x6_0000_0000usize;
+        let count = 2_000usize;
+        end(base, base + count * 0x2000, Ended::Released);
+
+        for i in 0..count {
+            let a = base + i * 0x2000;
+            make(Class::WcHeap, a, a + 0x1000, a, "bench");
+        }
+        let held_new = Held::default();
+        let held_old = Held::default();
+        for i in 0..count {
+            let a = base + i * 0x2000;
+            let _ = refresh(&held_new, a, a + 0x1000, Path::Refresh, |x, y| y - x);
+            let _ = refresh(&held_old, a, a + 0x1000, Path::Refresh, |x, y| y - x);
+        }
+
+        fn old_refresh_hit(held: &Held, from: usize, to: usize) -> usize {
+            if !touches(from, to) {
+                return 0;
+            }
+            let fs = overlapping(&finals().map, from, to);
+            if fs.is_empty() {
+                return 0;
+            }
+            let mut plain = Vec::new();
+            let mut upload = Vec::new();
+            {
+                let mut h = held.lock();
+                h.retain(|&start, (generation, _)| {
+                    !(from <= start && start < to)
+                        || fs.iter().any(|f| f.start == start && f.generation == *generation)
+                });
+                let mut at = from;
+                for f in &fs {
+                    let (a, b) = (f.start.max(from), f.end.min(to));
+                    if at < a {
+                        plain.push((at, a));
+                    }
+                    let entry = h.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
+                    if entry.0 != f.generation {
+                        *entry = (f.generation, Vec::new());
+                    }
+                    let mut wanted = Vec::new();
+                    for_each_missing(&entry.1, a, b, |x, y| wanted.push((x, y)));
+                    upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
+                    at = b;
+                }
+                if at < to {
+                    plain.push((at, to));
+                }
+            }
+            plain.len() + upload.len()
+        }
+
+        let iters = 5_000usize;
+        let t0 = Instant::now();
+        let mut sink = 0usize;
+        for i in 0..iters {
+            let a = base + (i % count) * 0x2000;
+            sink = sink.wrapping_add(old_refresh_hit(&held_old, a, a + 0x1000));
+        }
+        let old_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        for i in 0..iters {
+            let a = base + (i % count) * 0x2000;
+            if let Some((plain, c)) = refresh(&held_new, a, a + 0x1000, Path::Refresh, |x, y| y - x) {
+                sink = sink.wrapping_add(plain.len() + c);
+            }
+        }
+        let new_dt = t1.elapsed();
+        std::hint::black_box(sink);
+
+        eprintln!(
+            "refresh() steady-state hits ({iters} calls over {count}-entry Held map): old(Held::retain+Vec)={:.2} ms -> new(scoped range+SmallFinals+for_each_missing)={:.2} ms, speedup={:.2}x",
+            old_dt.as_secs_f64() * 1e3,
+            new_dt.as_secs_f64() * 1e3,
+            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+        );
+        end(base, base + count * 0x2000, Ended::Released);
+    }
 }
