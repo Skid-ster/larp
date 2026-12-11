@@ -569,4 +569,23 @@ mod sampler {
             Panel { columns: COLUMNS, rows }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{memory_usage_text, physical_memory};
+
+        #[test]
+        fn memory_usage_text_shows_used_and_total_in_gib() {
+            const GIB: u64 = 1 << 30;
+            assert_eq!(memory_usage_text(8 * GIB, 32 * GIB), "8.0 / 32.0 GB");
+        }
+
+        #[test]
+        fn physical_memory_reports_sane_totals() {
+            let (available, total) =
+                physical_memory().expect("GlobalMemoryStatusEx should report physical memory");
+            assert!(total > 0);
+            assert!(available <= total);
+        }
+    }
 }
