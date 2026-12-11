@@ -204,3 +204,262 @@ fn install() {
         AddVectoredExceptionHandler(1, Some(outside));
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_commit_is_not_tracked_and_does_not_underflow_or_pin_neighbors() {
+        let mut live = BTreeMap::new();
+        let committed = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+
+        let neighbor = 0x10000;
+        let failed = 0x10100;
+        assert!(commit_and_track(
+            &mut live,
+            &committed,
+            &peak,
+            neighbor,
+            64,
+            |_, _| true
+        ));
+        assert!(!commit_and_track(
+            &mut live,
+            &committed,
+            &peak,
+            failed,
+            64,
+            |_, _| false
+        ));
+
+        assert!(live.contains_key(&failed));
+        assert_eq!(committed.load(Relaxed), PAGE as u64);
+        assert_eq!(peak.load(Relaxed), PAGE as u64);
+
+        let decommit = untrack_and_decommit_range(&mut live, &committed, neighbor);
+        assert_eq!(decommit, Some((0x10000, 0x10000)));
+        assert_eq!(committed.load(Relaxed), 0);
+
+        let decommit = untrack_and_decommit_range(&mut live, &committed, failed);
+        assert_eq!(decommit, Some((0x10000, 0x11000)));
+        assert_eq!(committed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn shared_page_is_preserved_until_last_live_neighbor_frees() {
+        let mut live = BTreeMap::new();
+        let committed = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+
+        assert!(commit_and_track(
+            &mut live,
+            &committed,
+            &peak,
+            0x20000,
+            64,
+            |_, _| true
+        ));
+        assert!(commit_and_track(
+            &mut live,
+            &committed,
+            &peak,
+            0x20100,
+            64,
+            |_, _| true
+        ));
+        assert_eq!(committed.load(Relaxed), (2 * PAGE) as u64);
+
+        let (from1, to1) = untrack_and_decommit_range(&mut live, &committed, 0x20000).unwrap();
+        assert!(from1 >= to1);
+        assert_eq!(committed.load(Relaxed), PAGE as u64);
+
+        let (from2, to2) = untrack_and_decommit_range(&mut live, &committed, 0x20100).unwrap();
+        assert_eq!((from2, to2), (0x20000, 0x21000));
+        assert_eq!(committed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn failed_commit_then_first_touch_preserves_shared_page_until_a_frees() {
+        let mut live = BTreeMap::new();
+        let committed = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+        let mut pages = BTreeMap::new();
+
+        let a = 0x10000;
+        let b = 0x10100;
+        assert!(!commit_and_track(
+            &mut live,
+            &committed,
+            &peak,
+            a,
+            64,
+            |_, _| false
+        ));
+        assert_eq!(live.get(&a).unwrap().eager_commit_credit, 0);
+        assert_eq!(committed.load(Relaxed), 0);
+
+        assert!(commit_and_track(
+            &mut live,
+            &committed,
+            &peak,
+            b,
+            64,
+            |from, bytes| {
+                pages.insert(from, vec![0; bytes]);
+                true
+            }
+        ));
+        assert_eq!(committed.load(Relaxed), PAGE as u64);
+        assert_eq!(peak.load(Relaxed), PAGE as u64);
+
+        // Lock-free first-touch handler (`outside`) commits page 0x10000
+        // without touching `live` or `committed`, and A writes to it.
+        pages.entry(0x10000).or_insert_with(|| vec![0; PAGE]);
+        let marker = [0x5a; 8];
+        pages.get_mut(&0x10000).unwrap()[..marker.len()].copy_from_slice(&marker);
+
+        let decommit_b = untrack_and_decommit_range(&mut live, &committed, b).unwrap();
+        assert!(decommit_b.0 >= decommit_b.1);
+        assert_eq!(committed.load(Relaxed), 0);
+        assert_eq!(&pages[&0x10000][..marker.len()], marker);
+        assert!(live.contains_key(&a));
+
+        let (from_a, to_a) = untrack_and_decommit_range(&mut live, &committed, a).unwrap();
+        assert_eq!((from_a, to_a), (0x10000, 0x11000));
+        for page in (from_a..to_a).step_by(PAGE) {
+            pages.remove(&page);
+        }
+        assert!(pages.is_empty());
+        assert_eq!(committed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn failed_commit_stays_live_without_committed_pages() {
+        let mut live = BTreeMap::new();
+        let committed = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+
+        assert!(!commit_and_track(
+            &mut live,
+            &committed,
+            &peak,
+            0x10000,
+            64,
+            |_, _| false
+        ));
+
+        assert_eq!(live.get(&0x10000).unwrap().eager_commit_credit, 0);
+        assert_eq!(committed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn failed_commit_alone_and_duplicate_address_keep_committed_exact() {
+        let mut live = BTreeMap::new();
+        let committed = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+
+        assert!(!commit_and_track(
+            &mut live,
+            &committed,
+            &peak,
+            0x20000,
+            64,
+            |_, _| false
+        ));
+        assert_eq!(committed.load(Relaxed), 0);
+        assert_eq!(
+            untrack_and_decommit_range(&mut live, &committed, 0x20000),
+            Some((0x20000, 0x21000))
+        );
+        assert_eq!(committed.load(Relaxed), 0);
+
+        assert!(commit_and_track(
+            &mut live,
+            &committed,
+            &peak,
+            0x30000,
+            64,
+            |_, _| true
+        ));
+        assert_eq!(committed.load(Relaxed), PAGE as u64);
+
+        // Re-allocating the same address without a free drops the previous credit.
+        assert!(!commit_and_track(
+            &mut live,
+            &committed,
+            &peak,
+            0x30000,
+            64,
+            |_, _| false
+        ));
+        assert_eq!(committed.load(Relaxed), 0);
+        assert_eq!(
+            untrack_and_decommit_range(&mut live, &committed, 0x30000),
+            Some((0x30000, 0x31000))
+        );
+        assert_eq!(committed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn overflowing_page_spans_are_rejected_before_tracking_or_committing() {
+        let mut live = BTreeMap::new();
+        let committed = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+
+        for (at, len) in [(usize::MAX - 7, 16), (usize::MAX - PAGE + 1, 1)] {
+            assert!(!commit_and_track(
+                &mut live,
+                &committed,
+                &peak,
+                at,
+                len,
+                |_, _| panic!("an overflowing span must not be committed")
+            ));
+        }
+
+        assert!(live.is_empty());
+        assert_eq!(committed.load(Relaxed), 0);
+        assert_eq!(peak.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn successful_overlapping_ranges_credit_shared_page_until_both_are_freed() {
+        for free_first in [0x10000, 0x10100] {
+            let mut live = BTreeMap::new();
+            let committed = AtomicU64::new(0);
+            let peak = AtomicU64::new(0);
+            let a = 0x10000;
+            let b = 0x10100;
+
+            assert!(commit_and_track(
+                &mut live,
+                &committed,
+                &peak,
+                a,
+                64,
+                |_, _| true
+            ));
+            assert!(commit_and_track(
+                &mut live,
+                &committed,
+                &peak,
+                b,
+                64,
+                |_, _| true
+            ));
+            assert_eq!(committed.load(Relaxed), (2 * PAGE) as u64);
+            assert_eq!(peak.load(Relaxed), (2 * PAGE) as u64);
+
+            let free_second = if free_first == a { b } else { a };
+            let first_span = untrack_and_decommit_range(&mut live, &committed, free_first).unwrap();
+            assert!(first_span.0 >= first_span.1);
+            assert_eq!(committed.load(Relaxed), PAGE as u64);
+
+            let last_span = untrack_and_decommit_range(&mut live, &committed, free_second).unwrap();
+            assert_eq!(last_span, (0x10000, 0x11000));
+            assert_eq!(committed.load(Relaxed), 0);
+        }
+    }
+}
