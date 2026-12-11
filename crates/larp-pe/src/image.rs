@@ -156,6 +156,36 @@ impl ImageInfo {
             })
             .collect();
 
+        // The raw bytes backing a section must lie in the file buffer, not
+        // merely have a mapped extent inside the image. (Local adaptation:
+        // inline here after the sections are collected; the upstream
+        // virtual-extent predecessor validation is not imported.) An empty
+        // range is read by nobody (`rva_to_file_offset` returns `None` for
+        // a zero backed size), and linkers may leave `PointerToRawData`
+        // meaningless when `SizeOfRawData` is 0, so only sections that
+        // back bytes are checked.
+        for section in &sections {
+            if section.file_size != 0 {
+                let raw_end = usize::try_from(section.file_offset)
+                    .ok()
+                    .and_then(|offset| offset.checked_add(section.file_size as usize))
+                    .ok_or_else(|| {
+                        PeError::Malformed(format!(
+                            "section {} raw range at {:#x} with size {:#x} overflows",
+                            section.name, section.file_offset, section.file_size
+                        ))
+                    })?;
+                if raw_end > data.len() {
+                    return Err(PeError::Malformed(format!(
+                        "section {} raw range {:#x}..{raw_end:#x} exceeds file size {:#x}",
+                        section.name,
+                        section.file_offset,
+                        data.len()
+                    )));
+                }
+            }
+        }
+
         let dir_present = |index: usize| {
             file.data_directory(index)
                 .is_some_and(|d| d.virtual_address.get(LE) != 0 && d.size.get(LE) != 0)
@@ -340,6 +370,26 @@ fn entries<'data>(
 }
 
 fn parse_exports(file: &PeFile64<'_>, size_of_image: u32) -> Result<Vec<ExportInfo>, PeError> {
+    // Header values are untrusted: the declared export directory span must
+    // lie inside the image before `object` is asked to walk it. `object`
+    // already refuses the malformed directories we can build, so this is
+    // defence in depth for future callers rather than a reachable rejection.
+    if let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXPORT) {
+        let directory_rva = dd.virtual_address.get(LE);
+        let directory_size = dd.size.get(LE);
+        if directory_rva != 0 {
+            let directory_end = directory_rva.checked_add(directory_size).ok_or_else(|| {
+                PeError::Malformed(format!(
+                    "export directory RVA {directory_rva:#x} + size {directory_size:#x} overflows image bounds"
+                ))
+            })?;
+            if directory_end > size_of_image {
+                return Err(PeError::Malformed(format!(
+                    "export directory {directory_rva:#x}..{directory_end:#x} is outside the image (size {size_of_image:#x})"
+                )));
+            }
+        }
+    }
     let Some(table) = file.export_table()? else {
         return Ok(Vec::new());
     };
@@ -424,6 +474,17 @@ fn parse_tls(
                 )));
             }
             callback_rvas.push(rva);
+        }
+        // `.take(MAX_TLS_CALLBACKS)` above would silently drop a longer
+        // array. Peek the next slot instead: a nonzero entry there means
+        // the real array continues past the limit we are willing to walk.
+        if callback_rvas.len() == MAX_TLS_CALLBACKS
+            && let Some(slot) = array.as_chunks::<8>().0.get(MAX_TLS_CALLBACKS)
+            && u64::from_le_bytes(*slot) != 0
+        {
+            return Err(PeError::Malformed(format!(
+                "TLS callback array has more than {MAX_TLS_CALLBACKS} callbacks"
+            )));
         }
     }
     Ok(Some(TlsInfo {
