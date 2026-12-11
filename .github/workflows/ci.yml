@@ -24,21 +24,23 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check Linux shell scripts (pure LF and bash -n)
+      # Every tracked file under linux/ (tests included) and docs/linux.md.
+      - name: Check Linux files (pure LF) and shell scripts (bash -n)
         run: |
-          if [ -d linux ]; then
-            for f in linux/*.sh linux/tests/*.sh linux/*.env; do
-              [ -f "$f" ] || continue
-              if LC_ALL=C grep -q $'\r' "$f"; then
-                echo "::error file=$f::CRLF line endings found; linux/ scripts must be pure LF."
-                exit 1
-              fi
-              case "$f" in
-                *.sh) bash -n "$f" ;;
-              esac
-            done
-            echo "All linux/ scripts passed LF and bash -n checks."
+          status=0
+          while IFS= read -r f; do
+            if LC_ALL=C grep -q $'\r' "$f"; then
+              echo "::error file=$f::CRLF line endings found; linux/ files and docs/linux.md must be pure LF."
+              status=1
+            fi
+            case "$f" in
+              *.sh) bash -n "$f" || status=1 ;;
+            esac
+          done < <(git ls-files -- linux docs/linux.md)
+          if [ "$status" -eq 0 ]; then
+            echo "All linux/ files and docs/linux.md passed LF and bash -n checks."
           fi
+          exit "$status"
 
       - name: Test PR guardrail cache classification
         run: node --test .github/tests/pr-guardrails-cache.test.cjs
@@ -111,6 +113,52 @@ jobs:
               sys.exit(1)
           print('Supply-chain and Trojan-Source security guard passed.')
           PY
+
+  # Shellcheck and the test suites of the Linux scripts. The tests run the
+  # scripts against stand-ins (Steam, Proton, Nix, xset, D-Bus): no GPU, game
+  # or network needed. Skipped when the branch has no linux/ folder.
+  linux-scripts:
+    name: Linux Scripts (shellcheck & tests)
+    runs-on: ubuntu-latest
+    env:
+      SHELLCHECK_VERSION: v0.11.0
+      SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck
+        if: hashFiles('linux/**') != ''
+        run: |
+          curl -fsSL -o shellcheck.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
+          echo "$SHELLCHECK_SHA256  shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf shellcheck.tar.xz -C "$RUNNER_TEMP"
+          rm shellcheck.tar.xz
+          echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >> "$GITHUB_PATH"
+
+      - name: Shellcheck the Linux scripts
+        if: hashFiles('linux/**') != ''
+        run: |
+          shellcheck --version
+          shellcheck -s bash linux/*.sh linux/tests/*.sh
+
+      - name: Run linux/tests
+        if: hashFiles('linux/**') != ''
+        run: |
+          status=0
+          for t in linux/tests/*.sh; do
+            echo "::group::$t"
+            code=0
+            bash "$t" || code=$?
+            echo "::endgroup::"
+            if [ "$code" -ne 0 ]; then
+              echo "::error file=$t::$t failed (exit $code)"
+              status=1
+            fi
+          done
+          exit "$status"
 
   windows-build-test:
     name: Windows Build & Tests
