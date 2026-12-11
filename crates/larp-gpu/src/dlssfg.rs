@@ -1235,6 +1235,24 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
+/// At 4×, shifting all three pending deadlines can consume the entire gap
+/// before the next render. Fit them between the first generated frame and the
+/// original title-frame deadline instead.
+fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration) {
+    if waiting.len() == 3 {
+        let first = start + shift;
+        let last = waiting.back().unwrap().0;
+        let span = last - first;
+        for (i, (at, _)) in waiting.iter_mut().enumerate() {
+            *at = first + span * (i as u32 + 1) / 3;
+        }
+    } else {
+        for (at, _) in waiting {
+            *at += shift;
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn four_x_anchor_preserves_the_title_deadline() {
@@ -2767,10 +2785,7 @@ fn pacer() {
                         }
                     }
                 } else {
-                    let shift = took.min(most);
-                    for (at, _) in p.waiting.iter_mut() {
-                        *at += shift;
-                    }
+                    anchor_deadlines(&mut p.waiting, since, took.min(most));
                 }
             } else {
                 presenting = WAITING
