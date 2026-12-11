@@ -731,6 +731,19 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// The back buffer's pixels a viewport covers (the pixels whose centres
+/// are inside it), as Streamline's extent.
+fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
+    let edge = |x: f32| (x - 0.5).ceil().max(0.0) as u32;
+    let (left, top) = (edge(v.TopLeftX), edge(v.TopLeftY));
+    abi::Extent {
+        top,
+        left,
+        width: edge(v.TopLeftX + v.Width).saturating_sub(left),
+        height: edge(v.TopLeftY + v.Height).saturating_sub(top),
+    }
+}
+
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
@@ -768,9 +781,17 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             }
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+            // Where the picture is in the back buffer: all of it, or the middle
+            // with bars where the window's aspect differs (`planes::aspect_viewport`).
+            // Untold, DLSS-G lays the depth and vectors over the whole buffer, the
+            // bars included, so they miss the picture and every edge that moves
+            // gets a halo in the generated frames (a 2560x1440 swap chain on a
+            // 3440x1440 monitor: each vector 1.34x too wide).
+            let picture = crate::planes::aspect_viewport(size).map(|v| picture_extent(&v)).unwrap_or_default();
             let tags = [
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+                abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
             ];
             // SAFETY: tags of live textures of ours in their state of rest;
             // the lists that wrote them were submitted before this present.
@@ -790,6 +811,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
                 depth_inverted = constants.depth_inverted,
                 jitter = ?constants.jitter_offset,
                 mvec_scale = ?constants.mvec_scale,
+                picture = ?picture,
                 "Streamline: the first frame with depth and motion vectors tagged"
             );
             code == 0
@@ -798,7 +820,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             if state.on {
                 // No upscaling this frame (a menu, a load): what was tagged
                 // may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER]
                     .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
                 // SAFETY: null tags.
                 unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
