@@ -40,6 +40,8 @@
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
 
+use std::io::Write;
+
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -80,15 +82,32 @@ pub fn init() {
 /// [`DEFAULT`]. Surrounding whitespace goes, as cmd keeps it (`set
 /// LARP_LOG=info && ...` stores `"info "`, which the filter would read as a
 /// target named `info `), and an empty value is as unset (the filter reads
-/// it as no level at all, not even errors).
+/// it as no level at all, not even errors). A value that is set but does not
+/// parse is reported on stderr (tracing is not installed yet) before
+/// [`DEFAULT`] is used.
 fn filter(larp: Option<String>, rust: Option<String>) -> EnvFilter {
-    [larp, rust]
+    filter_to(larp, rust, &mut std::io::stderr())
+}
+
+/// [`filter`], with the warning for an unparseable value going to `warn`.
+/// Write errors are ignored so a closed or detached stderr (a GUI launch
+/// without a console) never turns a bad env value into a panic.
+fn filter_to(larp: Option<String>, rust: Option<String>, warn: &mut impl Write) -> EnvFilter {
+    let Some(v) = [larp, rust]
         .into_iter()
         .flatten()
         .map(|v| v.trim().to_owned())
         .find(|v| !v.is_empty())
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT))
+    else {
+        return EnvFilter::new(DEFAULT);
+    };
+    EnvFilter::try_new(&v).unwrap_or_else(|_| {
+        let _ = writeln!(
+            warn,
+            "larp: LARP_LOG/RUST_LOG value {v:?} could not be parsed; using the default filter"
+        );
+        EnvFilter::new(DEFAULT)
+    })
 }
 
 #[cfg(test)]
