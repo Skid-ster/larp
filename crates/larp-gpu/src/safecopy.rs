@@ -366,3 +366,76 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         false
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::{SMALL_COPY_MAX, copy_known, install, larp_read_in_place, larp_read_in_place_small};
+
+    #[test]
+    fn small_copy_matches_exact_bytes_across_lengths_and_alignments() {
+        install();
+        let mut src = vec![0u8; SMALL_COPY_MAX + 256];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) & 0xff) as u8;
+        }
+        let mut dst = vec![0xA5u8; SMALL_COPY_MAX + 256];
+        let lengths = [
+            0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 95, 96, 127, 128, 129, 255, 256,
+            512, 1023, SMALL_COPY_MAX, SMALL_COPY_MAX + 1, SMALL_COPY_MAX + 137,
+        ];
+        for len in lengths {
+            for src_off in [0usize, 1, 7, 15, 31] {
+                for dst_off in [0usize, 1, 3, 15, 31] {
+                    dst.fill(0xA5);
+                    assert!(copy_known(
+                        src[src_off..].as_ptr(),
+                        dst[dst_off..].as_mut_ptr(),
+                        len,
+                    ));
+                    assert!(dst[..dst_off].iter().all(|&b| b == 0xA5));
+                    assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
+                    assert_eq!(dst[dst_off + len], 0xA5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_and_large_copy_recover_cleanly_from_faults() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect,
+        };
+        let mut dst = vec![0u8; SMALL_COPY_MAX + 128];
+        // Null source hits 64B/16B loops, 8/4/2/1 scalar tails, and >SMALL_COPY_MAX rep movsb.
+        for len in [1, 2, 4, 8, 15, 16, 32, 64, 128, 256, SMALL_COPY_MAX, SMALL_COPY_MAX + 64] {
+            assert!(!copy_known(std::ptr::null(), dst.as_mut_ptr(), len));
+        }
+        // Cross a readable page into a PAGE_NOACCESS page so the fault occurs mid-copy.
+        // SAFETY: allocating two pages for this test and freeing them before return.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let mut old = 0u32;
+        // SAFETY: second page lies within the 8192-byte allocation.
+        let ok = unsafe { VirtualProtect((base as *mut u8).add(4096).cast(), 4096, PAGE_NOACCESS, &mut old) };
+        assert_ne!(ok, 0);
+        for back in [1usize, 4, 8, 16, 32, 64, 100, 128, 200] {
+            // SAFETY: `base + 4096 - back` starts inside the readable page and crosses into PAGE_NOACCESS.
+            let src = unsafe { (base as *const u8).add(4096 - back) };
+            let len = back + 32;
+            assert!(!copy_known(src, dst.as_mut_ptr(), len));
+            // SAFETY: VEH is installed by `copy_known` above; `dst` is writable for `len` bytes.
+            assert_ne!(unsafe { larp_read_in_place_small(dst.as_mut_ptr(), src, len) }, 0);
+            // SAFETY: VEH is installed by `copy_known` above; `dst` is writable for `len` bytes.
+            assert_ne!(unsafe { larp_read_in_place(dst.as_mut_ptr(), src, len) }, 0);
+        }
+        // Verify >SMALL_COPY_MAX (`rep movsb`) mid-copy fault recovery through `copy_known`.
+        // SAFETY: `base + 4096 - 64` crosses into PAGE_NOACCESS.
+        let src_large = unsafe { (base as *const u8).add(4096 - 64) };
+        assert!(!copy_known(src_large, dst.as_mut_ptr(), SMALL_COPY_MAX + 64));
+        // SAFETY: matches the VirtualAlloc above.
+        unsafe {
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
+    }
+}
