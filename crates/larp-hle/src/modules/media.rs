@@ -489,6 +489,9 @@ mod tests {
             "///server/share/video.mp4",
             r"\\?\unc\server\share\video.mp4",
             r"\\?\UNC/server/share/video.mp4",
+            "//?/UNC/server/share/video.mp4",
+            r"\\?/UNC/server/share/video.mp4",
+            r"\/?/unc\server\share\video.mp4",
         ] {
             assert_eq!(
                 local(&wide(url)),
