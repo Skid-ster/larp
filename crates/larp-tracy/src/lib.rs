@@ -52,7 +52,7 @@ pub fn connected() -> bool {
 pub fn wait_for_profiler() {
     #[cfg(feature = "tracy")]
     {
-        let Some(seconds) = std::env::var("LARP_TRACY_WAIT").ok().and_then(|v| v.parse::<f64>().ok()) else {
+        let Some(seconds) = parse_tracy_wait(std::env::var("LARP_TRACY_WAIT").ok().as_deref()) else {
             return;
         };
         let started = std::time::Instant::now();
@@ -66,6 +66,15 @@ pub fn wait_for_profiler() {
             started.elapsed().as_secs_f64()
         );
     }
+}
+
+/// `LARP_TRACY_WAIT`'s value in seconds; `None` when unset or not a number
+/// (then nothing waits). Trimmed like the other env numbers: `set
+/// LARP_TRACY_WAIT=30 ` in cmd keeps the space, and a padded number must
+/// still be read.
+#[cfg(any(feature = "tracy", test))]
+fn parse_tracy_wait(value: Option<&str>) -> Option<f64> {
+    value.and_then(|v| v.trim().parse().ok())
 }
 
 #[cfg(test)]
