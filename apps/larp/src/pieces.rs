@@ -532,3 +532,26 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     larp_hle::rootsize::hooked();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::buffer_extent;
+
+    #[test]
+    fn rejects_buffer_extent_overflow_before_initial_data_is_copied() {
+        // The title's count and stride are independent fields. Their product
+        // must not wrap to a small allocation before the initial bytes copy.
+        assert_eq!(buffer_extent(1 << 30, 4, 0, None), None);
+        assert_eq!(buffer_extent(u32::MAX, 1, 4, None), None);
+        assert_eq!(buffer_extent(1, 16, 0, Some(17)), None);
+        assert_eq!(buffer_extent(2, 16, 4, Some(32)), Some((32, 32)));
+    }
+
+    #[test]
+    fn caller_owned_buffer_does_not_check_unused_initial_data_length() {
+        // The title's supplied-memory path does not copy the initial data, so
+        // its length must not reject an otherwise valid buffer extent.
+        assert_eq!(buffer_extent(2, 16, 4, None), Some((32, 32)));
+        assert_eq!(buffer_extent(2, 16, 4, Some(33)), None);
+    }
+}
