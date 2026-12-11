@@ -461,4 +461,33 @@ pub(crate) fn module() -> HleModule {
         dlls: &["mfplat.dll"],
         exports: vec![hle_export!(MFCreateSourceResolver)],
     }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn rejects_mixed_slash_and_lowercase_unc_paths() {
+        for url in [
+            r"\/server\share\video.mp4",
+            r"/\server/share/video.mp4",
+            "///server/share/video.mp4",
+            r"\\?\unc\server\share\video.mp4",
+            r"\\?\UNC/server/share/video.mp4",
+        ] {
+            assert_eq!(
+                local(&wide(url)),
+                Err(("unc".into(), "server".into())),
+                "expected UNC path to be rejected: {url}"
+            );
+        }
+        assert!(local(&wide(r"\movies\intro.mp4")).is_ok());
+        assert!(local(&wide("/movies/intro.mp4")).is_ok());
+    }
 }
