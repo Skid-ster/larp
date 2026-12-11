@@ -71,8 +71,8 @@ Both work at the same time by default: press a controller button or move the mou
 ---
 
 ### 8. Copying saves crashed Larp or started a new game from scratch!
-- **Started from scratch:** The active profile directory is normally `Larp\data\7952987A\` when using the bundled `series-s.cmd` / `series-x.cmd` launchers, which set `LARP_DATA_DIR` to the package's `data` folder. For a custom launcher, check its `LARP_DATA_DIR`; `larp.exe config` prints the effective `data_dir` when run in the same environment. If `LARP_DATA_DIR` is unset, the Windows default is `%LOCALAPPDATA%\larp\data`. Copy **both** `saves\` **and** `storage\` into that profile directory, with no extra nested folder.
-- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! Delete `Larp\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
+- **Started from scratch:** The active profile directory is normally `Larp\data\7952987A\` when using the bundled `series-s.cmd` / `series-x.cmd` launchers, which set `LARP_DATA_DIR` to the package's `data` folder. For a custom launcher, check its `LARP_DATA_DIR`; `larp.exe config` prints the effective `data_dir` when run in the same environment. If `LARP_DATA_DIR` is unset, the Windows default is `%LOCALAPPDATA%\larp\data`. Follow the [save migration steps](setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp) to back up the destination and copy both folders without merging save slots.
+- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! If you accidentally copied the other port's `settings.ini`, close the game and move that file from the destination profile to a backup folder.
 
 ---
 
@@ -84,20 +84,29 @@ If you'd rather not run a prebuilt `.exe`, [build it from source](../README.md#b
 ---
 
 ### 10. Can I disable lens flares or the vignette effect?
-No setting is confirmed to turn either off. The **Untested** option **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, `0`–`4`) only lowers the resolution of lens flares, and it is not a verified fix for HDR or frame-generation artifacts.
-
-To report such an artifact, include your Larp build, GPU and driver, HDR state and frame-generation mode, and say whether it goes away with HDR or frame generation off.
+Yes, on game build 1.0.2.1. The `F10` menu has a **Vignette** row (`vignette` in `settings.ini`) that leaves out the darkened corners and edges, and experimental **Lens flares** (`lens_flares`) and **Film grain** (`film_grain`) rows; the last two are not yet confirmed in game. Each is on by default (the title's own look), changes while playing, and is set in the menu or `settings.ini` only (no variable). **Motion blur** has its own rows (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`). There is no switch yet for depth of field or chromatic aberration. The **Untested** option **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, values `0`–`4`) is a resolution control, not an on/off switch. For a useful bug report, include the Larp build, GPU/driver, HDR state, frame-generation mode, and a comparison with the row at its default.
 
 ---
 
 ### 11. Why does one key trigger two actions (for example, Space both jumps and confirms)?
-On foot, `controls.ini` bindings are independent, not context-sensitive overrides: if the same physical key is assigned to several actions, every matching Xbox button is sent while that key is held. (In a vehicle some keys change role: the handbrake key sends **A**, and Shift and Ctrl lean.) In the reported configuration, `sprint = SPACE` and `confirm = SPACE` both send **A**, while `jump = SPACE` sends **X**, which is melee in this title, not jump; together, Space sends **A + X**. With the **Modern PC** layout (the default), give actions that should stay separate different keys, for example `sprint = SHIFT`, `confirm = ENTER` and `jump = SPACE` (`jump` is Xbox X), as that layout ships. The **Classic PC** layout binds `sprint = SPACE` on purpose, because under the title's Default pad scheme **A** jumps; on Classic, keep `sprint` on Space and move `confirm` and `jump` off it instead. See [Controls & Input](controls-and-input.md) for the default layout and custom binding instructions.
+On foot, `controls.ini` bindings are independent, not context-sensitive overrides: if the same physical key is assigned to several actions, every matching Xbox button is sent while that key is held. (In a vehicle some keys change role: the handbrake key sends **A**, and Shift and Ctrl lean.) In the reported configuration, `sprint = SPACE` and `confirm = SPACE` both send **A**, while `jump = SPACE` sends **X**, which is melee in this title, not jump; together, Space sends **A + X**. The **Classic PC** layout (the default) binds `sprint = SPACE` on purpose, because under the title's Default pad scheme **A** jumps: keep `sprint` on Space and give `confirm` and `jump` other keys, as Classic ships them (`confirm = ENTER`, `jump = B`). On the **Modern PC** layout, give actions that should stay separate different keys, for example `sprint = SHIFT`, `confirm = ENTER` and `jump = SPACE` (`jump` is Xbox X), as that layout ships. See [Controls & Input](controls-and-input.md) for the default layout and custom binding instructions.
 
 ### 12. Where are the cache and data folders, and can I move them?
 - **Defaults:** a direct `larp.exe` run uses `%LOCALAPPDATA%\larp\cache` for derived data and `%LOCALAPPDATA%\larp\data` for saves and settings; on Linux both default under `$XDG_CACHE_HOME/larp`, else `~/.cache/larp`. The packaged Windows launchers set them to `Larp\cache` and `Larp\data`.
 - **Moving them:** set `LARP_CACHE_DIR` and `LARP_DATA_DIR` in the environment that starts `larp.exe`, or launch `larp.exe` directly. The compiled pipeline cache can be moved separately with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `data\<title id>\settings.ini`. `larp.exe config` prints the paths actually in use.
 - **What is safe:** `cache` is derived data and can be recreated; `data` holds saves and must be kept. Both must stay outside the larp source tree, which refuses game-derived output inside it.
+- **If disk space is low:** Check which cache subfolder is growing. On builds with the [decoded cache space guard](https://github.com/larpcity/larp/pull/5356), `cache\dstorage` stops adding decoded results when another write would bring free space below 10 GiB, based on its latest free-space check. It checks again after roughly 256 MiB of writes and stops adding results if it cannot read the drive's free space. This guard leaves existing files in place and applies only to `dstorage`. To reclaim space, exit Larp and remove the derived cache files you no longer need. The next run may rebuild them.
+- **F10 playtime.** The counter measures elapsed time after the title starts, including loading and time spent paused or minimized. With all instances of `larp` closed, copy `<data_dir>\<title id>\playtime.txt` to back up the total, or delete just that file to reset it to zero.
+
 ---
 
 ### 13. Can I change the title's recording-thread count?
 On builds with a supported recording-thread hook, `LARP_SUBRENDER_WORKERS` can request 6–8 recording threads. Leave it unset to use the highest supported count, or set it to `5` to keep the title's built-in count. Values outside the supported range are ignored; unsupported title builds stay at five threads.
+
+---
+
+### 14. Why do pipelines still take a long time to load at the menu on repeat launches with NVIDIA on Windows?
+
+Even when `larp` finds its pipeline blobs, NVIDIA's driver can have more work to do. Its separate disk cache holds compiled shaders and evicts older entries when it approaches its size limit. In **NVIDIA Control Panel → Manage 3D settings → Global Settings → Shader Cache Size**, try a larger limit that fits your free disk space, or **Unlimited** if you have room. Keep the caches intact and compare repeat launches with the same build and settings. [NVIDIA's Shader Cache Size reference](https://www.nvidia.com/content/Control-Panel-Help/vLatest/en-us/mergedProjects/nv3D/Manage_3D_Settings_%28reference%29.htm)
+
+On `v1.1.12`, one RTX 5070 Ti user (driver 621.47) kept extra pipelines resident, selected **Unlimited**, and also moved a legacy driver cache file. The next two menu waits took 1 min 45 s and 1 min 6 s as the cache grew. Those timings include cache warming. [Setup and timings from issue #2512](https://github.com/larpcity/larp/issues/2512)
