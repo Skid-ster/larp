@@ -115,3 +115,190 @@ fn normalize(path: &Path) -> PathBuf {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_existing_path_inside_repo_is_rejected() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("newdir")
+            .join("inside");
+        assert!(
+            matches!(
+                ensure_outside_repo(&path),
+                Err(PolicyError::InsideRepo { .. })
+            ),
+            "expected non-existing path resolving inside repo to return InsideRepo: {path:?}"
+        );
+    }
+
+    /// Symlink tests need real symlinks; gated to Unix (the host here is
+    /// macOS, CI runs Windows). Std-only tempdirs: no new dev-deps.
+    #[cfg(unix)]
+    mod symlink_tail {
+        use super::*;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new(label: &str) -> Self {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("larp-policy-{label}-{}-{n}", std::process::id()));
+                std::fs::create_dir_all(&dir).expect("create temp dir");
+                let dir = std::fs::canonicalize(&dir).expect("canonicalize temp dir");
+                Self(dir)
+            }
+
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn marked_repo(base: &Path) -> PathBuf {
+            let repo = base.join("repo");
+            std::fs::create_dir_all(&repo).expect("create repo dir");
+            std::fs::write(repo.join(ROOT_MARKER), "").expect("write marker");
+            repo
+        }
+
+        #[test]
+        fn dangling_symlink_tail_into_marked_repo_is_rejected() {
+            let base = TempDir::new("dangling-in");
+            let repo = marked_repo(base.path());
+            let cache = base.path().join("cache");
+            std::fs::create_dir_all(&cache).expect("create cache dir");
+            symlink(repo.join("newdir"), cache.join("link")).expect("create dangling link");
+            for path in [cache.join("link"), cache.join("link").join("sub")] {
+                assert!(
+                    matches!(
+                        ensure_outside_repo(&path),
+                        Err(PolicyError::InsideRepo { ref root, .. }) if *root == repo
+                    ),
+                    "expected dangling link into repo to return InsideRepo at {repo:?}: {path:?}"
+                );
+            }
+            symlink("../repo/newdir2", cache.join("rellink")).expect("create relative link");
+            assert!(
+                matches!(
+                    ensure_outside_repo(&cache.join("rellink")),
+                    Err(PolicyError::InsideRepo { .. })
+                ),
+                "expected relative dangling link into repo to be rejected"
+            );
+            symlink(repo.join("newdir3"), cache.join("link2")).expect("create link2");
+            symlink(cache.join("link2"), cache.join("link1")).expect("create link1");
+            assert!(
+                matches!(
+                    ensure_outside_repo(&cache.join("link1")),
+                    Err(PolicyError::InsideRepo { .. })
+                ),
+                "expected chained dangling links into repo to be rejected"
+            );
+        }
+
+        #[test]
+        fn dangling_symlink_tail_outside_repo_is_allowed() {
+            let base = TempDir::new("dangling-out");
+            let cache = base.path().join("cache");
+            std::fs::create_dir_all(&cache).expect("create cache dir");
+            symlink(base.path().join("outside-newdir"), cache.join("link"))
+                .expect("create dangling link");
+            for path in [cache.join("link"), cache.join("link").join("sub/deep")] {
+                assert!(
+                    ensure_outside_repo(&path).is_ok(),
+                    "expected dangling link outside repo to be allowed: {path:?}"
+                );
+            }
+            let outside = base.path().join("outside");
+            std::fs::create_dir_all(&outside).expect("create outside dir");
+            symlink(&outside, cache.join("link2")).expect("create link to existing dir");
+            assert!(
+                ensure_outside_repo(&cache.join("link2").join("sub")).is_ok(),
+                "expected link to existing outside dir to be allowed"
+            );
+        }
+
+        #[test]
+        fn plain_tail_behaviour_unchanged() {
+            let base = TempDir::new("plain");
+            let repo = marked_repo(base.path());
+            let cache = base.path().join("cache");
+            std::fs::create_dir_all(&cache).expect("create cache dir");
+            std::fs::write(cache.join("plain-file"), b"x").expect("write plain file");
+            for path in [
+                cache.join("plain-file"),
+                cache.join("plain-file").join("missing"),
+                cache.join("missing").join("deep"),
+            ] {
+                assert!(
+                    ensure_outside_repo(&path).is_ok(),
+                    "expected plain outside path to be allowed: {path:?}"
+                );
+            }
+            assert!(
+                matches!(
+                    ensure_outside_repo(&repo.join("newdir").join("sub")),
+                    Err(PolicyError::InsideRepo { .. })
+                ),
+                "expected plain missing tail inside repo to be rejected"
+            );
+        }
+
+        #[test]
+        fn dotdot_after_dangling_symlink_uses_expanded_path() {
+            let base = TempDir::new("dotdot");
+            let repo = marked_repo(base.path());
+            let cache = base.path().join("cache");
+            std::fs::create_dir_all(&cache).expect("create cache dir");
+            symlink(repo.join("newdir"), cache.join("link")).expect("create dangling link");
+            assert!(
+                matches!(
+                    ensure_outside_repo(&cache.join("link").join("../evil")),
+                    Err(PolicyError::InsideRepo { .. })
+                ),
+                "expected link/../evil to resolve inside the repo and be rejected"
+            );
+            let outside = base.path().join("outside");
+            std::fs::create_dir_all(&outside).expect("create outside dir");
+            symlink(outside.join("newdir"), cache.join("outlink")).expect("create outside link");
+            assert!(
+                ensure_outside_repo(&cache.join("outlink").join("../back")).is_ok(),
+                "expected outside link/../back to be allowed"
+            );
+        }
+
+        #[test]
+        fn symlink_loop_tail_is_rejected_not_hang() {
+            let base = TempDir::new("loop");
+            let cache = base.path().join("cache");
+            std::fs::create_dir_all(&cache).expect("create cache dir");
+            symlink(cache.join("b"), cache.join("a")).expect("create link a");
+            symlink(cache.join("a"), cache.join("b")).expect("create link b");
+            symlink(cache.join("self"), cache.join("self")).expect("create self link");
+            for path in [
+                cache.join("a"),
+                cache.join("a").join("sub"),
+                cache.join("self"),
+            ] {
+                assert!(
+                    matches!(ensure_outside_repo(&path), Err(PolicyError::Io { .. })),
+                    "expected symlink loop to fail closed with Io error: {path:?}"
+                );
+            }
+        }
+    }
+}
