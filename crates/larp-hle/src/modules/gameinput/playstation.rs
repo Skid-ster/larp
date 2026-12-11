@@ -2123,6 +2123,46 @@ mod tests {
     }
 
     #[test]
+    fn native_hid_slots_keep_rumble_owners_when_a_lower_slot_disconnects() {
+        let mut owners = [u64::MAX; super::super::PADS];
+        let a = PadState { buttons: A, ..PadState::default() };
+        let b = PadState { buttons: B, ..PadState::default() };
+        let poll = |owners: &mut [u64; super::super::PADS], pads: &[(u64, PadState)]| {
+            // Slot 0 belongs to XInput. The native poll publishes each HID
+            // owner's ID for the rumble callback before asking the next slot.
+            for slot in 1..owners.len() {
+                owners[slot] = hid_for_slot(slot, pads, |i| owners[i])
+                    .map_or(u64::MAX, |(id, _)| id);
+            }
+            *owners
+        };
+        assert_eq!(poll(&mut owners, &[(7, a), (8, b)]), [u64::MAX, 7, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(8, b)]), [u64::MAX, u64::MAX, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(8, b), (9, a)]), [u64::MAX, 9, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(9, a), (8, b)]), [u64::MAX, 9, 8, u64::MAX]);
+    }
+
+    #[test]
+    fn native_xinput_takeover_delivers_the_displaced_hid_button_in_the_same_poll() {
+        let mut owners = [u64::MAX, 7, 8, 9];
+        let pressed = PadState { buttons: A, ..PadState::default() };
+        let other = PadState::default();
+        let pads = [(7, other), (8, other), (9, pressed)];
+        // XInput moved from slot 0 to slot 3 between polls.
+        let xinput = read_xinput_slots(
+            |slot| (slot == 3).then_some(other),
+            |slot| owners[slot] = u64::MAX,
+        );
+        let readings = std::array::from_fn(|slot| xinput[slot].or_else(|| {
+            let (id, state) = hid_for_slot(slot, &pads, |i| owners[i])?;
+            owners[slot] = id;
+            Some(state)
+        }));
+        assert_eq!(readings, [Some(pressed), Some(other), Some(other), Some(other)]);
+        assert_eq!(owners, [9, 7, 8, u64::MAX]);
+    }
+
+    #[test]
     fn a_surviving_hid_pad_keeps_its_slot_through_disconnect_and_reconnect() {
         let a = PadState {
             buttons: A,
