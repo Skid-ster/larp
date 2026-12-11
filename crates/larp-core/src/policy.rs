@@ -208,6 +208,24 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn only_missing_entries_count_as_absent() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::NotFound, ErrorKind::NotADirectory] {
+            assert!(is_absent(&Error::from(kind)), "{kind:?} should be absent");
+        }
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidInput,
+            ErrorKind::InvalidData,
+            ErrorKind::Interrupted,
+            ErrorKind::Other,
+        ] {
+            assert!(!is_absent(&Error::from(kind)), "{kind:?} must fail closed");
+        }
+    }
+
     /// Symlink tests need real symlinks; gated to Unix (the host here is
     /// macOS, CI runs Windows). Std-only tempdirs: no new dev-deps.
     #[cfg(unix)]
@@ -302,6 +320,55 @@ mod tests {
                 ensure_outside_repo(&cache.join("link2").join("sub")).is_ok(),
                 "expected link to existing outside dir to be allowed"
             );
+        }
+
+        #[test]
+        fn uninspectable_tail_component_fails_closed() {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct Restore(PathBuf);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            let base = TempDir::new("denied");
+            let locked = base.path().join("locked");
+            std::fs::create_dir_all(&locked).expect("create locked dir");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                .expect("lock dir");
+            let _restore = Restore(locked.clone());
+
+            let requested = locked.join("sub").join("deep");
+            if std::fs::symlink_metadata(locked.join("sub"))
+                .err()
+                .is_none_or(|err| err.kind() != std::io::ErrorKind::PermissionDenied)
+            {
+                eprintln!("skipping: mode 000 does not deny lookups here");
+                return;
+            }
+
+            match ensure_outside_repo(&requested) {
+                Err(PolicyError::Io { path, source }) => {
+                    assert_eq!(path, requested, "error should name the requested path");
+                    assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+                }
+                other => panic!("expected PermissionDenied Io error, got {other:?}"),
+            }
+
+            let cache = base.path().join("cache");
+            std::fs::create_dir_all(&cache).expect("create cache dir");
+            symlink(locked.join("x"), cache.join("link")).expect("create link");
+            let requested = cache.join("link").join("sub");
+            match ensure_outside_repo(&requested) {
+                Err(PolicyError::Io { path, source }) => {
+                    assert_eq!(path, requested, "error should name the requested path");
+                    assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+                }
+                other => panic!("expected PermissionDenied Io error, got {other:?}"),
+            }
         }
 
         #[test]
