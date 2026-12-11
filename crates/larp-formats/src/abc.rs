@@ -24,11 +24,16 @@ pub fn put_u30(out: &mut Vec<u8>, mut value: u32) {
 }
 
 fn read_u30(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    read_u32(bytes, at).filter(|&value| value <= 0x3fff_ffff)
+}
+
+/// ABC int and uint pool entries both use variable-length 32-bit encoding.
+fn read_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
     let mut value = 0u32;
     for shift in (0..35).step_by(7) {
         let byte = *bytes.get(*at)?;
         *at += 1;
-        if shift == 28 && byte & 0xfc != 0 {
+        if shift == 28 && byte & 0xf0 != 0 {
             return None;
         }
         value |= u32::from(byte & 0x7f) << shift;
@@ -50,13 +55,14 @@ pub(crate) fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u
         return None;
     }
     at += 4;
+    // The int and uint pools: u30 counts, 32-bit entries.
     for _ in 0..2 {
         let count = read_u30(body, &mut at)?;
         if count as usize > body.len().saturating_sub(at) + 1 {
             return None;
         }
         for _ in 1..count {
-            read_u30(body, &mut at)?;
+            read_u32(body, &mut at)?;
         }
     }
     let doubles = read_u30(body, &mut at)?.saturating_sub(1) as usize;
@@ -763,7 +769,8 @@ mod tests {
     #[test]
     fn a_sprite_asset_class_is_compiled_as_the_titles_own_are() {
         let mut abc = Abc::new();
-        abc.sprite_asset(b"platform_keys.input_icons.Main_Button_33").unwrap();
+        abc.sprite_asset(b"platform_keys.input_icons.Main_Button_33")
+            .unwrap();
         let body = abc.do_abc().unwrap();
         // Lazily initialised, unnamed, then version 46.16.
         assert_eq!(&body[..9], &[1, 0, 0, 0, 0, 16, 0, 46, 0]);
