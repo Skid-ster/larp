@@ -468,3 +468,88 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         crate::cardmem::line(&a, kept)
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{EVERY, MOST, continued, take_pass, wanted};
+    use std::sync::atomic::AtomicBool;
+
+    const E: u64 = EVERY.as_millis() as u64;
+
+    #[test]
+    fn passing_the_budget_is_written_without_debug() {
+        assert!(wanted(true, false, 5_000, 0));
+        assert!(wanted(true, false, 100_000, 100_000 - E));
+    }
+
+    #[test]
+    fn without_debug_or_a_pass_nothing_is_written() {
+        assert!(!wanted(false, false, 100_000, 0));
+        assert!(!wanted(false, false, 100_000, 1));
+    }
+
+    #[test]
+    fn debug_writes_every_interval() {
+        assert!(wanted(false, true, 1_000, 0));
+        assert!(!wanted(false, true, 1_000 + E - 1, 1_000));
+        assert!(wanted(false, true, 1_000 + E, 1_000));
+    }
+
+    #[test]
+    fn a_use_going_back_and_forth_over_the_budget_is_written_once_an_interval() {
+        assert!(wanted(true, false, 10_000, 0));
+        assert!(!wanted(true, false, 12_000, 10_000));
+        assert!(wanted(true, false, 10_000 + E, 10_000));
+    }
+
+    #[test]
+    fn a_use_that_stays_over_the_budget_is_written_every_interval() {
+        // Over from 10 s, under at 11 s, over again at 12 s and from then on.
+        let mut written = 0;
+        let mut lines = Vec::new();
+        for (now, over) in [(10_000, true), (11_000, false)].into_iter().chain((12..=100).map(|s| (s * 1_000, true))) {
+            if wanted(over, false, now, written) {
+                written = now;
+                lines.push(now);
+            }
+        }
+        assert_eq!(lines, [10_000, 10_000 + E, 10_000 + 2 * E, 10_000 + 3 * E]);
+    }
+
+    #[test]
+    fn a_pass_the_use_went_back_under_from_is_not_said_under_the_budget() {
+        // Over at 10 s inside the window (no line due), under again by the
+        // next debug line: that line is under the budget and says no pass.
+        let unsaid = AtomicBool::new(true);
+        assert!(!take_pass(false, &unsaid));
+        // Nor does a later line over the budget without a new pass.
+        assert!(!take_pass(true, &unsaid));
+    }
+
+    #[test]
+    fn the_first_line_over_the_budget_after_a_pass_says_it_once() {
+        let unsaid = AtomicBool::new(true);
+        assert!(take_pass(true, &unsaid));
+        assert!(!take_pass(true, &unsaid));
+    }
+
+    #[test]
+    fn a_long_report_continues_on_indented_lines_none_past_the_most() {
+        let pools = (0..40).map(|i| format!("pool number {i} {}", i * 37)).collect::<Vec<_>>().join(", ");
+        let text = format!("the layer's memory, MB: on the card 9000: {pools}; free there 12; the system's count: 3 of 4");
+        let laid = continued(&text);
+        let lines = laid.lines().collect::<Vec<_>>();
+        assert!(lines.len() > 3);
+        assert!(lines.iter().all(|l| l.len() <= MOST), "{laid}");
+        assert!(lines[1..].iter().all(|l| l.starts_with("  ") && !l.starts_with("   ")));
+        assert!(lines.iter().any(|l| l == &"  free there 12;"));
+        let back = laid.replace(";\n  ", "; ").replace(",\n  ", ", ");
+        assert_eq!(back, text);
+    }
+
+    #[test]
+    fn a_short_report_stays_on_one_line_per_part() {
+        assert_eq!(continued("memory: a 1, b 2"), "memory: a 1, b 2");
+        assert_eq!(continued("memory: a 1; b 2"), "memory: a 1;\n  b 2");
+    }
+}
