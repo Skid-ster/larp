@@ -1933,6 +1933,92 @@ mod queue_tests {
         release(array);
     }
 
+    fn panicking_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        panic!("injected execute panic");
+    }
+
+    fn succeeding_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        Ok(Served::Plain)
+    }
+
+    fn panicking_landed(_into: Destination, _ok: bool) {
+        panic!("injected landed panic");
+    }
+
+    fn quiet_landed(_into: Destination, _ok: bool) {}
+
+    /// A scheduler of one lane, its one plain read started (16 staging
+    /// bytes held, the job in `running`), for `run_one`: leaked to
+    /// `'static`, as the pooled scheduler `run_one`/`finished` take is.
+    fn scheduler_with_started_read(into: Option<Destination>) -> (&'static Scheduler, Job, Array) {
+        let array = status_array_for_test(1);
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), into));
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, 0));
+        lanes.submit(1);
+        let scheduler: &'static Scheduler = Box::leak(Box::new(Scheduler {
+            lanes: Mutex::new(lanes),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+            workers_started: AtomicUsize::new(1),
+        }));
+        let job = {
+            let mut lanes = scheduler.lock();
+            let job = lanes.start().expect("the submitted read");
+            assert_eq!(lanes.staged, 16);
+            assert_eq!(lanes.lanes[&1].running.len(), 1);
+            job
+        };
+        (scheduler, job, array)
+    }
+
+    /// What a finished job must leave behind on every path: no staging held,
+    /// nothing running (the set lane close waits on), the status written.
+    fn assert_lane_freed(scheduler: &Scheduler, array: Array, hr: HRESULT) {
+        let lanes = scheduler.lock();
+        assert_eq!(lanes.staged, 0, "the job's staging is released exactly once");
+        assert!(lanes.lanes[&1].running.is_empty(), "lane close would not wait");
+        assert!(lanes.lanes[&1].statuses.is_empty(), "the status entry was written");
+        assert_eq!(status_result(array, 0), hr);
+    }
+
+    /// `run_one` plus the `run_merged` tail that publishes its result.
+    fn run_and_finish(
+        scheduler: &'static Scheduler,
+        mut job: Job,
+        execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+        landed: fn(Destination, bool),
+    ) {
+        let result = run_one(scheduler, &mut job, execute, landed);
+        job.request.release_file();
+        finished(scheduler, &job, result);
+    }
+
+    #[test]
+    fn a_panicking_execute_fails_the_request_and_frees_its_lane() {
+        let (scheduler, job, array) = scheduler_with_started_read(None);
+        run_and_finish(scheduler, job, panicking_execute, quiet_landed);
+        assert_lane_freed(scheduler, array, WORKER_PANICKED);
+        release(array);
+    }
+
+    #[test]
+    fn a_panicking_landing_fails_the_request_and_frees_its_lane() {
+        let (scheduler, job, array) = scheduler_with_started_read(Some(Destination::Title));
+        run_and_finish(scheduler, job, succeeding_execute, panicking_landed);
+        assert_lane_freed(scheduler, array, WORKER_PANICKED);
+        release(array);
+    }
+
+    #[test]
+    fn a_job_that_runs_and_lands_reports_success() {
+        let (scheduler, job, array) = scheduler_with_started_read(Some(Destination::Title));
+        run_and_finish(scheduler, job, succeeding_execute, quiet_landed);
+        assert_lane_freed(scheduler, array, S_OK);
+        release(array);
+    }
+
     include!("dstorage/submit_bench.rs");
 
     #[test]
