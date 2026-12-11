@@ -380,7 +380,12 @@ fn beside_exe(dir_name: &str) -> Result<String, String> {
 
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
-    let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
+    library_path_in(library, |var| larp_core::config::env_path(var).map(|p| p.display().to_string()))
+}
+
+/// [`library_path`] with the folder variables read by `named` (none for
+/// unset), without the spaces and quotes cmd keeps.
+fn library_path_in(library: Library, named: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     match library {
         Library::Amd => {
             let folder = match named("LARP_FSR_PATH") {

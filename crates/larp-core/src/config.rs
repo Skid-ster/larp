@@ -24,7 +24,6 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
-        let env_path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
@@ -76,6 +75,21 @@ pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<
 
 fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
+}
+
+/// The folder or file the environment variable `name` names: none where it
+/// is unset or nothing is left after the spaces and quotes cmd keeps are
+/// dropped ([`env_path_value`]).
+pub fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).as_deref().and_then(env_path_value)
+}
+
+/// An environment value as a path: surrounding spaces and quotes go, as cmd
+/// keeps them (`set LARP_CACHE_DIR="D:\my cache"`); a value that is no
+/// Unicode is taken as it is. Empty after that, as unset.
+pub fn env_path_value(v: &OsStr) -> Option<PathBuf> {
+    let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
+    if v.is_empty() { None } else { Some(PathBuf::from(v)) }
 }
 
 /// Returns `dir` as an absolute path, creating it, after checking that it is

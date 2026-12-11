@@ -840,10 +840,13 @@ pub(crate) fn model_folder() -> Option<String> {
     })
 }
 
-/// The folder a variable of the value `value` names: none where it is not
-/// set, empty or blank.
+/// The folder a variable of the value `value` names, without the spaces
+/// and quotes cmd keeps (`set LARP_DLSS_PATH="D:\My Games\dlss"`): none where
+/// it is not set or nothing is left.
 fn folder_of(value: Option<String>) -> Option<String> {
-    value.filter(|folder| !folder.trim().is_empty())
+    value
+        .and_then(|v| larp_core::config::env_path_value(std::ffi::OsStr::new(&v)))
+        .map(|p| p.display().to_string())
 }
 
 #[cfg(test)]
