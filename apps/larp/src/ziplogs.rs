@@ -390,12 +390,15 @@ fn write_zip_unique_with(
 /// The controls file larp reads, the first of its places that is a file,
 /// in the order `gameinput::mouse` tries them: `LARP_CONTROLS_INI`
 /// (`explicit`, trimmed), `<root>\controls.ini`,
-/// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, then the working folder's (`cwd`).
+/// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, the working
+/// folder's (`cwd`), then the folder of the title's `settings.ini`
+/// (`settings_dir`: `<data>\7952987A` of the data folder larp uses).
 fn controls_file(
     explicit: Option<&str>,
     root: &Path,
     bin_dir: &Path,
     cwd: Option<&Path>,
+    settings_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let explicit = explicit.and_then(|p| larp_core::config::env_path_value(std::ffi::OsStr::new(p)));
     explicit
@@ -406,6 +409,7 @@ fn controls_file(
             bin_dir.join("controls.ini"),
         ])
         .chain(cwd.map(|d| d.join("controls.ini")))
+        .chain(settings_dir.map(|d| d.join("controls.ini")))
         .find(|p| p.is_file())
 }
 
@@ -512,7 +516,8 @@ pub fn run() -> Result<()> {
     let mut logs = collect_logs(root, bin_dir);
     let mut data_entries = Vec::new();
     let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
-    let env_set = std::env::var_os("LARP_DATA_DIR").is_some_and(|v| !v.is_empty());
+    let env_set = larp_core::config::env_path("LARP_DATA_DIR").is_some();
+    let settings_dir = configured.as_ref().map(|d| d.join("7952987A"));
     for (prefix, data_dir) in data_dirs(configured, env_set, root) {
         if let Ok(rd) = fs::read_dir(&data_dir) {
             for ent in rd.flatten() {
@@ -544,7 +549,9 @@ pub fn run() -> Result<()> {
         add_text_file(&mut entries, "options.ini".to_owned(), &options);
     }
     let explicit = std::env::var("LARP_CONTROLS_INI").ok();
-    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
+    if let Some(controls) =
+        controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref(), settings_dir.as_deref())
+    {
         add_text_file(&mut entries, "controls.ini".to_owned(), &controls);
     }
 
