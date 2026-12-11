@@ -624,6 +624,23 @@ mod fg_choice_tests {
     }
 
     #[test]
+    fn is_system_path_classifies_the_system_dir_and_rejects_other_paths() {
+        assert!(is_system_path(
+            r"c:\windows\system32\winmm.dll",
+            r"c:\windows\system32"
+        ));
+        assert!(!is_system_path(
+            r"c:\games\larp\bin\winmm.dll",
+            r"c:\windows\system32"
+        ));
+    }
+
+    #[test]
+    fn an_empty_system_directory_classifies_nothing_as_a_system_path() {
+        assert!(!is_system_path(r"c:\games\larp\bin\winmm.dll", ""));
+    }
+
+    #[test]
     fn mfg_candidates_falls_back_to_winmm_beside_exe() {
         if larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some() {
             return;
