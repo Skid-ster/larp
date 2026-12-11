@@ -142,6 +142,17 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
+    out.extend(clean_tail(tail));
+    out
+}
+
+/// The title's `tail` (what follows `X:` on a virtual drive) as
+/// `\part\part`, `/` turned to `\`, with `.` and `..` resolved here and `..`
+/// stopping at the root: left to the host, `X:\..\..` would climb out of the
+/// folder the drive stands for. A trailing separator stays (a directory
+/// asked for as one); nothing left is the root, `\`.
+fn clean_tail(tail: &[u16]) -> Vec<u16> {
+    let backslash = u16::from(b'\\');
     let dot = u16::from(b'.');
     let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
@@ -152,34 +163,38 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
             _ => parts.push(part),
         }
     }
-    for part in parts {
+    let mut out = Vec::with_capacity(tail.len() + 1);
+    for part in &parts {
         out.push(backslash);
         out.extend_from_slice(part);
     }
-    // A bare drive root (`\\?\C:`) names the raw volume device on Windows;
-    // keep the trailing separator so it names the root directory (`\\?\C:\`).
-    if out.last() == Some(&u16::from(b':')) {
+    if out.is_empty() || (tail.last().is_some_and(|c| SEPARATORS.contains(c))) {
         out.push(backslash);
     }
     out
 }
 
-/// Rewrites `path` against the given host `root`, returning a NUL-terminated
-/// UTF-16 host path.
+/// Rewrites the title's `tail` against the host `root`, returning a
+/// NUL-terminated UTF-16 host path. The tail is cleaned either way
+/// ([`clean_tail`], [`verbatim`]): `X:\..\..` stays inside the folder the
+/// drive stands for.
 fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
-    let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
-    if is_verbatim || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
+    let mut base = root;
+    while let [rest @ .., last] = base
+        && SEPARATORS.contains(last)
+    {
+        base = rest;
+    }
+    let clean = clean_tail(tail);
+    if is_verbatim || base.len() + clean.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
         return out;
     }
-    let mut out = Vec::with_capacity(root.len() + usize::from(needs_sep) + tail.len() + 1);
-    out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if needs_sep && !root.last().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
-    }
-    out.extend_from_slice(tail);
+    let mut out = Vec::with_capacity(base.len() + clean.len() + 1);
+    out.extend_from_slice(base);
+    // `X:` and `X:name` are relative to the root, as `X:\name` is.
+    out.extend(clean);
     out.push(0);
     out
 }
