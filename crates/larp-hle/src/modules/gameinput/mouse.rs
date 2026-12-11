@@ -83,6 +83,13 @@ static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static RAW_INPUT_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+fn raw_input_hwnd() -> usize {
+    RAW_INPUT_HWND.load(Ordering::Relaxed)
+}
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
 static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
@@ -2137,6 +2144,7 @@ pub fn look_invert_y() -> bool {
 #[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    RAW_INPUT_HWND.store(hwnd as usize, Ordering::Relaxed);
     if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -2263,16 +2271,15 @@ pub fn handle_window_message(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    if pad_cursor::handle(hwnd, message, wparam, lparam) {
+        return true;
+    }
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
         }
-        let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
-        if should_hide_pad_cursor(message, lparam, foreground) {
-            unsafe { wm::SetCursor(std::ptr::null_mut()) };
-            return true;
-        }
-        return false;
+        return message == pad_cursor::SETTINGS_OPENED
+            || pad_cursor::hide_client_cursor(hwnd, message, lparam);
     }
     if !REGISTERED.load(Ordering::Relaxed) {
         register_raw_mouse(hwnd);
@@ -2302,6 +2309,12 @@ pub fn handle_window_message(
         } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F10_PENDING {
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         }
+    }
+    if message == pad_cursor::SETTINGS_OPENED {
+        if menu_open && controls_mode() == ControlsMode::Auto {
+            pad_cursor::restore_for_settings(hwnd);
+        }
+        return true;
     }
     if on_map {
         let route = map_route(crate::mapmouse::wheel_only(), message);
