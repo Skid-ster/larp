@@ -221,6 +221,18 @@ mod tests {
     }
 
     #[test]
+    fn the_alias_pool_switch_is_on_unless_turned_off() {
+        // `alias_pool` reads LARP_RESIDENCY_ALIAS_POOL with `flag_on`: unset is on.
+        assert!(flag_on(None));
+        for on in ["", "1", "on", "ON", "true", "Yes", " 1 ", "on\r\n"] {
+            assert!(flag_on(Some(OsStr::new(on))), "{on:?} should keep the alias pool's priority");
+        }
+        for off in ["0", "off", "OFF", "false", "no", " 0 ", "0\r\n"] {
+            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should leave the alias pool's priority alone");
+        }
+    }
+
+    #[test]
     fn priority_ordering_stays_within_d3d12_guaranteed_range() {
         let min = D3D12_RESIDENCY_PRIORITY_MINIMUM.0 as u32;
         let low = Priority::Low.raw().0 as u32;
