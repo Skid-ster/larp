@@ -139,6 +139,10 @@ mod tests {
         // Both addresses of one heading give the same entry.
         let boot = known_end(IMAGE, 0x1ce6e13).unwrap();
         assert!(std::ptr::eq(boot, known_end(IMAGE, 0x29defb1).unwrap()));
+        assert!(boot.cause.contains("smaller than expected"));
+        assert!(boot.cause.contains("zeros at its expected size"));
+        assert!(boot.what_helps.contains("verified original archive for the same build"));
+        assert!(boot.what_helps.contains("compare size first, then SHA-256"));
         // Windows hands the file name back as the disk has it.
         assert!(known_end("LARP-IMAGE-B99F876B74D4A77F.DLL", WATCHDOG_TRAP).is_some());
     }
