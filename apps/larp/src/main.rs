@@ -22,6 +22,8 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+#[cfg(windows)]
+mod tdr_cmd;
 mod translate;
 mod ziplogs;
 

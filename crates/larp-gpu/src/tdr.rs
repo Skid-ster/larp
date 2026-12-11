@@ -83,6 +83,13 @@ fn shown(value: Option<u32>) -> String {
     value.map_or_else(|| "default".to_owned(), |v| v.to_string())
 }
 
+/// The `TdrDelay`, seconds, from which no hint is given on a removal, and the
+/// value `larp tdr --delay` suggests.
+pub const ROOMY_DELAY: u32 = 10;
+
+/// Windows' own `TdrDdiDelay` when the value is not set, seconds.
+pub const DEFAULT_DDI_DELAY: u32 = 5;
+
 /// Logs the values, and warns when a GPU hang would freeze the PC or stop
 /// it with a blue screen.
 pub(crate) fn log() {
