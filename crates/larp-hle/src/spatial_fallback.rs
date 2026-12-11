@@ -554,6 +554,58 @@ mod win_probe {
 
         0
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn counts_identical_warnings_and_reports_changed_probes_immediately() {
+            let warnings = FailureWarnings::default();
+            let start = Instant::now();
+            let mut probe = DeviceProbe {
+                id: Some("headset".into()),
+                friendly_name: None,
+                form_factor: None,
+                mix_format: None,
+                spatial: SpatialStep::PostFormatStage { format_count: 1 },
+            };
+            assert_eq!(warnings.count(&probe, start), Some(1));
+            let before = start + Duration::from_secs(29);
+            for _ in 0..99 {
+                assert_eq!(warnings.count(&probe, before), None);
+            }
+            let next = start + Duration::from_secs(30);
+            assert_eq!(warnings.count(&probe, next), Some(100));
+            assert_eq!(warnings.count(&probe, next), None);
+            let later = next + Duration::from_secs(60);
+            assert_eq!(warnings.count(&probe, later), Some(2));
+            probe.id = Some("speakers".into());
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            probe.spatial = SpatialStep::ActivateFailed(1);
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            probe.spatial = SpatialStep::ActivateFailed(2);
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            probe.mix_format = Some(MixFormatInfo {
+                channels: 2,
+                sample_rate: 48000,
+                bits_per_sample: 32,
+                format_tag: 3,
+            });
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            assert_eq!(warnings.finish_init(0x100), 0x100);
+            assert_eq!(warnings.count(&probe, later), None);
+            assert_eq!(warnings.finish_init(0x101), 0x101);
+            assert_eq!(warnings.count(&probe, later), Some(1));
+        }
+
+        #[test]
+        fn successful_default_init_does_not_create_warning_state() {
+            let warnings = FailureWarnings::default();
+            assert_eq!(warnings.finish_init(1), 1);
+            assert!(warnings.0.get().is_none());
+        }
+    }
 }
 
 #[cfg(windows)]
