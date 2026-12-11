@@ -101,6 +101,31 @@ larp_after_thunk:
     leave = sym leave,
 );
 
+/// Makes the stub page executable, saying whether it could.
+#[cfg(not(test))]
+unsafe fn make_stub_executable(stub: usize, size: usize) -> bool {
+    let mut was = 0u32;
+    // SAFETY: a page of ours, just allocated.
+    unsafe { VirtualProtect(stub as *const _, size, PAGE_EXECUTE_READ, &mut was) != 0 }
+}
+
+// Tests ask this to fail the stub's protect, to check the error path.
+#[cfg(test)]
+thread_local! {
+    static FAIL_STUB_PROTECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// As above; on a thread that asked for it, fails without touching the page.
+#[cfg(test)]
+fn make_stub_executable(stub: usize, size: usize) -> bool {
+    if FAIL_STUB_PROTECT.with(|fail| fail.get()) {
+        return false;
+    }
+    let mut was = 0u32;
+    // SAFETY: a page of ours, just allocated.
+    unsafe { VirtualProtect(stub as *const _, size, PAGE_EXECUTE_READ, &mut was) != 0 }
+}
+
 /// Makes the call at `target` (the bytes `old`, `E8 rel32`) run `after`
 /// when the function it names has returned, with the rcx that function
 /// was called with and `cookie`.
@@ -132,8 +157,11 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
             return Err(DetourError::NoRoom(target));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
-        let mut was = 0u32;
-        VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
+        // The stub is published to the call site next: an executable page it
+        // must be, or the first call through it faults.
+        if !make_stub_executable(stub, STUB) {
+            return Err(DetourError::Protect(stub));
+        }
         FlushInstructionCache(GetCurrentProcess(), stub as *const _, STUB);
         call_site(target, old, stub)
     }
