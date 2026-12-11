@@ -815,6 +815,49 @@ pub(crate) fn ready(
 mod tests {
     use super::*;
 
+    #[test]
+    fn directory_offsets_fit_or_stay_unmapped() {
+        assert_eq!(directory_offset(0), Some(0));
+        assert_eq!(directory_offset(u64::from(u32::MAX)), Some(u32::MAX));
+        assert_eq!(directory_offset(1 << 32), None);
+        assert_eq!(directory_offset(u64::MAX), None);
+    }
+
+    /// The caller behaviour behind the conversion: a whole copy fills
+    /// only the pages whose offsets fit (page `1 << 16` sits at offset
+    /// `1 << 32`, past them, so it is not filled and stays unmapped),
+    /// skips pages that already have a copy, and never fills the last
+    /// directory entry.
+    #[test]
+    fn a_whole_copy_past_the_directory_offsets_leaves_the_page_unmapped() {
+        let fills = whole_copy_fills(0, (1 << 32) + PAGE, |_| false);
+        assert!(fills.contains(&(0, 0)));
+        assert!(fills.contains(&((1 << 16) - 1, 0xffff_0000)));
+        assert!(
+            !fills.iter().any(|&(page, _)| page == 1 << 16),
+            "the page at offset 1 << 32 stays unmapped"
+        );
+        assert_eq!(whole_copy_fills(0, 2 * PAGE, |page| page == 1), vec![(0, 0)]);
+        let last = (u64::from(MEMORY_PAGES) - 1) * PAGE;
+        assert!(whole_copy_fills(last, PAGE, |_| false).is_empty());
+    }
+
+    /// The direct-address caller returns its fault rather than a wrapped
+    /// offset, and still maps an offset that fits.
+    #[test]
+    fn the_direct_address_path_faults_past_the_directory_offsets() {
+        assert_eq!(direct_fill_offset(0), Ok(0));
+        assert_eq!(direct_fill_offset(u64::from(u32::MAX)), Ok(u32::MAX));
+        assert_eq!(
+            direct_fill_offset(1 << 32),
+            Err("past the directory's 32-bit offsets")
+        );
+        assert_eq!(
+            direct_fill_offset(u64::MAX),
+            Err("past the directory's 32-bit offsets")
+        );
+    }
+
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was
     /// named: its pages stay as shaders reach them.
