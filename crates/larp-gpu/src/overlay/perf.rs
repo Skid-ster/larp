@@ -441,6 +441,22 @@ mod sampler {
         }
     }
 
+    fn memory_usage_text(used: u64, total: u64) -> String {
+        format!("{:.1} / {:.1} GB", gb(used), gb(total))
+    }
+
+    /// Available and total physical RAM, sampled only when the F9 panel refreshes.
+    fn physical_memory() -> Option<(u64, u64)> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        // SAFETY: MEMORYSTATUSEX is plain data filled by the Win32 call.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: dwLength is initialized to the exact structure size.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+        ok.then_some((status.ullAvailPhys, status.ullTotalPhys))
+    }
+
     impl Sampler {
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
@@ -527,6 +543,16 @@ mod sampler {
                 rows.push(line(
                     "GPU",
                     format!("{busy}  {copied:.0} MB/frame"),
+                    Tone::Value,
+                ));
+            }
+            // System physical RAM (used / installed), separate from the
+            // process's committed private memory below.
+            if let Some((available, total)) = physical_memory() {
+                let used = total.saturating_sub(available);
+                rows.push(line(
+                    "RAM",
+                    memory_usage_text(used, total),
                     Tone::Value,
                 ));
             }
