@@ -2522,6 +2522,15 @@ fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
         && entries.iter().zip(before).all(|(e, old)| same_shape(*e, *old))
 }
 
+/// Whether the words of the list before, and the places of their entries,
+/// are sized as a whole build sizes them for a table of `count` slots (a
+/// word and a place for each slot, one of each for an empty table). A build
+/// from the list before reads and writes both by an entry's index, so a
+/// list whose sizes are others is built whole, as one short of records is.
+fn sized_for(count: u32, words: usize, at: usize) -> bool {
+    words == count.max(1) as usize && at == words
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -5839,19 +5848,24 @@ impl State {
                 .iter()
                 .filter(|old| ((*old & tablefill::INDEX) as usize) < record_slots)
                 .count();
-            if from_before && built.entries.len() == built.before.len() && records != built.entries.len() {
+            if from_before
+                && built.entries.len() == built.before.len()
+                && (records != built.entries.len() || !sized_for(count, built.words.len(), built.at.len()))
+            {
                 // (Issue 3844: such a build wrote a record past the end.)
                 once!(
                     entries = built.entries.len(),
                     records = record_slots,
                     words = built.words.len(),
+                    at = built.at.len(),
                     count,
-                    "descriptor tables: the list before holds no record for some entry; built whole (said once)"
+                    "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
                 );
             }
             let from_before = from_before
                 && count == built.count
-                && names_the_same(&built.entries, &built.before, records);
+                && names_the_same(&built.entries, &built.before, records)
+                && sized_for(count, built.words.len(), built.at.len());
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
