@@ -582,6 +582,60 @@ mod tests {
         }
     }
 
+    /// What [`share_decision`] answers for a card's budget.
+    fn shares(asked: Option<bool>, budget: Option<u64>, wine: bool) -> Option<bool> {
+        share_decision(asked, budget, wine).map(|d| d.share)
+    }
+
+    #[test]
+    fn alias_pool_shares_below_16_gib_under_wine_and_below_10_gib_natively() {
+        let gib = |n: u64| n << 30;
+        // Wine: a 12 GiB card (a budget near 10.3 GB, then a full 12) shares.
+        assert_eq!(shares(None, Some(gib(10) + (300 << 20)), true), Some(true));
+        assert_eq!(shares(None, Some(gib(12)), true), Some(true));
+        assert_eq!(shares(None, Some(gib(16) - 1), true), Some(true));
+        // Wine: a 16 GB card's budget is under its size (about 15 GiB): shares.
+        assert_eq!(shares(None, Some(gib(15) + (512 << 20)), true), Some(true));
+        // Wine: a budget of 16 GiB and larger does not (a 24 GB card).
+        assert_eq!(shares(None, Some(gib(16)), true), Some(false));
+        assert_eq!(shares(None, Some(gib(24)), true), Some(false));
+        // Native: 12 GiB does not; the 10 GiB line is as it was.
+        assert_eq!(shares(None, Some(gib(12)), false), Some(false));
+        assert_eq!(shares(None, Some(gib(10)), false), Some(false));
+        assert_eq!(shares(None, Some(gib(10) - 1), false), Some(true));
+        assert_eq!(shares(None, Some(gib(8)), false), Some(true));
+        // No figures and nothing else to go by: undecided.
+        assert_eq!(shares(None, None, true), None);
+        assert_eq!(shares(None, None, false), None);
+    }
+
+    #[test]
+    fn alias_pool_override_wins_both_ways() {
+        let gib = |n: u64| n << 30;
+        for wine in [false, true] {
+            for budget in [None, Some(gib(8)), Some(gib(12)), Some(gib(24))] {
+                // Asked on or off, whatever the card or the figures.
+                assert_eq!(shares(Some(true), budget, wine), Some(true), "{wine} {budget:?}");
+                assert_eq!(shares(Some(false), budget, wine), Some(false), "{wine} {budget:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn alias_pool_decision_names_what_decided_it() {
+        let gib = |n: u64| n << 30;
+        let source = |asked, budget, wine| share_decision(asked, budget, wine).map(|d| d.source);
+        assert_eq!(source(Some(true), Some(gib(8)), true), Some(ShareSource::Override));
+        assert_eq!(
+            source(None, Some(gib(12)), true),
+            Some(ShareSource::Budget { budget: gib(12), threshold: gib(16) })
+        );
+        assert_eq!(
+            source(None, Some(gib(12)), false),
+            Some(ShareSource::Budget { budget: gib(12), threshold: gib(10) })
+        );
+    }
+
     const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
     const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
 
