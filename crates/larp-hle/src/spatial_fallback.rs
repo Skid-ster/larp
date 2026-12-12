@@ -1027,7 +1027,7 @@ mod tests {
         assert!(
             events.iter().any(|(level, message, fields)| {
                 *level == Level::INFO
-                    && message.contains("the title set up its spatial output on the default endpoint (no fallback)")
+                    && message.contains("audio: spatial init succeeded on the title's endpoint (no fallback)")
                     && fields.contains("headphones=1")
                     && fields.contains("device_changed=0")
                     && fields.contains("force_stereo=Some(0)")
