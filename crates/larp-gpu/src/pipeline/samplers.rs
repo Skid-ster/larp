@@ -17,6 +17,14 @@
 //! the table's order, and kept ([`prime`]). The places are part of a blob's
 //! name ([`places`]): blobs written before this are not read.
 //!
+//! So is a [`GENERATION`]: blobs with static samplers written before it
+//! (larp 1.2.2 to 1.2.6-rc.1, whose names had none) are not read either, and
+//! their pipelines are compiled again, once, in the same order and places.
+//! Only larp's own blob names change: the serialized root signatures stay
+//! byte for byte the same, so the driver's own shader cache still serves
+//! what it holds, and pipelines without static samplers, AMD, Intel and Wine
+//! are as before.
+//!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
 //! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008.
 
@@ -64,6 +72,13 @@ const TITLE: [Words; 27] = [
     [0x15, 0x2, 0x2, 0x2, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
+
+/// Part of the name of every blob with static samplers ([`places`]). Bumped
+/// when a release must pass over the blobs with static samplers written
+/// before it on native Windows NVIDIA, without touching the serialized root
+/// signatures or the driver's own shader cache. The old blobs stay on disk
+/// under names no longer asked for.
+const GENERATION: u32 = 1;
 
 /// The samplers made, by place: first the ones of [`TITLE`] that [`prime`]
 /// placed, in its order, then those met later, whose places are this run's
@@ -201,13 +216,14 @@ fn places_in(
     encode(&places)
 }
 
-/// The bytes [`places`] gives: each place, followed by this run's number
-/// for one [`prime`] did not place. Nothing for no places.
+/// The bytes [`places`] gives: the [`GENERATION`], then each place, followed
+/// by this run's number for one [`prime`] did not place. Nothing for no places.
 fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
     if places.is_empty() {
         return Vec::new();
     }
     let mut name = b"sampler places".to_vec();
+    name.extend(GENERATION.to_le_bytes());
     for &(place, run) in places {
         name.extend(place.to_le_bytes());
         if let Some(run) = run {
