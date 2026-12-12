@@ -161,7 +161,28 @@ impl Inst {
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
+///
+/// The IR is the program's alone but for one step: on a host of 32-lane waves
+/// ([`crate::emit::host_uses_wave32`]) a scalar pair parked in lanes that hold other scalars
+/// elsewhere moves as a pair ([`unspill`]; #432, for the tiled shadow programs
+/// there). A host of 64-lane waves gets the IR it had before that, to the byte of its DXIL,
+/// until the step has been measured on such a host. Every translation builds its IR once
+/// (`spill::build`), before any form of the program is tried, so the answer is the host's
+/// (lane pairs, which lower as for 64 lanes, come later). The host's wave is part of every
+/// shader cache key. #432's other IR changes are in the stripped forms
+/// ([`without_early_outs`], [`without_skips`]), which only a 32-lane host makes
+/// (`emit::emit_forms`).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    build_on(code, wave64, vgprs, crate::emit::host_uses_wave32())
+}
+
+/// [`build`] for a host of 32-lane waves (`host_wave32`) or any other.
+pub(crate) fn build_on(
+    code: &[u8],
+    wave64: bool,
+    vgprs: u16,
+    host_wave32: bool,
+) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
@@ -184,7 +205,8 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     leaders.sort_unstable();
     leaders.dedup();
-    let parked = unspill(&mut list, &leaders, wave64, lanes, vgprs);
+    let webs = host_wave32.then_some(flows.as_slice());
+    let parked = unspill(&mut list, &leaders, webs, wave64, lanes, vgprs);
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -289,14 +311,22 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// A register pair parked in two neighbouring lanes (a lane mask, a 64-bit
 /// address) moves as a pair (`s_mov_b64`) when every save and every restore
 /// of the two lanes come together, so a parked lane mask comes back as the
-/// mask it is; otherwise its halves come back as two scalars.
+/// mask it is; otherwise its halves come back as two scalars. Lane-pair webs
+/// are looked for only with `flows` (each instruction's way on): [`build`]
+/// gives them on a host of 32-lane waves. Without them every such lane moves
+/// one scalar at a time, as all did before #432.
 fn unspill(
     list: &mut [gfx10::Instruction],
     leaders: &[usize],
+    flows: Option<&[Flow]>,
     wave64: bool,
     lanes: u8,
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
+    // This tree's `unspill` has no lane-pair webs yet, so the flows are not
+    // read here; the gating is plumbed so they are not looked for on a
+    // 64-lane host when they land.
+    let _ = flows;
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
     fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
