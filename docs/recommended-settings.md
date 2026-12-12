@@ -20,7 +20,7 @@ Only options you can see in F10 and `settings.ini` are proposed. Everything outs
 | What | How | Used for |
 |---|---|---|
 | Graphics card, vendor | DXGI, the high-performance adapter larp itself picks | family (RTX 20/30/40/50, RX 6000/7000/9000, Arc A/B) |
-| Card memory | the adapter's dedicated memory | tier: under 6, 6, 8, 10ΓÇô12, 16+ GB |
+| Card memory | the adapter's dedicated memory | tier: under 6, 6, 8, 10–12, 16+ GB |
 | System memory, logical processors | Windows | advice at 16 GB or less, 8 threads or fewer |
 | Windows 10 / 11, Wine/Proton, Steam Deck | build number, Wine's `ntdll`, `SteamDeck=1` | shown; Steam Deck gets no proposal |
 | Display size, refresh rate, HDR | DXGI output, current display mode | 1440p output only on a 16:9 display of 1440p or more; refresh and HDR are shown, no setting follows from them |
@@ -33,10 +33,10 @@ Confidence: **high** = 6 or more independent reports or larp's own measurements;
 
 | Card memory | Console profile | Output size | Upscaler mode | Texture detail | Frame generation | Stream budget | Shader heap (NVIDIA, advice) |
 |---|---|---|---|---|---|---|---|
-| **under 6 GB / 6 GB** (RTX 2060, 3060 laptop) | Series S ΓÇö *low*, 3 reports + docs | 4K ΓåÆ 1080p | left at default (performance) | 2 levels down ΓÇö *low* | left off (base rate under 20) | default ΓÇö *high* | 1024 |
-| **8 GB** (RTX 3060 Ti, 3070, 4060, 5060, RX 6600, 9060 XT 8 GB) | Series S ΓÇö *high*, 10+ reports; Series X gives 2 to 12 fps | 4K ΓåÆ 1080p ΓÇö *medium* | balanced ΓÇö *high*, pinned preset + 6 confirmations + 4 | 1 level down ΓÇö *high* | left as it is (2 reports of a lower base rate with it) | default ΓÇö *high* (larp findings) | 1024 ΓÇö *high*, 5 reports, 2 fixed crashes |
-| **10ΓÇô12 GB** (RTX 3080, 3080 Ti, 3060 12 GB, 4070, RX 6700 XT) | Series S ΓÇö *medium*, 5 reports (2 run Series X on an RTX 4070) | 1440p on a 16:9 1440p+ display ΓÇö *high*, 7 reports | quality ΓÇö *high*, 8 reports | left as it is | 2x on RTX 40/50 and Radeon, if not set ΓÇö *medium*, 6 reports | default if above half the card | 1024 under 11 GB, else 2048 ΓÇö *low* |
-| **16 GB and more** (RTX 4070 Ti Super, 4080, 4090, 5070 Ti, 5080, RX 7800 XT, 9070 XT) | left as it is (reports split) | 1440p on a 16:9 1440p+ display | quality | left as it is | 2x on RTX 40/50 and Radeon, if not set | default if above half the card | 2048 ΓÇö *low*, 2 reports |
+| **under 6 GB / 6 GB** (RTX 2060, 3060 laptop) | Series S — *low*, 3 reports + docs | 4K → 1080p | left at default (performance) | 2 levels down — *low* | left off (base rate under 20) | default — *high* | 1024 |
+| **8 GB** (RTX 3060 Ti, 3070, 4060, 5060, RX 6600, 9060 XT 8 GB) | Series S — *high*, 10+ reports; Series X gives 2 to 12 fps | 4K → 1080p — *medium* | balanced — *high*, pinned preset + 6 confirmations + 4 | 1 level down — *high* | left as it is (2 reports of a lower base rate with it) | default — *high* (larp findings) | 1024 — *high*, 5 reports, 2 fixed crashes |
+| **10–12 GB** (RTX 3080, 3080 Ti, 3060 12 GB, 4070, RX 6700 XT) | Series S — *medium*, 5 reports (2 run Series X on an RTX 4070) | 1440p on a 16:9 1440p+ display — *high*, 7 reports | quality — *high*, 8 reports | left as it is | 2x on RTX 40/50 and Radeon, if not set — *medium*, 6 reports | default if above half the card | 1024 under 11 GB, else 2048 — *low* |
+| **16 GB and more** (RTX 4070 Ti Super, 4080, 4090, 5070 Ti, 5080, RX 7800 XT, 9070 XT) | left as it is (reports split) | 1440p on a 16:9 1440p+ display | quality | left as it is | 2x on RTX 40/50 and Radeon, if not set | default if above half the card | 2048 — *low*, 2 reports |
 
 Rows that are the same for every class:
 
@@ -46,8 +46,8 @@ Rows that are the same for every class:
 | Motion blur | none | preference; 5 shared configs turn it off |
 | Reflex | none (default on) | disputed |
 | VRAM limit (`card_budget`) | default, if set above the card's memory | v1.3.0 release notes |
-| Global illumination | high, only if set to *ultra* on an RX 9000 | v1.3.0 release notes (triangle artifacts on cars) ΓÇö *low*, 1 source |
-| Frame generator | none (the default picks DLSS where the card has it, else FSR) | ΓÇö |
+| Global illumination | high, only if set to *ultra* on an RX 9000 | v1.3.0 release notes (triangle artifacts on cars) — *low*, 1 source |
+| Frame generator | none (the default picks DLSS where the card has it, else FSR) | — |
 | RTX 20 / 30 | no frame generation proposed | no DLSS frame generation of their own; reports of the built-in 2x at a base under 25 are poor |
 
 ### Never proposed

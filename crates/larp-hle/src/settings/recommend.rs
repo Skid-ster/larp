@@ -342,7 +342,7 @@ pub fn changes(p: &Proposal, current: &dyn Fn(Place, &str) -> String) -> Vec<Cha
         .collect()
 }
 
-/// This PC in one line: "GeForce RTX 3070, 8 GB ┬╖ 32 GB RAM ┬╖ 16 threads ┬╖ Windows 11 ┬╖ 2560x1440 144 Hz".
+/// This PC in one line: "GeForce RTX 3070, 8 GB · 32 GB RAM · 16 threads · Windows 11 · 2560x1440 144 Hz".
 pub fn hardware_line(hw: &Hardware) -> String {
     let mut parts = Vec::new();
     let gpu = if hw.gpu.is_empty() { "?" } else { hw.gpu.as_str() };
@@ -364,7 +364,7 @@ pub fn hardware_line(hw: &Hardware) -> String {
         }
         parts.push(s);
     }
-    parts.join(" ┬╖ ")
+    parts.join(" · ")
 }
 
 /// This PC, read once.
