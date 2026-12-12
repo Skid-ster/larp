@@ -923,6 +923,8 @@ mod prompt_style_tests {
         assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
         assert_eq!(asked("auto"), PromptsAsked::Auto);
         assert_eq!(asked("xbox"), PromptsAsked::Xbox);
+        assert_eq!(asked("pad"), PromptsAsked::Xbox, "the alias the #1157 thread gives");
+        assert_eq!(asked(" Pad "), PromptsAsked::Xbox);
         for v in ["playstation", "ps", "dualsense", " PS "] {
             assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
         }
