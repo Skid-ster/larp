@@ -34,6 +34,35 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// When the last frame began, for even pacing ([`even_pacing`]).
+static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
+/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-LARP 6426a77.)
+fn even_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
+        }
+        on
+    })
+}
+
+/// How long an even-paced frame that follows one begun at `last_begin`
+/// waits from `now`: until one interval after that begin, never sooner
+/// (at once when late, when none has begun).
+fn even_wait(last_begin: Option<Instant>, interval: Duration, now: Instant) -> Duration {
+    last_begin.map_or(Duration::ZERO, |b| (b + interval).saturating_duration_since(now))
+}
+
+/// The begin an even-paced frame keeps: the even schedule when on time
+/// (the sleep's few hundred microseconds over do not add up), `now` when late.
+fn even_begin(last_begin: Option<Instant>, interval: Duration, now: Instant) -> Instant {
+    let target = last_begin.map_or(now, |b| b + interval);
+    if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now }
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -178,7 +207,15 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
+    let even = origin && even_pacing() && limit >= interval;
+    if even {
+        // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
+        // began, or at once if it is late, but never sooner. On the grid a late frame is
+        // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
+        // 33 ms cap), which frame generation shows as a judder.
+        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        wait = even_wait(begun, interval, Instant::now());
+    } else if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
         tick -= 1;
         wait = Duration::ZERO;
     }
@@ -202,6 +239,12 @@ pub(crate) extern "system" fn wait(
             );
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if even {
+            // The begin kept on the even schedule when on time (the sleep's few hundred
+            // microseconds over do not add up), moved to now when late.
+            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+            *begun = Some(even_begin(*begun, interval, Instant::now()));
+        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]
