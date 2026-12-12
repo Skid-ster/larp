@@ -190,6 +190,18 @@ unsafe extern "system" fn hook_spatial_init(
     #[cfg(windows)]
     let ret = win_probe::DEFAULT_WARNINGS.finish_init(ret);
     if ret & 0xFF != 0 {
+        // Said each time (the start, and each change of playback device): a
+        // report of missing sounds otherwise cannot tell this path from the
+        // fallback below (#3794).
+        let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *const u8;
+        // SAFETY: the title's own flag byte in its mapped image, or null.
+        let force_stereo = (!force_stereo_ptr.is_null()).then(|| unsafe { force_stereo_ptr.read_volatile() });
+        tracing::info!(
+            headphones,
+            device_changed,
+            force_stereo = ?force_stereo,
+            "audio: the title set up its spatial output on the default endpoint (no fallback)"
+        );
         return ret;
     }
 
