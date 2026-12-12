@@ -3371,6 +3371,27 @@ impl View {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn streamline_rejections_are_named_in_check_order() {
+    let copies = [(1920, 1080, 0), (1920, 1080, 0)];
+    let ok = |s: [f32; 4]| s.into_iter();
+    let rejection = |render, vectors, scales: [f32; 4]| {
+        streamline_rejection(render, vectors, copies, ok(scales)).err()
+    };
+    let fine = [0.25, -0.25, 1.0, 1.0];
+    assert_eq!(rejection([1920, 1080], [1920, 1080], fine), None);
+    assert_eq!(rejection([0, 1080], [1920, 1080], fine), Some(StreamlineRejected::Size));
+    assert_eq!(rejection([1920, 1080], [1920, 1200], fine), Some(StreamlineRejected::Size));
+    assert_eq!(rejection([2560, 1440], [1920, 1080], fine), Some(StreamlineRejected::Size));
+    assert_eq!(
+        rejection([1920, 1080], [1920, 1080], [f32::NAN, 0.0, 1.0, 1.0]),
+        Some(StreamlineRejected::NotFinite)
+    );
+    // A size problem is named before a non-finite scale, as in the original checks.
+    assert_eq!(rejection([0, 0], [1920, 1080], [f32::NAN; 4]), Some(StreamlineRejected::Size));
+}
+
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation; `None` without one or without a usable
 /// camera. A present with no usable frame leaves no earlier camera: the
