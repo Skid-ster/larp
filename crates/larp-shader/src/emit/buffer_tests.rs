@@ -92,6 +92,81 @@ fn nearest(a: u32, d: u32) -> u32 {
     best
 }
 
+/// An unsupported backend is skipped, a capable backend runs its assertions,
+/// and a capable backend's execution or validation error is still a failure.
+#[test]
+fn unsupported_backends_skip_but_capable_backend_failures_do_not() {
+    run_on_capable_backends(
+        |_| Err::<(), _>("SM 0x65 only".to_owned()),
+        |_, ()| unreachable!("no backend opened"),
+    )
+    .expect("two unsupported backends skip cleanly");
+
+    let mut executed = 0;
+    run_on_capable_backends(
+        |warp| {
+            if warp {
+                Err("SM 0x62 only".to_owned())
+            } else {
+                Ok(())
+            }
+        },
+        |label, ()| {
+            assert_eq!(label, "hardware");
+            executed += 1;
+            Ok(())
+        },
+    )
+    .expect("the supported backend runs");
+    assert_eq!(executed, 1);
+
+    // The flag picks the backend: only WARP opens, and only WARP runs.
+    let mut warp_runs = 0;
+    run_on_capable_backends(
+        |warp| {
+            if warp {
+                Ok(())
+            } else {
+                Err("SM 0x65 only".to_owned())
+            }
+        },
+        |label, ()| {
+            assert_eq!(label, "warp");
+            warp_runs += 1;
+            Ok(())
+        },
+    )
+    .expect("the supported backend runs");
+    assert_eq!(warp_runs, 1);
+
+    let failed = run_on_capable_backends(
+        |_| Ok::<(), String>(()),
+        |_, ()| Err("pipeline creation failed".to_owned()),
+    );
+    assert_eq!(
+        failed,
+        Err("hardware: pipeline creation failed".to_owned()),
+        "a capable backend's failure must not become a skip"
+    );
+
+    // The first backend passing does not hide a failure on the second.
+    let late = run_on_capable_backends(
+        |_| Ok::<(), String>(()),
+        |label, ()| {
+            if label == "warp" {
+                Err("validation failed".to_owned())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(
+        late,
+        Err("warp: validation failed".to_owned()),
+        "a failure on the second backend must not be hidden by the first passing"
+    );
+}
+
 /// Every code of every width from 2 to 16 gives the nearest float by the
 /// method `norm_quotient` takes for its width, and by `exact_norm` for any.
 #[test]
