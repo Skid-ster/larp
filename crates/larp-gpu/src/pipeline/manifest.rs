@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 23] = [
+const RUNTIME_ONLY: [&str; 24] = [
     "LARP_APU_KEEP",
     "LARP_AUDIO_FREE_LATE",
     "LARP_XMEM_BOUNDS",
@@ -72,6 +72,11 @@ const RUNTIME_ONLY: [&str; 23] = [
     "LARP_INLINE_SMALL_COPIES",
     "LARP_UMA_SINGLE_COPY",
     "LARP_FSR_VERSION",
+    // The view-age switch (`texevents`): whether a streamed texture's view
+    // is made ahead and its slot held, or the young ones only counted. It
+    // is read at record time and reaches no pipeline's description, so an
+    // A/B of it keeps the manifest.
+    "LARP_VIEW_AGE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
