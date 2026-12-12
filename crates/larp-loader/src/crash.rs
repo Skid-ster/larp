@@ -1044,6 +1044,57 @@ mod tests {
     }
 
     #[test]
+    fn words_near_lists_the_words_around_a_pointer_and_nothing_for_a_number() {
+        let words: Vec<u64> = (0..32).map(|i| 0xA000 + i).collect();
+        let at = words.as_ptr() as usize + 8 * 8;
+        // From four words below, sixteen words; an address inside a word
+        // is taken down to it.
+        let want: Vec<String> = words[4..20].iter().map(|w| format!("{w:x}")).collect();
+        let want = format!("{:#x}: {}", at - 32, want.join(" "));
+        assert_eq!(words_near(at).as_deref(), Some(want.as_str()));
+        assert_eq!(words_near(at + 3).as_deref(), Some(want.as_str()));
+        // A vector's pointer and length written over, as in #3345: the
+        // zero and the all-ones stand beside their neighbours.
+        let spoiled = [7u64, 0x40, 0, u64::MAX, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let listed = words_near(spoiled.as_ptr() as usize + 4 * 8).unwrap();
+        assert!(listed.contains(": 7 40 0 ffffffffffffffff 9 0 "), "{listed}");
+        // Not pointers to data: small numbers, an address with nothing
+        // mapped, the top of the address space, code.
+        for number in [0usize, 4, 0x5f, 0x17ed, usize::MAX - 3, usize::MAX] {
+            assert_eq!(words_near(number), None, "{number:#x}");
+        }
+        assert_eq!(words_near(words_near as fn(usize) -> Option<String> as usize), None);
+    }
+
+    #[test]
+    fn readable_is_false_for_memory_that_is_not_there() {
+        let word = 5u64;
+        assert!(readable(std::ptr::from_ref(&word) as usize, 8));
+        assert!(!readable(0, 1));
+        assert!(!readable(usize::MAX - 7, 16));
+        // SAFETY: reserves (does not commit) a page, released below.
+        let reserved = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                0x1000,
+                windows_sys::Win32::System::Memory::MEM_RESERVE,
+                windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(reserved, 0);
+        assert!(!readable(reserved, 8));
+        assert_eq!(words_near(reserved + 0x100), None);
+        // SAFETY: the reservation made above.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualFree(
+                reserved as *mut _,
+                0,
+                windows_sys::Win32::System::Memory::MEM_RELEASE,
+            )
+        };
+    }
+
+    #[test]
     fn access_violation_without_two_parameters_has_no_memory_detail() {
         let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD =
             // SAFETY: EXCEPTION_RECORD is a C record; zero is a valid empty value.
