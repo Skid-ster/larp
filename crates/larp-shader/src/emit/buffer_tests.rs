@@ -230,6 +230,25 @@ pub(super) mod gpu {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
+    /// SOP2 `op sdst, ssrc0, ssrc1`.
+    const fn sop2(op: u8, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        0x8000_0000
+            | (op as u32 & 0x7F) << 23
+            | (sdst as u32 & 0x7F) << 16
+            | (ssrc1 as u32) << 8
+            | ssrc0 as u32
+    }
+
+    /// SOPC `op ssrc0, ssrc1`.
+    const fn sopc(op: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        0xBF00_0000 | (op as u32 & 0x7F) << 16 | (ssrc1 as u32) << 8 | ssrc0 as u32
+    }
+
+    /// SOPP `op simm16` (signed branch offset in 32-bit words from PC+4).
+    const fn sopp(op: u8, simm16: i16) -> u32 {
+        0xBF80_0000 | (op as u32 & 0x7F) << 16 | (simm16 as u16) as u32
+    }
+
     /// SOP1 `s_mov_b32 sdst, src0`.
     const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
         0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
@@ -318,14 +337,25 @@ pub(super) mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, |_| {})
+        build_cs_full(body, heap, [1, 1, 1], false, false, None, (|_| {}, |_| {}))
+    }
+
+    /// [`build_cs`] with assertion hooks on tracked [`resource::Resources`]
+    /// and [`lower::Lowered`].
+    fn build_cs_checked(
+        body: &[u32],
+        heap: bool,
+        check_res: impl FnOnce(&resource::Resources),
+        check_lowered: impl FnOnce(&lower::Lowered),
+    ) -> HostShader {
+        build_cs_full(body, heap, [1, 1, 1], false, false, None, (check_res, check_lowered))
     }
 
     /// [`build_cs`] for `threads`, a wave64 program with `wave64`; `emitted`: through
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, |_| {})
+        build_cs_full(body, heap, threads, wave64, emitted, None, (|_| {}, |_| {}))
     }
 
     fn build_cs_with_table_entry(
@@ -334,7 +364,7 @@ pub(super) mod gpu {
         extra_uav: Option<u32>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, (|_| {}, check))
     }
 
     fn build_cs_full(
@@ -344,7 +374,7 @@ pub(super) mod gpu {
         wave64: bool,
         emitted: bool,
         extra_uav: Option<u32>,
-        check: impl FnOnce(&lower::Lowered),
+        checks: (impl FnOnce(&resource::Resources), impl FnOnce(&lower::Lowered)),
     ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
@@ -412,6 +442,7 @@ pub(super) mod gpu {
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        (checks.0)(&res);
         let io = io::raise(&p, &native).expect("io::raise");
         if emitted {
             let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
@@ -434,7 +465,7 @@ pub(super) mod gpu {
             mesh_stride: 0,
         })
         .expect("lower");
-        check(&l);
+        (checks.1)(&l);
         let shader = HostShader {
             stage: HwStage::Cs,
             dxil: l.dxil,
@@ -1852,5 +1883,284 @@ pub(super) mod gpu {
                 );
             });
         }
+    }
+
+    /// Builds a scalar `Source::Select` body: `s_cmp_lg_u32 s3, 0` chooses
+    /// heap offset `s3` when `s3 != 0` (arm 1) and heap offset `s2` when
+    /// `s3 == 0` (arm 0), then runs `access` and `out`.
+    fn scalar_select_body(elem: u32, access: &[u32], out: &[u32]) -> Vec<u32> {
+        let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128 + elem as u16)];
+        body.extend(s_load_dwordx4_at(12, 6, 3)); // arm 1 (SCC=1): heap offset s3
+        body.extend(s_load_dwordx4_at(16, 6, 2)); // arm 0 (SCC=0): heap offset s2
+        // s_cmp_lg_u32 s3, 0 -> SCC = 1 when s3 != 0, SCC = 0 when s3 == 0.
+        body.push(sopc(0x07, 3, 0x80));
+        for k in 0..4u8 {
+            body.push(sop2(0x0A, 20 + k, 12 + k, 16 + k));
+        }
+        body.extend_from_slice(access);
+        body.extend_from_slice(out);
+        body
+    }
+
+    /// Builds a scalar diamond CFG `Source::Phi` body: `s_cmp_lg_u32 s3, 0`
+    /// branches to the `then` arm (heap offset `s3`) when `s3 != 0` and the
+    /// `else` arm (heap offset `s2`) when `s3 == 0`, then runs `access` and
+    /// `out`.
+    fn scalar_phi_body(elem: u32, access: &[u32], out: &[u32]) -> Vec<u32> {
+        let then_load = s_load_dwordx4_at(20, 6, 3);
+        let else_load = s_load_dwordx4_at(20, 6, 2);
+        let then_words = (then_load.len() + 1) as i16; // +1 for s_branch
+        let else_words = else_load.len() as i16;
+        let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128 + elem as u16)];
+        // s_cmp_lg_u32 s3, 0 -> SCC = 1 when s3 != 0, SCC = 0 when s3 == 0.
+        body.push(sopc(0x07, 3, 0x80));
+        body.push(sopp(0x04, then_words)); // s_cbranch_scc0 -> else
+        body.extend(then_load);
+        body.push(sopp(0x02, else_words)); // s_branch -> merge
+        body.extend(else_load);
+        body.extend_from_slice(access);
+        body.extend_from_slice(out);
+        body
+    }
+
+    /// Runs scalar `Select` or `Phi` shaders over both arms (`s3 == 0` -> arm 0
+    /// from `s2`, and `s3 != 0` -> arm 1 from `s3`), verifying distinct
+    /// `SLOT_STRIDES` strides and `VIEW_INTEGER` bit patterns on both arms on
+    /// hardware D3D12 and WARP. Both arms name the same heap slot here (the
+    /// mirror harness holds one typed view), so a resolved composite word is
+    /// what carries the slot's stride/kind to the access.
+    fn assert_scalar_composite_both_arms(use_phi: bool) {
+        use super::super::{VIEW_INTEGER, VIEW_SIGNED};
+        let label = if use_phi { "Phi" } else { "Select" };
+        let build = |elem: u32, access: [u32; 2], out: [u32; 2]| {
+            let body = if use_phi {
+                scalar_phi_body(elem, &access, &out)
+            } else {
+                scalar_select_body(elem, &access, &out)
+            };
+            build_cs_checked(
+                &body,
+                true,
+                |res| {
+                    assert!(
+                        res.descriptors.iter().any(|d| if use_phi {
+                            matches!(d.source, resource::Source::Phi { .. })
+                        } else {
+                            matches!(d.source, resource::Source::Select { .. })
+                        }),
+                        "expected Source::{label} descriptor, got {:?}",
+                        res.descriptors
+                    );
+                },
+                |_| {},
+            )
+        };
+        let store = mubuf(0x87, 1, 5, 20, true, 0);
+        let stores = [mubuf(0x0C, 0, 0, 8, false, 64), mubuf(0x0C, 0, 0, 8, false, 68)];
+        let load = mubuf(0x83, 6, 5, 20, true, 0);
+        let loads = [6, 7].map(|r| [vop1(0x001, 0, vgpr(r)), vop1(0x001, 0, vgpr(r))]);
+        let views = [
+            (DXGI_FORMAT_R16G16B16A16_UINT, 8 | VIEW_INTEGER, [0xBEEF_1234u32, 0x8001_7FFF]),
+            (DXGI_FORMAT_R16G16B16A16_SINT, 8 | VIEW_INTEGER | VIEW_SIGNED, [0xBEEF_1234, 0x8001_7FFF]),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 8, [0x4000_3C00, 0x3555_C200]),
+        ];
+        let mut wrong = Vec::new();
+        for (format, stride, data) in views {
+            for k in 0..2 {
+                for (what, slot, access, out, read) in [
+                    ("stored", 1u32, store, stores[k], None),
+                    ("loaded", 2, load, loads[k], Some(data)),
+                ] {
+                    let typed = Typed { slot, format, stride, read };
+                    // Execute BOTH arm 1 (s3 != 0, taking s3) and arm 0 (s3 == 0, taking s2).
+                    let cases = [
+                        [data[0], data[1], 0, 32 * slot], // arm 1: s3 != 0
+                        [data[0], data[1], 32 * slot, 0], // arm 0: s3 == 0
+                    ];
+                    run_cases_with(&build(0, access, out), &cases, Some(typed), |backend, case, got| {
+                        let arm = if case[3] != 0 { "arm1(s3!=0)" } else { "arm0(s3==0)" };
+                        let want = data[k];
+                        if got != want {
+                            wrong.push(format!(
+                                "{backend} ({label}, {arm}): {format:?} ({stride:#x}), dword {k} {what}: {got:#010x}, want {want:#010x}"
+                            ));
+                        }
+                    });
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Typed `d16` and indexed accesses on a `ResourceHeap` descriptor selected
+    /// via `s_cselect_b32` (`Source::Select`) read `SLOT_STRIDES` on BOTH arms
+    /// (`s3 == 0` and `s3 != 0`), preserving exact integer bits and distinct
+    /// strides on hardware D3D12 and WARP.
+    #[test]
+    fn d16_integer_view_through_select_keeps_its_bits() {
+        assert_scalar_composite_both_arms(false);
+    }
+
+    /// Typed `d16` and indexed accesses on a `ResourceHeap` descriptor merged
+    /// via a scalar diamond CFG (`Source::Phi`) read `SLOT_STRIDES` on BOTH
+    /// arms (`s3 == 0` and `s3 != 0`), preserving exact integer bits and
+    /// distinct strides on hardware D3D12 and WARP.
+    #[test]
+    fn d16_integer_view_through_phi_keeps_its_bits() {
+        assert_scalar_composite_both_arms(true);
+    }
+
+    /// Builds a 2-iteration loop shader whose loop header merges a
+    /// `ResourceHeap` descriptor `Source::Phi` carried across a loop back-edge:
+    /// iteration 0 loads through heap byte offset `s2` (entry edge) into output
+    /// dword 0, and iteration 1 loads through heap byte offset `s3` (latch
+    /// back-edge) into output dword 1.
+    fn build_loop_header_phi_cs(load_op: u8) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(vop1(0x001, 5, 128 + 1)); // v5 = 1 (element index)
+        words.extend_from_slice(&s_load_dwordx4_at(20, 6, 2)); // entry arm: s[20:23] from s2
+        words.push(s_mov_b32(16, 0x80)); // s16 = 0 (iteration counter)
+
+        let header_start = words.len();
+        // buffer_load_* v6, v5, s[20:23], 0 idxen
+        words.extend_from_slice(&mubuf(load_op, 6, 5, 20, true, 0));
+        // v2 = s16 << 2; buffer_store_dword v6, v2, s[8:11], 0 offen
+        words.push(vop1(0x001, 2, sgpr(16)));
+        words.push(0x1A << 25 | 2 << 17 | 2 << 9 | (128 + 2));
+        words.extend_from_slice(&[
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | (8 >> 2) << 16 | 6 << 8 | 2,
+        ]);
+        // s_cmp_eq_u32 s16, 0; s_cbranch_scc0 exit (skip latch when s16 != 0)
+        let latch_load = s_load_dwordx4_at(20, 6, 3);
+        let latch_words = (latch_load.len() + 2) as i16; // load + s_mov_b32 + s_branch
+        words.push(sopc(0x06, 16, 0x80));
+        words.push(sopp(0x04, latch_words));
+
+        // Latch block: reload s[20:23] from s3, set s16 = 1, branch back to header.
+        words.extend_from_slice(&latch_load);
+        words.push(s_mov_b32(16, 0x81)); // s16 = 1
+        let back_offset = -((words.len() - header_start + 1) as i16);
+        words.push(sopp(0x02, back_offset)); // s_branch header
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+                RootParam { root: RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let order = ir::reverse_postorder(&p.blocks);
+        let mut rpo = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            rpo[b] = n;
+        }
+        let loop_phi = res
+            .descriptors
+            .iter()
+            .find_map(|d| match &d.source {
+                resource::Source::Phi { block, args } => Some((*block, args.len())),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected loop-header Source::Phi, got {:?}", res.descriptors));
+        assert_eq!(loop_phi.1, 2, "expected 2 predecessors on loop header phi");
+        assert!(
+            p.blocks[loop_phi.0].preds.iter().any(|&q| rpo[q] >= rpo[loop_phi.0]),
+            "expected loop-header phi at block {} to have a back-edge predecessor (preds={:?}, rpo={rpo:?})",
+            loop_phi.0,
+            p.blocks[loop_phi.0].preds
+        );
+
+        let io = io::raise(&p, &native).expect("io::raise");
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower loop-header phi");
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            static_samplers: Vec::new(),
+            samplers: lowered.samplers,
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+            half_views: lowered.half_views,
+            half_accesses: lowered.half_accesses,
+            lds_meetings: lowered.lds_meetings,
+            constant_reads: lowered.constant_reads,
+            slot_views: lowered.slot_views,
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// A `ResourceHeap` descriptor carried across a loop back-edge (`Source::Phi`
+    /// at a loop header whose latch is not yet lowered when the header is
+    /// lowered) patches its back-edge `SLOT_STRIDES` incoming operand in
+    /// `fill_phis` and uses each iteration's resolved stride/kind on hardware
+    /// D3D12 and WARP. Both iterations name the same heap slot here (the mirror
+    /// harness holds one typed view), at element 1 (byte 4 at stride 4).
+    #[test]
+    fn resource_heap_view_through_loop_header_phi_patches_back_edge() {
+        use super::super::VIEW_INTEGER;
+        let data = [0xDEAD_0000u32, 0x8001_7FFF];
+        let mut wrong = Vec::new();
+        for (mode, shader, format, stride) in [(
+            "typed_d16",
+            build_loop_header_phi_cs(0x81),
+            DXGI_FORMAT_R16G16_UINT,
+            4 | VIEW_INTEGER,
+        )] {
+            let typed = Typed { slot: 1, format, stride, read: Some(data) };
+            let case = [0, 0, 32, 32];
+            let _one = super::super::host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            run_on_capable_backends(device, |backend, host| {
+                let got = run_and_read(host, &shader, &[case], Some(typed), 2)?;
+                let want = [data[1], data[1]];
+                if got.as_slice() != want {
+                    wrong.push(format!(
+                        "{backend} (loop_phi, {mode}): got {got:#010x?}, want {want:#010x?}"
+                    ));
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
