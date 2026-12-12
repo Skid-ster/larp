@@ -15944,11 +15944,20 @@ mod int_image_load_tests {
             words.extend_from_slice(&vop3(0x366, 4, 193, if lo { 256 + 4 } else { 128 }, 128));
         }
         words.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+        pixel_test(&words, wave64, Vec::new(), |parts| super::lower(parts).expect("lower").dxil)
+    }
+
+    fn pixel_test<T>(
+        words: &[u32],
+        wave64: bool,
+        layout: Vec<RootParam>,
+        emit: impl FnOnce(&super::Parts) -> T,
+    ) -> T {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64,
             vgprs: 8,
-            layout: Vec::new(),
+            layout,
             used: Vec::new(),
             io: StageIo::Ps {
                 inputs: Vec::new(),
@@ -15975,7 +15984,7 @@ mod int_image_load_tests {
             usage: 15,
             half: false,
         };
-        let lowered = super::lower(&super::Parts {
+        emit(&super::Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -15986,8 +15995,126 @@ mod int_image_load_tests {
             prims: Vec::new(),
             mesh_stride: 0,
         })
-        .expect("lower");
-        lowered.dxil
+    }
+
+    const fn hwreg(id: u32, offset: u32, width: u32) -> u32 {
+        id | offset << 6 | (width - 1) << 11
+    }
+
+    const fn set_mode(offset: u32, width: u32, value: u32) -> [u32; 2] {
+        [0xBA80_0000 | hwreg(1, offset, width), value]
+    }
+
+    #[test]
+    fn explicit_ieee_med3_keeps_operand_order_with_constant_bounds() {
+        let emit = |prefix: &[u32], operands: [u32; 2]| {
+            let mut body = prefix.to_vec();
+            body.extend_from_slice(&operands);
+            emit_image_load_cs(&body)
+        };
+        for operands in [vop3(0x157, 0, 257, 258, 259), vop3(0x157, 0, 243, 242, 257)] {
+            let untouched = emit(&[], operands);
+            assert_eq!(untouched, emit(&set_mode(9, 1, 0), operands));
+            let enabled = emit(&set_mode(9, 1, 1), operands);
+            assert_ne!(untouched, enabled);
+            assert_eq!(enabled, emit(&set_mode(8, 2, 2), operands));
+        }
+        let dynamic = vop3(0x157, 0, 257, 258, 259);
+        let scaled = [dynamic[0], dynamic[1] | 1 << 27];
+        let clamped = [dynamic[0] | 1 << 15, dynamic[1]];
+        let clamped_scaled = [clamped[0], scaled[1]];
+        let enabled = set_mode(9, 1, 1);
+        assert_ne!(emit(&[], dynamic), emit(&[], scaled));
+        assert_eq!(emit(&enabled, dynamic), emit(&enabled, scaled));
+        assert_ne!(emit(&enabled, dynamic), emit(&enabled, clamped));
+        assert_eq!(emit(&enabled, clamped), emit(&enabled, clamped_scaled));
+    }
+
+    #[test]
+    fn ieee_mode_in_one_pixel_branch_requires_wave_control() {
+        const WAIT: u32 = 0xBF80_0007; // s_nop 7
+        let [set_ieee, _] = set_mode(9, 1, 0);
+        let ieee_off = [set_ieee, 0, WAIT];
+        for wave64 in [false, true] {
+            let lower = |prefix: &[u32], arm: [u32; 3], read_mode: bool| {
+                let mut words = prefix.to_vec();
+                // s0..s2 supply the three float operands.
+                for i in 0..3 {
+                    words.push(vop1(0x001, i + 1, u16::from(i)));
+                }
+                // Keep only lanes whose low-half index exceeds 15. Skip the
+                // write when none remain, then restore EXEC for both consumers.
+                words.extend(vop3(0x365, 4, 193, 128, 128));
+                let (save, restore) = if wave64 {
+                    (0xBE8C_246A, 0xBEFE_040C) // s_and_saveexec_b64, s_mov_b64 exec
+                } else {
+                    (0xBE8C_3C6A, 0xBEFE_030C) // s_and_saveexec_b32, s_mov_b32 exec_lo
+                };
+                words.extend([0x7D82_088F, save, 0xBF88_0003]); // v_cmp_lt_u32, save, s_cbranch_execz
+                words.extend(arm);
+                words.push(restore);
+                words.extend(vop3(0x157, 4, 257, 258, 259));
+                if read_mode {
+                    words.extend([0xB906_0241, vop1(0x001, 5, 6)]); // s_getreg_b32 s6, MODE.IEEE
+                }
+                let export = if read_mode { 0x0504_0504 } else { 0x0404_0404 };
+                words.extend([0xF800_180F, export, S_ENDPGM]);
+                let layout = vec![RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 3,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }];
+                pixel_test(&words, wave64, layout, |parts| {
+                    super::lower(parts).map(|lowered| lowered.dxil)
+                })
+            };
+
+            let write_on = [set_ieee, 1, WAIT];
+            let fallback = lower(&ieee_off, write_on, false)
+                .expect("the arithmetic-only pixel shader can fall back");
+            let control = lower(&ieee_off, [WAIT; 3], false)
+                .expect("the IEEE-clear control can be translated");
+            assert!(fallback == control, "arithmetic fallback changed for guest wave64={wave64}");
+            let exact = lower(&ieee_off, write_on, true);
+            assert!(
+                matches!(exact, Err(crate::ShaderError::Unsupported {
+                    what: "MODE.IEEE without full guest-wave control flow", ..
+                })),
+                "guest wave64={wave64}: {exact:?}",
+            );
+            let unknown = lower(&[], write_on, true);
+            assert!(matches!(unknown, Err(crate::ShaderError::Unsupported {
+                what: "initial HW_REG_MODE.IEEE", ..
+            })), "guest wave64={wave64}: {unknown:?}");
+        }
+    }
+
+    #[test]
+    fn ieee_mode_requires_an_explicit_write_before_exact_readback() {
+        for wave64 in [false, true] {
+            let lower = |prefix: &[u32]| {
+                let mut words = prefix.to_vec();
+                // s_getreg_b32 s6, hwreg(HW_REG_MODE, 9, 1); export s6 via v4.
+                words.extend([0xB906_0241, vop1(0x001, 4, 6), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+                pixel_test(&words, wave64, Vec::new(), |parts| {
+                    super::lower(parts).map(|lowered| lowered.dxil)
+                })
+            };
+            // A neighboring MODE write still leaves bit 9 unknown.
+            for prefix in [&[][..], &[0xBA80_0201, 1, 0xBF80_0007][..]] {
+                let actual = lower(prefix);
+                assert!(
+                    matches!(actual, Err(crate::ShaderError::Unsupported {
+                        what: "initial HW_REG_MODE.IEEE", ..
+                    })),
+                    "guest wave64={wave64}: {actual:?}",
+                );
+            }
+            lower(&[0xBA80_0241, 1, 0xBF80_0007]).expect("an exact read after the IEEE write");
+        }
     }
 
     #[test]
