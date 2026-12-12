@@ -2,6 +2,19 @@
 
 Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex, Cursor, Copilot, custom harnesses) and contributors must follow these rules before creating issues, opening PRs, or posting reviews.
 
+## Read Before You Act
+- Before writing or changing code, or preparing a PR, read `docs/agents/coding.md` and follow it.
+- Before writing, changing or running a test, read `docs/agents/testing.md` and follow it.
+- Before writing error handling, a panic path (`unwrap`, `expect`), arithmetic or an `as` cast that sizes or addresses memory, a log line or a message a player may see, read `docs/agents/errors.md` and follow it.
+- Before writing or changing `unsafe`, an `extern "C"` / `extern "system"` function or hook, a `repr(C)` type, or code that drops or frees a resource a GPU submission may still use, read `docs/agents/unsafe.md` and follow it.
+- Before touching a per-draw, per-dispatch, per-descriptor or per-copy path, or changing a hasher or a build profile setting, read `docs/agents/hot-paths.md` and follow it.
+- Before adding or changing a thread, lock, atomic, or a wait on the GPU or a fence, read `docs/agents/concurrency.md` and follow it.
+- Before changing shader translation (`crates/larp-shader/`, `shaders/`), a shader replacement, the shader cache or its keys (`shader_cache.rs`, `larp_shader::SWITCHES`), or code that reproduces console behaviour (an HLE function, a format decoder), or before making a shader or pipeline timing claim, read `docs/agents/shaders.md` and follow it.
+- Before a commit, merge, rebase, cherry-pick, force-push, or removing a branch or worktree, discarding uncommitted changes, or when bringing a PR up to date, read `docs/agents/git.md` and follow it.
+- Before stating that something works, writing a PR description or report, writing a claim about the code, or acting on a review finding, read `docs/agents/verifying.md` and follow it.
+- Before reviewing a PR (as a reviewer, or when asked to check one) or approving a fork CI run, read `docs/agents/reviewing.md` and follow it.
+- Before working on NVIDIA Reflex 2 Frame Warp, read `docs/agents/reflex2-framewarp.md` and follow it.
+
 ## 1. Hard Invariants (Never Violate)
 - **PR #376 PSO blob scoping (`crates/larp-gpu/src/pipeline/blobs.rs`):** Never weaken native Windows per-adapter / per-driver / per-PIX scoping. `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass.
 - **Platform gating (`CONTRIBUTING.md` Rule 2):** AMD-only and Linux/Wine-only workarounds must be gated behind `is_amd()` / `on_wine()` or target `amd-test` / `linux-test` — never break Windows NVIDIA `main`.
@@ -68,4 +81,4 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Revert first on regressions:** When a merged PR causes a confirmed visual, crash, or performance regression, **revert it first** cleanly instead of stacking speculative band-aid fixes on top of a broken commit.
 
 ## 6. Instruction Files Stay Lean
-- `AGENTS.md` (and `CLAUDE.md`, which imports it) holds only invariants and one-line rules; agents load it whole on every task. Detail goes in one doc per activity under `docs/agents/` (`coding.md`, `reviewing.md`, `testing.md`; later e.g. `debugging.md`, `issues.md`), read only for that activity. A new rule adds one line here and its explanation in the activity's doc, not a new file.
+- `AGENTS.md` (and `CLAUDE.md`, which imports it) holds only invariants and one-line rules; agents load it whole on every task. Detail goes in one doc per activity under `docs/agents/` (`coding.md`, `errors.md`, `unsafe.md`, `hot-paths.md`, `concurrency.md`, `shaders.md`, `git.md`, `verifying.md`, `testing.md`, `reviewing.md`; later e.g. `debugging.md`, `issues.md`), read only for that activity. A new rule adds one line here, or falls under its doc's trigger line, and its explanation goes in the activity's doc, not a new file. A new doc adds its trigger line to "Read Before You Act".
