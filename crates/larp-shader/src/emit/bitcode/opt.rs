@@ -3016,6 +3016,148 @@ mod tests {
         }
     }
 
+    /// The dominator tree `optimise` keeps across `merge` rounds (until `prune` makes a branch
+    /// go one way) writes the module a tree made anew for every round writes.
+    #[test]
+    fn a_tree_kept_across_rounds_writes_what_a_fresh_tree_writes() {
+        for seed in 0..60u64 {
+            let mut kept = build_random_module(seed);
+            kept.optimise(ALL);
+            let mut fresh = build_random_module(seed);
+            let effects = fresh.effects();
+            let mut dead_clean = false;
+            // This base's `optimise` loop (4 rounds, FOLD-gated prune/simplify),
+            // replayed with a fresh tree for every `merge` round.
+            for _ in 0..4 {
+                let mut changed = fresh.hoist_handles();
+                changed |= fresh.merge(ALL, &effects, &mut None);
+                changed |= fresh.retype_float_phis();
+                let pruned = fresh.prune();
+                changed |= pruned;
+                if changed {
+                    dead_clean = false;
+                }
+                let reached = if !dead_clean {
+                    dead_clean = true;
+                    Some(fresh.drop_dead_insts(&effects))
+                } else {
+                    None
+                };
+                let simplified = fresh.simplify_cfg(reached);
+                if simplified {
+                    dead_clean = false;
+                }
+                changed |= simplified;
+                if !changed {
+                    break;
+                }
+            }
+            if !dead_clean {
+                fresh.drop_dead_insts(&effects);
+            }
+            fresh.drop_unused_functions();
+            fresh.drop_unused_tables();
+            kept.single_latches();
+            fresh.single_latches();
+            assert_eq!(kept.write(), fresh.write(), "seed {seed}");
+        }
+    }
+
+    /// [`REUSE`] of joins: in each of two sibling blocks, `b` is `a` and `d` is `c`. The first
+    /// block walked takes its keys from nothing and finds `b` before making `c`'s; the second
+    /// takes back the first's keys. Both leave a key holding values, so each must start empty.
+    #[test]
+    fn joins_of_sibling_blocks_reuse_keys_and_start_each_one_empty() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let ks: Vec<V> = (0..7).map(|n| k.m.i32(n)).collect();
+        let reads: Vec<V> = (0..4).map(|n| k.m.call(k.b, k.reads, vec![ks[n], ks[n]])).collect();
+        let c0 = k.m.cmp(k.b, pred::IULT, reads[0], reads[1]);
+        let (p, q, j1, j2) = (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(c0, p, q));
+        let cp = k.m.cmp(p, pred::IULT, reads[1], reads[2]);
+        k.m.terminate(p, Term::CondBr(cp, j1, j2));
+        let cq = k.m.cmp(q, pred::IULT, reads[2], reads[3]);
+        k.m.terminate(q, Term::CondBr(cq, j1, j2));
+        let mut joins = Vec::new();
+        for (j, (x, y, z, w)) in [
+            (j1, (reads[0], reads[1], reads[2], reads[3])),
+            (j2, (reads[3], reads[2], reads[1], reads[0])),
+        ] {
+            let ab = [k.m.phi(j, i32t), k.m.phi(j, i32t)];
+            let cd = [k.m.phi(j, i32t), k.m.phi(j, i32t)];
+            for &phi in &ab {
+                k.m.set_phi(phi, vec![(x, p), (y, q)]);
+            }
+            for &phi in &cd {
+                k.m.set_phi(phi, vec![(z, p), (w, q)]);
+            }
+            k.m.call(j, k.writes, ab.to_vec());
+            k.m.call(j, k.writes, cd.to_vec());
+            k.m.terminate(j, Term::Ret);
+            joins.push((j, ab, cd));
+        }
+        let effects = k.m.effects();
+        let tree = k.m.dominator_tree();
+        assert_eq!(tree.children[k.b].iter().filter(|c| [j1, j2].contains(c)).count(), 2);
+        // In the order the walk takes them.
+        joins.sort_by_key(|&(j, ..)| tree.order.iter().position(|&o| o == j));
+
+        assert!(k.m.merge(REUSE, &effects, &mut Some(tree)));
+        let id = |v: V| match v {
+            V::Inst(i) => i,
+            _ => panic!("expected a phi"),
+        };
+        let left: Vec<_> = joins.iter().map(|&(j, ..)| k.m.blocks[j].phis.clone()).collect();
+        let want: Vec<_> = joins.iter().map(|&(_, [a, _], [c, _])| vec![id(a), id(c)]).collect();
+        assert_eq!(left, want, "phis left in the blocks walked first and second");
+        for &(j, [a, _], [c, _]) in &joins {
+            assert_eq!(stores(&k.m, j), [[a, a], [c, c]], "block {j}");
+        }
+        k.m.write();
+    }
+
+    /// A branch [`FOLD`] makes go one way leaves the block it went to with one way in, from a
+    /// branch on `c`; the next round's walk must know `c` there ([`FACTS`]), which a dominator
+    /// tree kept from before the branch went one way (two ways in) does not.
+    #[test]
+    fn a_branch_gone_one_way_leaves_facts_to_the_next_rounds_tree() {
+        let mut k = kit();
+        let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let y = k.m.call(k.b, k.reads, vec![k1, k1]);
+        let yes = k.m.bool(true);
+        let (a, dead, b, e, b_then, b_else) = (
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+        );
+        // `entry -> a | dead`, on a constant: `prune` drops `dead -> b`, leaving `a -> b` alone.
+        k.m.terminate(k.b, Term::CondBr(yes, a, dead));
+        k.m.terminate(dead, Term::Br(b));
+        let c = k.m.cmp(a, pred::IULT, x, y);
+        k.m.terminate(a, Term::CondBr(c, b, e));
+        k.m.call(e, k.writes, vec![x, k0]);
+        k.m.terminate(e, Term::Ret);
+        // In `b`, `c` holds: its own branch on `c` goes to `b_then`.
+        k.m.terminate(b, Term::CondBr(c, b_then, b_else));
+        k.m.call(b_then, k.writes, vec![x, k1]);
+        k.m.terminate(b_then, Term::Ret);
+        k.m.call(b_else, k.writes, vec![y, k2]);
+        k.m.terminate(b_else, Term::Ret);
+        assert_eq!(k.m.dominator_tree().preds[b].len(), 2);
+
+        k.m.optimise(FOLD | FACTS);
+        let reached = k.m.reached();
+        assert!(!reached[dead]);
+        assert!(!reached[b_else], "c holds in b once b has one way in");
+        assert!(reached[e]);
+        k.m.write();
+    }
+
     #[test]
     #[ignore = "release microbenchmark"]
     fn benchmark_bitcode_opt_and_write() {
