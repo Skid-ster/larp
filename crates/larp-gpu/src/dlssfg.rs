@@ -3371,6 +3371,44 @@ impl View {
     }
 }
 
+/// Why a submitted frame is not given to Streamline ([`for_streamline`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamlineRejected {
+    /// The render or motion-vector size is 0 or beyond our copy of the texture.
+    Size = 0,
+    /// A jitter or motion-vector scale that is not finite.
+    NotFinite = 1,
+}
+
+impl StreamlineRejected {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Size => "the render or motion-vector size is 0 or beyond the depth or motion-vector copy",
+            Self::NotFinite => "a jitter or motion-vector scale is not finite",
+        }
+    }
+}
+
+/// The size and finiteness checks of [`for_streamline`], in their original
+/// order and before its projection check (which stays in the `NO_CAMERA`
+/// path below).
+fn streamline_rejection(
+    render: [u32; 2],
+    vectors_size: [u32; 2],
+    made_for: [(u64, u32, i32); 2],
+    mut scales: impl Iterator<Item = f32>,
+) -> Result<(), StreamlineRejected> {
+    for (size, (width, height, _)) in [render, vectors_size].into_iter().zip(made_for) {
+        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
+            return Err(StreamlineRejected::Size);
+        }
+    }
+    if !scales.all(f32::is_finite) {
+        return Err(StreamlineRejected::NotFinite);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn streamline_rejections_are_named_in_check_order() {
@@ -3401,6 +3439,34 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
         *held(&SL_EARLIER) = None;
         return None;
     };
+    if let Err(why) = streamline_rejection(
+        inputs.render,
+        inputs.vectors_size,
+        inputs.copies.made_for,
+        inputs.jitter.iter().chain(&inputs.vectors_scale).copied(),
+    ) {
+        // A frame not given to Streamline leaves frame generation off, and nothing
+        // else in play.log says why (#3280).
+        // Each reason is counted; log the first and every 1000th occurrence.
+        static REJECTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let count = REJECTED[why as usize].fetch_add(1, Relaxed) + 1;
+        if count % 1000 == 1 {
+            tracing::warn!(
+                count,
+                render = ?inputs.render,
+                motion_vectors = ?inputs.vectors_size,
+                copies = ?inputs.copies.made_for.map(|(w, h, _)| [w, u64::from(h)]),
+                jitter = ?inputs.jitter,
+                vectors_scale = ?inputs.vectors_scale,
+                planes = ?inputs.planes,
+                fov = inputs.fov,
+                "Streamline: a frame not given to frame generation: {}",
+                why.name()
+            );
+        }
+        *held(&SL_EARLIER) = None;
+        return None;
+    }
     let recorded = if streamline_without_camera() {
         None
     } else {
