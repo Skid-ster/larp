@@ -449,6 +449,7 @@ fn readable(at: usize, len: usize) -> bool {
             || info.State != MEM_COMMIT
             || info.Protect & PAGE_NOACCESS != 0
             || info.Protect & PAGE_GUARD != 0
+            || info.Protect & 0xff == 0
         {
             return false;
         }
@@ -702,6 +703,47 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
+    // An access violation nobody handled: the faulting instruction (which
+    // register it read through, without the reporter's disassembler) and
+    // the memory the registers point at. A field of ours that was written
+    // over (#3345: a vector's pointer and length) is told from a wild
+    // pointer by the words beside it, which also show how wide the write
+    // was. After the frames: a fault here loses none of them.
+    if to_file && code == EXCEPTION_ACCESS_VIOLATION {
+        if readable(at, 1) {
+            // SAFETY: the instruction's page is readable, checked above.
+            line(format!("  code {}", unsafe { instruction_bytes(at) }));
+        }
+        let registers = [
+            ("rax", context.Rax),
+            ("rbx", context.Rbx),
+            ("rcx", context.Rcx),
+            ("rdx", context.Rdx),
+            ("rsi", context.Rsi),
+            ("rdi", context.Rdi),
+            ("r8", context.R8),
+            ("r9", context.R9),
+            ("r10", context.R10),
+            ("r11", context.R11),
+            ("r12", context.R12),
+            ("r13", context.R13),
+            ("r14", context.R14),
+            ("r15", context.R15),
+        ];
+        let mut shown: Vec<usize> = Vec::new();
+        for (name, value) in registers {
+            let value = value as usize;
+            // (Registers that hold the same pointer, or one a few fields
+            // on, are shown once.)
+            if shown.iter().any(|s| value.abs_diff(*s) < WORDS_BEFORE * 8) {
+                continue;
+            }
+            if let Some(words) = words_near(value) {
+                shown.push(value);
+                line(format!("  {name} -> {words}"));
+            }
+        }
+    }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists
     // at +0x188 to +0x1C8): the words
@@ -728,6 +770,29 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push_str(&said);
         append_to_log(&text);
     }
+}
+
+/// Words listed below and in all around a register's value ([`words_near`]).
+const WORDS_BEFORE: usize = 4;
+const WORDS_NEAR: usize = 16;
+
+/// The [`WORDS_NEAR`] 8-byte words around `address`, from [`WORDS_BEFORE`]
+/// words below it (the address taken down to a word), as hex after the
+/// address of the first: for a register of a crash report. None for a value
+/// that is no pointer to data (a small number, memory that is not there or
+/// not readable, an image's pages: code and constants say nothing here).
+fn words_near(address: usize) -> Option<String> {
+    let start = (address & !7).checked_sub(WORDS_BEFORE * 8)?;
+    if start < 0x1_0000 || !readable(start, WORDS_NEAR * 8) || module_of(address).is_some() {
+        return None;
+    }
+    let mut words = Vec::with_capacity(WORDS_NEAR);
+    for i in 0..WORDS_NEAR {
+        // SAFETY: the words are readable memory, checked above.
+        let word = unsafe { ((start + i * 8) as *const u64).read_volatile() };
+        words.push(format!("{word:x}"));
+    }
+    Some(format!("{start:#x}: {}", words.join(" ")))
 }
 
 /// Return addresses of the faulting thread's frames, from the faulting
