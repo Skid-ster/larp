@@ -3057,6 +3057,74 @@ mod tests {
         );
     }
 
+    /// The FOLD pass must not collapse equal phis into one value when their heap handles
+    /// use different index kinds. The first collapse also has to carry its kind to the
+    /// replacement instruction so the second phi can see the conflict.
+    fn folded_handle_indices(flags: [bool; 2]) -> (V, V, V) {
+        let mut k = kit();
+        let heap = heap_fns(&mut k.m);
+        let (one, two) = (k.m.i32(1), k.m.i32(2));
+        let x = k.m.call(k.b, k.reads, vec![one, one]);
+        let y = k.m.call(k.b, k.reads, vec![two, two]);
+        let cond = k.m.cmp(k.b, pred::IULT, x, y);
+        let (then, other, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(cond, then, other));
+        k.m.terminate(then, Term::Br(join));
+        k.m.terminate(other, Term::Br(join));
+
+        let i32t = k.m.int(32);
+        let first = k.m.phi(join, i32t);
+        k.m.set_phi(first, vec![(x, then), (x, other)]);
+        let second = k.m.phi(join, i32t);
+        k.m.set_phi(second, vec![(x, then), (x, other)]);
+
+        let flag = |non_uniform| if non_uniform { heap.yes } else { heap.no };
+        let first_handle = k.m.call(
+            join,
+            heap.heap,
+            vec![heap.op_heap, first, heap.no, flag(flags[0])],
+        );
+        let second_handle = k.m.call(
+            join,
+            heap.heap,
+            vec![heap.op_heap, second, heap.no, flag(flags[1])],
+        );
+        k.m.call(join, k.writes, vec![first_handle, one]);
+        k.m.call(join, k.writes, vec![second_handle, two]);
+        k.m.terminate(join, Term::Ret);
+        k.m.optimise(FOLD);
+
+        let index = |m: &Module, handle: V| {
+            let V::Inst(i) = handle else { panic!() };
+            let Op::Call(_, args) = &m.insts[i as usize].op else {
+                panic!()
+            };
+            args[1]
+        };
+        (index(&k.m, first_handle), index(&k.m, second_handle), x)
+    }
+
+    #[test]
+    fn fold_keeps_equal_heap_index_phis_apart_by_kind() {
+        for flags in [[false, true], [true, false]] {
+            let (a, b, x) = folded_handle_indices(flags);
+            assert_ne!(a, b, "flags {flags:?}");
+            assert_ne!(
+                a == x,
+                b == x,
+                "exactly one mixed-kind phi should fold: {flags:?}"
+            );
+        }
+        for flags in [[false, false], [true, true]] {
+            let (a, b, x) = folded_handle_indices(flags);
+            assert_eq!(a, b, "flags {flags:?}");
+            assert_eq!(
+                a, x,
+                "same-kind phis should fold to their common input: {flags:?}"
+            );
+        }
+    }
+
     struct Kit {
         m: Module,
         b: usize,
