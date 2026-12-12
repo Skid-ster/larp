@@ -2495,6 +2495,20 @@ macro_rules! once {
     }};
 }
 
+/// Whether a list can be built from the list before it ([`State::stand`]):
+/// the layout, read now, names the same entries in the same order (each
+/// its index and class, [`same_shape`]), and the list before holds a record
+/// for each. The last is the list's own invariant, and a list that breaks
+/// it is built whole: a build from it would read and write records it does
+/// not have. In the mirror the records are by slot of the table
+/// ([`Built`]'s `slot_records`/`slot_gen`), so `records` is how many of the
+/// entries before have their slot within them.
+fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
+    entries.len() == before.len()
+        && records == entries.len()
+        && entries.iter().zip(before).all(|(e, old)| same_shape(*e, *old))
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -5804,10 +5818,27 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
+            // The records of the list before, by slot of the table: how many
+            // of its entries have their slot within them ([`names_the_same`]).
+            let record_slots = built.slot_records.len().min(built.slot_gen.len());
+            let records = built
+                .before
+                .iter()
+                .filter(|old| ((*old & tablefill::INDEX) as usize) < record_slots)
+                .count();
+            if from_before && built.entries.len() == built.before.len() && records != built.entries.len() {
+                // (Issue 3844: such a build wrote a record past the end.)
+                once!(
+                    entries = built.entries.len(),
+                    records = record_slots,
+                    words = built.words.len(),
+                    count,
+                    "descriptor tables: the list before holds no record for some entry; built whole (said once)"
+                );
+            }
             let from_before = from_before
                 && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| same_shape(*e, *old));
+                && names_the_same(&built.entries, &built.before, records);
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
