@@ -78,11 +78,31 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{Said, asked_in, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
         said(Some(OsStr::new(value)))
+    }
+
+    /// A three-state switch: the words, unset for the caller's default, and
+    /// an unknown value left to that default too.
+    #[test]
+    fn asked_reads_three_states() {
+        let asked = |v: Option<&str>| asked_in("LARP_TEST", v.map(OsStr::new));
+        assert_eq!(asked(None), None);
+        assert_eq!(asked(Some(" ON ")), Some(true));
+        assert_eq!(asked(Some("yes")), Some(true));
+        assert_eq!(asked(Some("0 ")), Some(false));
+        assert_eq!(asked(Some("")), None);
+        assert_eq!(asked(Some("  ")), None);
+        assert_eq!(asked(Some("maybe")), None);
+        for on in super::ON_WORDS {
+            assert_eq!(asked(Some(on)), Some(true), "{on:?}");
+        }
+        for off in super::OFF_WORDS {
+            assert_eq!(asked(Some(off)), Some(false), "{off:?}");
+        }
     }
 
     #[test]
@@ -112,7 +132,10 @@ mod tests {
 
     #[test]
     fn other_values_are_unknown() {
-        for value in ["2", "00", "offline", "disabled", "\"0\""] {
+        // Near the words, but none of them: a word added to a list fails here.
+        let near = ["y", "n", "t", "f", "enable", "enabled"];
+        let others = ["2", "00", "offline", "disabled", "\"0\""];
+        for value in others.into_iter().chain(near) {
             assert_eq!(
                 said_str(value),
                 Said::Unknown(OsStr::new(value)),
