@@ -79,7 +79,9 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
-    replacements();
+    let built = replacements();
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    std::fs::write(out.join("shader-replacements.txt"), built.join("\n")).expect("write replacement filenames");
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -188,7 +190,7 @@ fn parallel_jobs() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
 
-fn replacements() {
+fn replacements() -> Vec<String> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
@@ -225,6 +227,7 @@ fn replacements() {
     let mut include = None;
     shader_inputs(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
+    let mut built = Vec::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -260,6 +263,7 @@ fn replacements() {
             }
             continue;
         }
+        built.push(format!("{name}.dxil"));
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
@@ -311,4 +315,5 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    built
 }
