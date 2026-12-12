@@ -8081,6 +8081,28 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 mod tests {
     use super::*;
 
+    /// The range guard's `first + count` is added in u32: a near-max `first`
+    /// plus a small `count` wraps to a small range, so the guard passes and
+    /// the GPU is handed a tiny vertex span for a draw whose vertices are at
+    /// the end of the buffer. The helper must add in u64 and refuse.
+    #[test]
+    fn rectangles_vertices_fit_refuses_wrapping_range() {
+        // Pre-fix, `first + count` wraps to 0x10, `0x10 * 4 = 64 <= 4096`,
+        // so the u32 sum passed the guard.
+        let (first, count, stride, size) = (0xFFFF_FFF0u32, 0x20u32, 4u64, 4096u64);
+        assert_eq!(
+            u64::from(first.wrapping_add(count)) * stride,
+            64,
+            "the pre-fix wrapped product must fit the buffer"
+        );
+        assert!(
+            !vertices_fit(first, count, stride, size),
+            "a range that wraps in u32 must be refused, not drawn"
+        );
+        // A well-formed draw keeps passing: no behavior change in range.
+        assert!(vertices_fit(100, 300, 16, 6400));
+    }
+
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {
         let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
