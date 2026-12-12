@@ -532,6 +532,24 @@ fn file_names(paths: &[PathBuf]) -> Vec<String> {
     paths.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect()
 }
 
+#[cfg(test)]
+#[test]
+fn an_older_package_reports_only_the_missing_built_shaders() {
+    let first = "0000000000000001.pixel.dxil";
+    let second = "1aa247ed3653b616.compute.dxil";
+    let built = format!("{first}\n{second}");
+    let mut paths = vec![
+        PathBuf::from("bin/1aa247ed3653b616.compute.views"),
+        PathBuf::from("bin/1aa247ed3653b616.pixel.dxil"),
+    ];
+    assert!(missing_built_replacements("", &paths).is_empty());
+    assert_eq!(missing_built_replacements(&built, &paths), [first, second]);
+    paths.push(PathBuf::from("bin").join(first));
+    assert_eq!(missing_built_replacements(&built, &paths), [second]);
+    paths.push(PathBuf::from("bin").join(second));
+    assert!(missing_built_replacements(&built, &paths).is_empty());
+}
+
 /// Whether `name` is an HLSL source, by its extension in any case.
 fn is_hlsl(name: &str) -> bool {
     Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
@@ -1228,6 +1246,21 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn launcher_paths_to_the_packaged_folder_are_checked() {
+        let root = std::env::temp_dir().join(format!("larp-shader-launcher-{}", std::process::id()));
+        let bin = root.join("bin");
+        let package = bin.join("shader-replace");
+        let custom = root.join("shader-replace");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        let exe = bin.join("larp.exe");
+        assert!(super::is_packaged_folder(&package, &exe));
+        assert!(super::is_packaged_folder(&bin.join("..").join("bin").join("shader-replace"), &exe));
+        assert!(!super::is_packaged_folder(&custom, &exe));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
