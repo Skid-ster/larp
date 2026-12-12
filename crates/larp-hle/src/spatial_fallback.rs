@@ -773,6 +773,109 @@ mod tests {
     }
 
     #[test]
+    fn a_successful_spatial_init_is_logged_with_its_flags() {
+        use std::sync::{Arc, Mutex};
+
+        use tracing::field::{Field, Visit};
+        use tracing::span::Id;
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        #[derive(Clone)]
+        struct Capture {
+            events: Arc<Mutex<Vec<(Level, String, String)>>>,
+            next_span: Arc<std::sync::atomic::AtomicU64>,
+        }
+
+        impl Subscriber for Capture {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> Id {
+                Id::from_u64(self.next_span.fetch_add(1, Ordering::Relaxed))
+            }
+
+            fn record(&self, _span: &Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                struct Fields {
+                    message: String,
+                    fields: String,
+                }
+
+                impl Visit for Fields {
+                    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                        if field.name() == "message" {
+                            self.message = format!("{value:?}");
+                        } else {
+                            self.fields.push_str(&format!("{}={value:?} ", field.name()));
+                        }
+                    }
+                }
+
+                let mut captured = Fields { message: String::new(), fields: String::new() };
+                event.record(&mut captured);
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), captured.message, captured.fields));
+            }
+
+            fn enter(&self, _span: &Id) {}
+
+            fn exit(&self, _span: &Id) {}
+        }
+
+        unsafe extern "system" fn fake_init(
+            _this: *mut c_void,
+            _device: *mut c_void,
+            _headphones: u32,
+            _device_changed: u32,
+            _config: *const c_void,
+        ) -> u32 {
+            1
+        }
+
+        let force_stereo: u8 = 0;
+        let prev_original = ORIGINAL.swap(fake_init as *const () as usize, Ordering::AcqRel);
+        let prev_force = FORCE_STEREO_ADDR.swap(&force_stereo as *const u8 as usize, Ordering::AcqRel);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let capture = Capture {
+            events: captured.clone(),
+            next_span: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        };
+        let ret = tracing::subscriber::with_default(capture, || {
+            // SAFETY: ORIGINAL/FORCE_STEREO_ADDR point at the fakes above.
+            unsafe {
+                hook_spatial_init(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    1,
+                    0,
+                    std::ptr::null(),
+                )
+            }
+        });
+        ORIGINAL.store(prev_original, Ordering::Release);
+        FORCE_STEREO_ADDR.store(prev_force, Ordering::Release);
+
+        assert_eq!(ret, 1);
+        let events = captured.lock().unwrap();
+        assert!(
+            events.iter().any(|(level, message, fields)| {
+                *level == Level::INFO
+                    && message.contains("the title set up its spatial output on the default endpoint (no fallback)")
+                    && fields.contains("headphones=1")
+                    && fields.contains("device_changed=0")
+                    && fields.contains("force_stereo=Some(0)")
+            }),
+            "{events:?}"
+        );
+    }
+
+    #[test]
     fn spatial_step_summary_never_reports_fake_zero_hresult_for_post_format_stage() {
         assert_eq!(
             SpatialStep::ActivateFailed(0x8889_0008).summary(),
