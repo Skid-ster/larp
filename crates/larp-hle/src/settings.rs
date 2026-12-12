@@ -23,6 +23,7 @@ mod file;
 mod look;
 mod menu;
 pub mod pause;
+pub mod recommend;
 mod share;
 
 use std::path::{Path, PathBuf};
