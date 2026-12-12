@@ -3554,6 +3554,19 @@ mod tests {
     }
 
     #[test]
+    fn mouse_button_on_a_move_key_skips_its_default_pad_button() {
+        use larp_core::pad::PadControl as C;
+        let cfg = build_bindings(&parse_ini_text("move_up = W, Mouse4\n"));
+        assert_eq!(cfg.move_up, vec![b'W', 0x05]);
+        assert_eq!(eval_buttons(&cfg, &[], MB_X1, false, false, false) & LEFT_SHOULDER, 0);
+        assert_eq!(eval_buttons(&cfg, &[], MB_X1, true, false, false) & LEFT_SHOULDER, 0);
+        assert!(any_bound_vk_held(&[], MB_X1, &cfg.move_up));
+        let bound = bound_keys_of(&cfg);
+        assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
+        assert!(keys_of(&bound, C::LeftStickUp).contains(&0x05));
+    }
+
+    #[test]
     fn reset_controls_text_preserves_keyboard_driving_on_and_off() {
         for (enabled, expected) in [(false, "0"), (true, "1")] {
             let parsed = parse_ini_text(&default_controls_ini_text(enabled));
