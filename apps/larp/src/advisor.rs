@@ -206,6 +206,36 @@ mod tests {
         assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
     }
 
+    use super::nv_heap_command;
+
+    #[test]
+    fn heap_command_is_the_bare_path_when_no_quoting_is_needed() {
+        assert_eq!(
+            nv_heap_command(r"D:\Games\Larp\bin\larp.exe"),
+            r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_command_single_quotes_a_path_with_a_space() {
+        assert_eq!(
+            nv_heap_command(r"C:\Games\My Larp\Larp\bin\larp.exe"),
+            r"& 'C:\Games\My Larp\Larp\bin\larp.exe' nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_command_keeps_dollar_literal_and_doubles_single_quotes() {
+        assert_eq!(
+            nv_heap_command(r"D:\$old\O'Neil\larp.exe"),
+            r"& 'D:\$old\O''Neil\larp.exe' nv-profile --mb 2048"
+        );
+        assert_eq!(
+            nv_heap_command("D:\\a`b\\O\u{2019}s\\larp.exe"),
+            "& 'D:\\a`b\\O\u{2019}\u{2019}s\\larp.exe' nv-profile --mb 2048"
+        );
+    }
+
     #[test]
     fn heap_fix_for_prefers_pre_alias_path() {
         let own = std::path::Path::new(r"D:\Games\Larp\bin\larp.exe");
