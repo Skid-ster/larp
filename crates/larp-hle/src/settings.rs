@@ -420,9 +420,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
-        // The screen-effect and weather backends land in their own batches;
+        Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
+        // The screen-effect backends land in their own batch;
         // the rows, their variables and defaults are plumbed here already.
-        Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::WeatherFix => {}
+        Target::Vignette | Target::FilmGrain | Target::LensFlares => {}
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -478,12 +479,12 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::WeatherFix => crate::weather::status(),
         Target::Language
         | Target::FirstPerson
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
-        | Target::WeatherFix
         | Target::HdrOutput
         | Target::HdrPaperWhite
         | Target::HdrPeakNits
