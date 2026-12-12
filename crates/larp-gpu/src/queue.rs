@@ -1901,6 +1901,78 @@ mod tests {
         release_com(progress);
     }
 
+    #[test]
+    fn queued_wait_and_signal_retain_fence_until_drained_or_queue_released() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let make_queue = || -> This {
+            let desc = QueueDesc {
+                kind: 0,
+                priority: 0,
+                flags: 0,
+                nodes: 0,
+            };
+            let mut q: This = std::ptr::null();
+            assert_eq!(
+                create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
+                S_OK
+            );
+            q
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let refs = |obj: This| -> u32 {
+            object::add_ref(obj);
+            release_com(obj)
+        };
+
+        let (q, gate, signalled) = (make_queue(), make_fence(0), make_fence(0));
+        assert_eq!(refs(gate), 1);
+        assert_eq!(wait(q, gate, 1), S_OK);
+        assert_eq!(refs(gate), 2, "held wait must retain its fence");
+        assert_eq!(signal(q, signalled, 3), S_OK);
+        assert_eq!(refs(signalled), 2, "held signal must retain its fence");
+
+        // Title releases its own reference while the wait is still queued:
+        // the fence stays alive until the wait is drained.
+        assert_eq!(release_com(gate), 1);
+        assert_eq!(crate::fence::value(gate), 0);
+
+        crate::fence::set(gate, 1);
+        {
+            let _guard = releasing(Releaser::Fence);
+            drain_held_with(false, |_, _| {});
+        }
+        assert_eq!(crate::fence::value(signalled), 3);
+        assert_eq!(refs(signalled), 1, "drained signal must drop its fence reference");
+        assert!(lock(&queue(q).held).is_empty());
+        assert_eq!(release_com(signalled), 0);
+        assert_eq!(release_com(q), 0);
+
+        // Releasing a queue that still holds a pending wait drops its fence reference.
+        let (q, gate) = (make_queue(), make_fence(0));
+        assert_eq!(wait(q, gate, 1), S_OK);
+        assert_eq!(refs(gate), 2);
+        assert_eq!(release_com(q), 0);
+        assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
+        assert_eq!(release_com(gate), 0);
+    }
+
     /// Suspend returns only once what was sent to the card has landed: with
     /// a flight being landed, it waits for the landing to end.
     #[test]
