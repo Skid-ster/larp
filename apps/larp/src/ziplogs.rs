@@ -902,7 +902,10 @@ mod encoding_tests {
 
 #[cfg(test)]
 mod place_tests {
-    use super::{controls_file, data_dirs};
+    use super::{
+        PIPELINE_NOTES, add_pipeline_notes, collect_logs, controls_file, data_dirs, pipeline_dirs,
+        select_logs,
+    };
     use std::path::{Path, PathBuf};
 
     fn scratch(name: &str) -> PathBuf {
@@ -974,6 +977,69 @@ mod place_tests {
         // The launchers point the variable beside larp: one folder, once.
         assert_eq!(data_dirs(Some(root.join("data")), false, root), vec![("data", root.join("data"))]);
         assert_eq!(data_dirs(None, false, root), vec![("data", root.join("data"))]);
+    }
+
+    /// Diagnostics' text files in a logs folder go in beside the logs;
+    /// an earlier zip and other files there do not. Adapted to the mirror's
+    /// `collect_logs`/`select_logs` selection.
+    #[test]
+    fn text_files_in_the_logs_folder_are_taken_with_the_logs() {
+        let root = scratch("logs");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        for name in ["play.log", "stacks.TXT", "larp-logs-1.zip", "frame.png"] {
+            std::fs::write(logs.join(name), name).unwrap();
+        }
+        let kept = select_logs(collect_logs(&root, &root.join("bin")), 32, u64::MAX);
+        let mut names: Vec<_> = kept.into_iter().map(|log| log.zip_name).collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        names.sort();
+        assert_eq!(names, ["logs/play.log", "logs/stacks.TXT"]);
+    }
+
+    /// The folder in use comes first, and one named twice is looked in once.
+    #[test]
+    fn the_pipelines_folder_in_use_is_looked_in_first() {
+        let root = Path::new("root");
+        assert_eq!(
+            pipeline_dirs(Some(" elsewhere "), Some(Path::new("cache")), root),
+            [PathBuf::from("elsewhere"), Path::new("cache").join("pipelines"), root.join("cache").join("pipelines")]
+        );
+        assert_eq!(
+            pipeline_dirs(Some(""), Some(&root.join("cache")), root),
+            [root.join("cache").join("pipelines")]
+        );
+        assert_eq!(pipeline_dirs(None, None, root), [root.join("cache").join("pipelines")]);
+    }
+
+    /// `static-samplers.txt` and the pipelines lists are taken from the
+    /// first folder that has each, redacted like every text; the compiled
+    /// pipelines beside them are not.
+    #[test]
+    fn the_notes_beside_the_pipelines_are_taken_and_nothing_else_there() {
+        let root = scratch("notes");
+        let (first, second) = (root.join("first"), root.join("second"));
+        for dir in [&first, &second] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(second.join("static-samplers.txt"), "second").unwrap();
+        // The mirror redactor replaces the whole profile root, so the note
+        // carries the runner's own USERPROFILE and is taken as `<user>\x`.
+        let userprofile = std::env::var("USERPROFILE").expect("USERPROFILE, which the redaction reads");
+        std::fs::write(first.join("quad-pipelines.txt"), format!(r"{userprofile}\x")).unwrap();
+        std::fs::write(second.join("quad-pipelines.txt"), "not this one").unwrap();
+        std::fs::write(first.join("created-pipelines.bin"), [0u8; 8]).unwrap();
+        let mut entries = Vec::new();
+        add_pipeline_notes(&mut entries, &[first, second, root.join("missing")]);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            entries,
+            [
+                ("cache/pipelines/static-samplers.txt".to_owned(), b"second".to_vec()),
+                ("cache/pipelines/quad-pipelines.txt".to_owned(), br"<user>\x".to_vec()),
+            ]
+        );
+        assert!(PIPELINE_NOTES.contains(&"static-samplers.txt"));
     }
 }
 
