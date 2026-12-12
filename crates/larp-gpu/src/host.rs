@@ -3666,6 +3666,56 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
 
+#[cfg(test)]
+#[test]
+fn scratch_chunks_grow_without_undersizing_a_request() {
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST), SCRATCH_FIRST);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST + 256), SCRATCH_MIDDLE);
+    assert_eq!(
+        scratch_chunk_size(Some(SCRATCH_FIRST), SCRATCH_MIDDLE),
+        SCRATCH_MIDDLE,
+    );
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_MIDDLE), 256), SCRATCH_CHUNK);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_MIDDLE + 256), SCRATCH_CHUNK);
+    assert_eq!(
+        scratch_chunk_size(Some(SCRATCH_FIRST), SCRATCH_MIDDLE + 1),
+        SCRATCH_CHUNK,
+    );
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_CHUNK), 256), SCRATCH_CHUNK);
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_middle_tier_tradeoff_is_visible_for_escalating_lists() {
+    // One 256 KiB request, then two 1 MiB requests. The second 1 MiB
+    // request forces a 4 MiB chunk after the intermediate chunk fills.
+    let first = scratch_chunk_size(None, SCRATCH_FIRST);
+    let middle = scratch_chunk_size(Some(first), SCRATCH_MIDDLE);
+    let last = scratch_chunk_size(Some(middle), SCRATCH_MIDDLE);
+    assert_eq!(
+        [first, middle, last],
+        [SCRATCH_FIRST, SCRATCH_MIDDLE, SCRATCH_CHUNK],
+    );
+
+    // If the list stops after this growth, the 1 MiB tier retains 3 MiB
+    // less than the previous 4 MiB allocation.
+    let one_growth_with_middle = first + middle;
+    let one_growth_without_middle = SCRATCH_FIRST + SCRATCH_CHUNK;
+    assert_eq!(one_growth_with_middle, 5 * (1 << 18));
+    assert_eq!(
+        one_growth_without_middle - one_growth_with_middle,
+        3 * (1 << 20),
+    );
+
+    let with_middle = first + middle + last;
+    // Before the intermediate tier, both 1 MiB requests shared one 4 MiB
+    // chunk. This documents the 1 MiB worst-case increase for this pattern.
+    let without_middle = SCRATCH_FIRST + SCRATCH_CHUNK;
+    assert_eq!(with_middle, 5 * (1 << 20) + (1 << 18));
+    assert_eq!(without_middle, 4 * (1 << 20) + (1 << 18));
+    assert_eq!(with_middle - without_middle, SCRATCH_MIDDLE);
+}
+
 #[inline]
 fn scratch_span<const ALIGN: u64>(used: u64, len: u64) -> std::ops::Range<u64> {
     let start = used.next_multiple_of(ALIGN);
