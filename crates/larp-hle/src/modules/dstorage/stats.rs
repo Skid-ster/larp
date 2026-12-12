@@ -37,6 +37,48 @@ pub(super) enum Served {
     Failed,
 }
 
+#[cfg(test)]
+mod samples_tests {
+    use super::samples::{MAX_WAIT_SAMPLES, Samples};
+
+    #[test]
+    fn wait_samples_use_a_bounded_reservoir_and_report_total_count() {
+        const OBSERVATIONS: u64 = 1_000_000;
+        let mut samples = Samples::new(0x1234_5678_9abc_def0);
+        for value in 0..OBSERVATIONS {
+            samples.push(u128::from(value));
+        }
+
+        assert_eq!(samples.values.len(), MAX_WAIT_SAMPLES);
+        assert!(samples.values.capacity() <= MAX_WAIT_SAMPLES);
+        assert_eq!(samples.seen, OBSERVATIONS);
+
+        let mut unbounded = Vec::new();
+        for value in 0..OBSERVATIONS {
+            unbounded.push(value as u32);
+        }
+        assert!(unbounded.capacity() >= OBSERVATIONS as usize);
+        assert!(unbounded.capacity() >= samples.values.capacity() * 16);
+
+        let (values, seen, worst) = samples.take();
+        assert_eq!(values.len(), MAX_WAIT_SAMPLES);
+        assert_eq!(seen, OBSERVATIONS);
+        assert_eq!(worst, (OBSERVATIONS - 1) as u32);
+
+        // The producer gets an independent reusable buffer while the
+        // report sorts its snapshot outside the mutex.
+        samples.push(OBSERVATIONS.into());
+        samples.recycle(values);
+        let (next, next_seen, next_worst) = samples.take();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next_seen, 1);
+        assert_eq!(next_worst, OBSERVATIONS as u32);
+        assert!(samples.values.capacity() >= MAX_WAIT_SAMPLES);
+        samples.recycle(next);
+        assert!(samples.spare.capacity() <= MAX_WAIT_SAMPLES);
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 pub(super) use on::*;
 
