@@ -160,3 +160,21 @@ pub(crate) fn srv(
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn by_element_view_ending_past_the_limit_is_null() {
+        // The measured boundary (module notes): a raw view ending at
+        // 0xFFFFFFC0 is taken, ending past it is not.
+        assert_eq!(LIMIT, 0xFFFF_FFC0);
+        assert!(!past_limit(0, 0x3FFF_FFF0, 4), "ends exactly at the limit: taken");
+        assert!(past_limit(0, 0x3FFF_FFF1, 4), "ends past the limit: made null");
+        assert!(!past_limit(0, 16, 4));
+        assert!(past_limit(0x1000, 0x3FFF_EFF1, 4));
+        assert!(!past_limit(0, u32::MAX, 0), "no elements by element: no limit applies");
+        assert!(past_limit(u64::MAX, u32::MAX, 4), "saturates instead of wrapping");
+    }
+}
