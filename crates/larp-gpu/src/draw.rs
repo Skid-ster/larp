@@ -2378,7 +2378,7 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
 }
 #[cfg(test)]
 mod names_the_same_tests {
-    use super::{OWED, names_the_same};
+    use super::{OWED, names_the_same, sized_for};
     use crate::tablefill::{CBV, CLASS_SHIFT, SRV, UAV};
 
     fn entry(k: u32, class: u32) -> u32 {
@@ -2411,6 +2411,19 @@ mod names_the_same_tests {
         assert!(!names_the_same(&now, &now, 6));
         assert!(!names_the_same(&now, &now, 8));
         assert!(names_the_same(&now, &now, 7));
+    }
+
+    /// The words and the places are read and written by an entry's index
+    /// in the same build: a list before whose sizes are not a whole build's
+    /// for the table does not carry either.
+    #[test]
+    fn words_or_places_of_another_size_do_not_carry() {
+        assert!(sized_for(7, 7, 7));
+        assert!(sized_for(0, 1, 1));
+        assert!(!sized_for(7, 6, 6));
+        assert!(!sized_for(7, 8, 8));
+        assert!(!sized_for(7, 7, 6));
+        assert!(!sized_for(0, 0, 0));
     }
 }
 
