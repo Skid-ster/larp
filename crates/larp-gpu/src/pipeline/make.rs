@@ -2589,7 +2589,8 @@ fn say_drained() {
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
 /// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS` is an on word; `0` (an off
+/// word) skips it on any card.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// Parses `LARP_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
@@ -2635,13 +2636,20 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
-        return false;
-    }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_AMD_GLASS_PREPASS"));
+    let skip = glass_skipped(asked, || {
+        static IS_AMD: OnceLock<bool> = OnceLock::new();
+        *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()))
+    });
+    skip && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+}
+
+/// Whether the glass prepass is left out, by `LARP_AMD_GLASS_PREPASS`
+/// (`asked`: an on word keeps it, an off word leaves it out), else where AMD's
+/// Windows compiler runs (`windows_amd`).
+fn glass_skipped(asked: Option<bool>, windows_amd: impl FnOnce() -> bool) -> bool {
+    asked.map_or_else(windows_amd, |keep| !keep)
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {

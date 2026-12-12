@@ -3,8 +3,10 @@
 //!
 //! The switch words: `1`, `on`, `true` and `yes` turn a switch on; `0`,
 //! `off`, `false`, `no` and an empty value turn it off. Any other value turns
-//! the switch on, with a warning. A word variable ([`word`]) takes one of the
-//! words its reader lists. Both ignore case, and surrounding whitespace,
+//! the switch on, with a warning. A switch whose unset value is its reader's
+//! default ([`asked`]) keeps that default for an empty or any other value
+//! (the latter with a warning). A word variable ([`word`]) takes one of the
+//! words its reader lists. All ignore case, and surrounding whitespace,
 //! which cmd keeps: `set LARP_X=0 && ...` stores `"0 "`.
 
 use std::ffi::OsStr;
@@ -26,6 +28,32 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
         Said::Unknown(value) => {
             tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
             true
+        }
+    }
+}
+
+/// Read a switch whose unset value has a default of the caller's (a
+/// three-state switch): `Some(true)` for an on word, `Some(false)` for an
+/// off word, `None` when unset or empty (a value blanked to clear it), and
+/// `None` with a warning for any other value.
+pub fn asked(name: &str) -> Option<bool> {
+    asked_in(name, std::env::var_os(name).as_deref())
+}
+
+/// [`asked`] of a value already read; `name` is only for the warning.
+pub fn asked_in(name: &str, value: Option<&OsStr>) -> Option<bool> {
+    if value.is_some_and(|v| v.to_string_lossy().trim().is_empty()) {
+        return None;
+    }
+    match said(value) {
+        Said::Unset => None,
+        Said::Off => Some(false),
+        Said::On => Some(true),
+        Said::Unknown(value) => {
+            tracing::warn!(
+                "{name}: {value:?} is not a switch word, its default is kept; use 1 or 0"
+            );
+            None
         }
     }
 }
@@ -69,12 +97,22 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
     let Some(value) = value else {
         return Said::Unset;
     };
-    match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Said::On,
-        "" | "0" | "off" | "false" | "no" => Said::Off,
-        _ => Said::Unknown(value),
+    let word = value.to_string_lossy().trim().to_ascii_lowercase();
+    if ON_WORDS.contains(&word.as_str()) {
+        Said::On
+    } else if word.is_empty() || OFF_WORDS.contains(&word.as_str()) {
+        Said::Off
+    } else {
+        Said::Unknown(value)
     }
 }
+
+/// The words that turn a switch on, and off (besides an empty value), in
+/// lower case. The module docs above and the rows in
+/// `docs/environment-variables.md` spell the words out too.
+const ON_WORDS: [&str; 4] = ["1", "on", "true", "yes"];
+/// See [`ON_WORDS`].
+const OFF_WORDS: [&str; 4] = ["0", "off", "false", "no"];
 
 #[cfg(test)]
 mod tests {
