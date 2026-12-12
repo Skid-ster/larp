@@ -3566,6 +3566,14 @@ mod tests {
     }
 
     #[test]
+    fn a_key_named_twice_counts_once_in_key_for_bindings() {
+        let cfg = build_bindings(&parse_ini_text("focus = G, G\nmove_up = W, W\nright_stick_up = I, I\n"));
+        assert_eq!(cfg.focus_vks, vec![b'G']);
+        assert_eq!(cfg.move_up, vec![b'W']);
+        assert_eq!(cfg.right_stick_up, vec![b'I']);
+    }
+
+    #[test]
     fn reset_controls_text_preserves_keyboard_driving_on_and_off() {
         for (enabled, expected) in [(false, "0"), (true, "1")] {
             let parsed = parse_ini_text(&default_controls_ini_text(enabled));
