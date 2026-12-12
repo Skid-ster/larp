@@ -638,6 +638,12 @@ impl Answers {
 thread_local! {
     static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
     static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
+    /// The last run of resident, writable pages [`resident_writable_end`]
+    /// found (start, end, answers left as a region's [`REGION_USES`]).
+    /// Kept apart from [`REGIONS`]: a run is at most [`RESIDENT_ASK`] pages,
+    /// and a large zeroing loop walks many of them, which would push the
+    /// thread's whole regions out.
+    static RUN: std::cell::Cell<(u64, u64, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// Exceptions handled (diagnostics).
@@ -665,6 +671,14 @@ static SITES_FULL: AtomicU64 = AtomicU64::new(0);
 /// Questions to Windows about memory (diagnostics).
 #[cfg(windows)]
 static QUERIES: AtomicU64 = AtomicU64::new(0);
+/// `QueryWorkingSetEx` answers that gave a resident writable run, so no
+/// `VirtualQuery` was asked (diagnostics).
+#[cfg(windows)]
+static RESIDENT_ANSWERS: AtomicU64 = AtomicU64::new(0);
+/// `QueryWorkingSetEx` answers that did not, so `writable_end` went on to
+/// `VirtualQuery` (diagnostics).
+#[cfg(windows)]
+static RESIDENT_MISSES: AtomicU64 = AtomicU64::new(0);
 /// Bytes the zeroing loops zeroed (diagnostics).
 #[cfg(windows)]
 static ZEROED: AtomicU64 = AtomicU64::new(0);
@@ -767,6 +781,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             wait_sites_refused = SITES_REFUSED.load(Relaxed),
             wait_sites_full = SITES_FULL.load(Relaxed),
             memory_queries = QUERIES.load(Relaxed),
+            resident_answers = RESIDENT_ANSWERS.load(Relaxed),
+            resident_misses = RESIDENT_MISSES.load(Relaxed),
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
             "console instructions"
         );
@@ -1125,6 +1141,21 @@ fn writable_end(at: u64) -> Option<u64> {
     if let Ok(Some(end)) = remembered {
         return Some(end);
     }
+    let in_run = RUN.try_with(|r| {
+        let (start, end, uses) = r.get();
+        let inside = uses > 0 && start <= at && at < end;
+        if inside {
+            r.set((start, end, uses - 1));
+        }
+        inside.then_some(end)
+    });
+    if let Ok(Some(end)) = in_run {
+        return Some(end);
+    }
+    if let Some(end) = resident_writable_end(at) {
+        let _ = RUN.try_with(|r| r.set((at & !(PAGE - 1), end, REGION_USES)));
+        return Some(end);
+    }
     let info = query(at)?;
     let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
     if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE)
@@ -1139,6 +1170,62 @@ fn writable_end(at: u64) -> Option<u64> {
         r.set(regions);
     });
     Some(end)
+}
+
+/// Pages [`resident_writable_end`] asks about at once.
+#[cfg(windows)]
+const RESIDENT_ASK: usize = 64;
+
+/// The end of the run of resident, writable pages from `at`'s on (at most
+/// [`RESIDENT_ASK`] of them), asking the kernel about each page alone
+/// (`QueryWorkingSetEx`, no walk), or None when `at`'s page is not one:
+/// the caller then asks [`query`]. A `VirtualQuery` walks from `at` to the
+/// end of its region, which in the title's 0.3-2 GB blocks took 1-18 ms a
+/// question (measured in game, i7-10700K), on the submitting thread, at
+/// every region a thread's [`Regions`] had forgotten; these answers take
+/// microseconds. A page with `PAGE_GUARD`, or not in the working set, is not
+/// taken here.
+#[cfg(windows)]
+fn resident_writable_end(at: u64) -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+    };
+    let first = at & !(PAGE - 1);
+    // SAFETY: plain data.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; RESIDENT_ASK] = unsafe { std::mem::zeroed() };
+    for (i, entry) in info.iter_mut().enumerate() {
+        entry.VirtualAddress = first.wrapping_add(i as u64 * PAGE) as *mut _;
+    }
+    // SAFETY: `RESIDENT_ASK` entries of the size given; our own process.
+    let asked = unsafe {
+        K32QueryWorkingSetEx(
+            GetCurrentProcess(),
+            info.as_mut_ptr().cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    } != 0;
+    let run = if asked {
+        info.iter()
+            // SAFETY: plain data the query filled in.
+            .take_while(|entry| resident_writable(unsafe { entry.VirtualAttributes.Flags } as u64))
+            .count() as u64
+    } else {
+        0
+    };
+    let counter = if run > 0 { &RESIDENT_ANSWERS } else { &RESIDENT_MISSES };
+    counter.fetch_add(1, Relaxed);
+    (run > 0).then(|| first + run * PAGE)
+}
+
+/// Whether a `QueryWorkingSetEx` answer is a page in the working set
+/// (bit 0) whose protection (bits 4-14) is read-write or
+/// execute-read-write, a caching modifier aside (as [`writable_end`] takes).
+fn resident_writable(flags: u64) -> bool {
+    const RW: u32 = 0x04;
+    const ERW: u32 = 0x40;
+    const NOCACHE_WRITECOMBINE: u32 = 0x200 | 0x400;
+    let protect = ((flags >> 4) & 0x7ff) as u32 & !NOCACHE_WRITECOMBINE;
+    flags & 1 != 0 && (protect == RW || protect == ERW)
 }
 
 /// Whether the page after the one holding `rip` is readable, asked once per
