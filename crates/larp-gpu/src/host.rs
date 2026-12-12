@@ -10692,18 +10692,55 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        self.send_late(queue, |submitted| self.execute_late_locked(submitted, lists, order, queue, after));
+    }
+
+    /// Keep a split submission atomic. Frame generation may submit again,
+    /// so report the total only once the submission lock has been released.
+    ///
+    /// Mirror adaptation: there is no pre-lock `sweep(late)` here (the
+    /// mirror `sweep()` is no-arg and runs under the lock inside
+    /// `submit_locked`, behind its `SWEPT` guard); `cp_locked` is recorded
+    /// once, at the moment this lock hold is taken.
+    fn send_late(&self, queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        crate::framewaits::cp_locked();
+        let n_lists = send(&mut submitted);
+        drop(submitted);
+        if queue == crate::queues::GRAPHICS && n_lists != 0 {
+            crate::dlssfg::graphics_submitted(self, n_lists);
+        }
+    }
+
+    /// [`Host::execute_late`] with `self.submitted` already held by the caller
+    /// (used by [`sendprep::execute`] so a split submission's groups are planned
+    /// and sent atomically without interleaving from other submission paths).
+    pub(super) fn execute_late_locked(
+        &self,
+        submitted: &mut [u64; 2],
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+    ) -> usize {
+        if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return 0;
+        }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
         let n_lists = order.len();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            let _called = std::time::Instant::now();
+            let _locked = std::time::Instant::now();
+            self.submit_locked(submitted, &runs, true, false, queue, after, _called, _locked)
         };
-        let Some((submitted, sent)) = sent else {
+        let Some(sent) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
-            return;
+            return 0;
         };
         let most = {
             let mut line = line();
@@ -10758,10 +10795,7 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
-        if queue == crate::queues::GRAPHICS {
-            crate::dlssfg::graphics_submitted(self, n_lists);
-        }
+        n_lists
     }
 
     /// Runs `f` with host command queue `queue`, holding `graphics_queue_lock`
@@ -10886,6 +10920,28 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        // Mirror adaptation: the lock is taken here (and `cp_locked` recorded
+        // at that moment); the under-lock sweep with its `SWEPT`/`behind`
+        // guard stays inside `submit_locked`, not in a pre-lock sweep here.
+        let _called = std::time::Instant::now();
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        crate::framewaits::cp_locked();
+        let _locked = std::time::Instant::now();
+        let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after, _called, _locked)?;
+        Some((submitted, sent))
+    }
+
+    fn submit_locked(
+        &self,
+        mut submitted: &mut [u64; 2],
+        runs: &[&HostList],
+        late: bool,
+        own: bool,
+        queue: usize,
+        after: [u64; 2],
+        _called: std::time::Instant,
+        _locked: std::time::Instant,
+    ) -> Option<Sent> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -10893,18 +10949,16 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
-        #[cfg(feature = "diagnostics")]
-        let called = std::time::Instant::now();
+        // Once per submission sent through here: once per split group on the
+        // `sendprep` path (each group is a submission of its own), paired
+        // with the `submission_ends` below.
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        crate::framewaits::cp_locked();
-        #[cfg(feature = "diagnostics")]
-        let locked = std::time::Instant::now();
+        // The caller holds the submission lock (`submit` or `send_late`).
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -10993,7 +11047,7 @@ impl Host {
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
-        let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
+        let (lock, before) = ((_locked - _called).as_micros() as u64, (started - _locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
@@ -11424,7 +11478,7 @@ impl Host {
                 sent_at: crate::cardzones::sent_at(),
             };
             working(was_working);
-            return Some((submitted, sent));
+            return Some(sent);
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -11632,11 +11686,8 @@ impl Host {
         if crate::host::late() {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        // What waited for this submission goes once the submission lock is
-        // let go (the drops need no lock of ours, and no other submission
-        // need wait for them), and still before the caller hears that the
-        // submission is done.
-        drop(submitted);
+        // What waited for this submission goes before the caller hears that the
+        // submission is done. (The caller's lock guard is let go on return.)
         bury(this_submission);
         working(was_working);
         None
