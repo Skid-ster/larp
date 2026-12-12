@@ -1620,6 +1620,32 @@ mod tests {
     }
 
     #[test]
+    fn only_an_asked_budget_refusing_thousands_a_period_warns() {
+        // The reporter's period (#4320): 28,034,417 refusals under 2600 MB
+        // asked for at launch.
+        let storm = refused(28_034_417, 4_842_576_000_000, 0, 0);
+        assert!(starved_by_asked_budget(storm, BUDGET_ASKED));
+        // The user set nothing: the title's own budget, or the automatic one.
+        assert!(!starved_by_asked_budget(storm, BUDGET_AUTO));
+        assert!(!starved_by_asked_budget(storm, BUDGET_TITLES));
+        // A start-up blip, and the boundary.
+        for (n, warns) in [(4, false), (9_999, false), (10_000, true)] {
+            let r = refused(n, n << 16, 0, 0);
+            assert_eq!(starved_by_asked_budget(r, BUDGET_ASKED), warns, "{n}");
+        }
+        // Refusals for room in the arena are not the budget's.
+        let room = refused(0, 0, 1_000_000, 0);
+        assert!(!starved_by_asked_budget(room, BUDGET_ASKED));
+
+        let line = starved_line(storm, Some(Duration::from_secs(60)), 2600 << 20);
+        assert!(line.contains("2600 MB"), "{line}");
+        assert!(line.contains("28034417 streamed loads"), "{line}");
+        assert!(line.contains("in the last 60 s"), "{line}");
+        assert!(line.contains("stream_budget"), "{line}");
+        assert!(line.contains("--stream-budget"), "{line}");
+    }
+
+    #[test]
     fn the_lock_is_taken_only_with_refusals_new_or_held() {
         assert!(!must_note(Refused::default(), false));
         assert!(must_note(Refused::default(), true));
