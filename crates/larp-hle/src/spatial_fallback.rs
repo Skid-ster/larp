@@ -681,6 +681,53 @@ use win_probe::recover_spatial_init;
 mod tests {
     use super::*;
 
+    #[test]
+    fn spatial_init_success_log_keeps_first_and_coalesces_repeats() {
+        let limiter = SpatialInitSuccessLogLimiter::new();
+
+        assert_eq!(limiter.record(0), SpatialInitSuccessLogAction::First);
+        assert_eq!(limiter.record(1), SpatialInitSuccessLogAction::Suppressed);
+        assert_eq!(
+            limiter.record(29_999),
+            SpatialInitSuccessLogAction::Suppressed
+        );
+        assert_eq!(
+            limiter.record(30_000),
+            SpatialInitSuccessLogAction::Summary { suppressed: 3 }
+        );
+        assert_eq!(
+            limiter.record(30_001),
+            SpatialInitSuccessLogAction::Suppressed
+        );
+        assert_eq!(
+            limiter.record(60_000),
+            SpatialInitSuccessLogAction::Summary { suppressed: 2 }
+        );
+    }
+
+    #[test]
+    fn spatial_init_success_log_handles_elapsed_time_regression() {
+        let limiter = SpatialInitSuccessLogLimiter::new();
+
+        assert_eq!(limiter.record(10_000), SpatialInitSuccessLogAction::First);
+        assert_eq!(
+            limiter.record(9_000),
+            SpatialInitSuccessLogAction::Suppressed
+        );
+        assert_eq!(
+            limiter.record(40_000),
+            SpatialInitSuccessLogAction::Summary { suppressed: 2 }
+        );
+    }
+
+    #[test]
+    fn spatial_init_success_uses_only_the_low_return_byte() {
+        assert!(!spatial_init_succeeded(0));
+        assert!(!spatial_init_succeeded(0x100));
+        assert!(spatial_init_succeeded(1));
+        assert!(spatial_init_succeeded(0x101));
+    }
+
     fn cand(
         index: usize,
         id: &str,
