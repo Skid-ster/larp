@@ -1310,6 +1310,24 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
     }
+
+    #[test]
+    fn four_compute_replacements_declare_wave_size_32() {
+        let replace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut missing = Vec::new();
+        for file in [
+            "136986812880cead.compute.hlsl",
+            "6871d6e4b3ac9a10.compute.hlsl",
+            "926c46bab3b86bd6.compute.hlsl",
+            "a10179ab7eda0dc3.compute.hlsl",
+        ] {
+            let source = std::fs::read_to_string(replace.join(file)).unwrap();
+            if !source.contains("[WaveSize(32)]") {
+                missing.push(file);
+            }
+        }
+        assert!(missing.is_empty(), "missing [WaveSize(32)] in: {}", missing.join(", "));
+    }
 }
 
 #[cfg(test)]
