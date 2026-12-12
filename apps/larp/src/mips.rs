@@ -2753,4 +2753,12 @@ mod row_tests {
         layer::field_names(handle, false);
         assert_eq!(&*recovered, bytes.as_slice());
     }
+
+    #[test]
+    fn unreached_gives_the_removal_log_a_grace_before_abort() {
+        // `unreached` logs the branch, then waits this grace (so a submitting
+        // thread reached after a lost device can log the removal and end the
+        // run itself), then aborts. The grace is five seconds.
+        assert_eq!(UNREACHED_GRACE, std::time::Duration::from_secs(5));
+    }
 }
