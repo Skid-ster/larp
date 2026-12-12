@@ -2703,6 +2703,22 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
     waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
 }
 
+/// For tests of [`since_report`] through the frame meter (`crate::host`'s
+/// `meter_tests`, under their lock: the counts are process-wide).
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// Held by a test for as long as it runs a wait that [`since_report`]
+    /// counts or reads those counts: under the parallel runner a wait in
+    /// one test would land in another's report. The host's meter tests
+    /// take it beside their own lock.
+    pub(crate) fn counted_waits() -> std::sync::MutexGuard<'static, ()> {
+        static COUNTED: Mutex<()> = Mutex::new(());
+        COUNTED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
