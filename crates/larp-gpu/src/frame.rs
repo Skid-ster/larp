@@ -350,6 +350,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_frame_statistics_are_unavailable_and_leave_output_untouched() {
+        let mut count = 1;
+        let mut out = [0xa5; 64];
+        let status = statistics(std::ptr::null(), 1, 0x11100, &mut count, out.as_mut_ptr());
+        assert_eq!(status, S_FALSE);
+        assert_eq!(count, 0);
+        assert_eq!(out, [0xa5; 64]);
+    }
+
+    #[test]
     fn sleep_precise_handles_zero_and_hits_short_deadline() {
         let t0 = Instant::now();
         let (iters, us) = sleep_precise(Duration::ZERO);
