@@ -3031,6 +3031,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_quad_variant_wait_is_on_only_for_trimmed_one() {
+        assert!(!parse_quad_variant_wait(None));
+        assert!(!parse_quad_variant_wait(Some("")));
+        assert!(!parse_quad_variant_wait(Some("0")));
+        assert!(!parse_quad_variant_wait(Some("0 ")));
+        assert!(!parse_quad_variant_wait(Some("true")));
+        assert!(!parse_quad_variant_wait(Some("11")));
+        assert!(parse_quad_variant_wait(Some("1")));
+        // The trailing space cmd keeps after `set LARP_QUAD_VARIANT_WAIT=1 && ...`.
+        assert!(parse_quad_variant_wait(Some("1 ")));
+        assert!(parse_quad_variant_wait(Some(" 1 ")));
+    }
+
+    #[test]
     fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
         // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
         assert_eq!(default_workers_for(12, Some(31)), 9);

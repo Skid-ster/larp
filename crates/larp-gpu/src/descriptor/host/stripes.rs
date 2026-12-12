@@ -78,4 +78,18 @@ mod tests {
         assert_eq!(Stripes::new(1_000_000, 1).len(), 1024);
         assert_eq!(Stripes::new(1_000_000, 2).len(), 16384);
     }
+
+    #[test]
+    fn descriptor_stripes_mode_is_the_trimmed_number_or_zero() {
+        // The trailing space cmd keeps after `set LARP_DESCRIPTOR_STRIPES=1 && ...`
+        // must not fail the parse and fall back to mode 0.
+        assert_eq!(mode_from(Some("1 ")), 1);
+        assert_eq!(mode_from(Some(" 1")), 1);
+        assert_eq!(mode_from(Some(" 2 ")), 2);
+        assert_eq!(mode_from(Some("0 ")), 0);
+        assert_eq!(mode_from(None), 0);
+        assert_eq!(mode_from(Some("")), 0);
+        assert_eq!(mode_from(Some("soon")), 0);
+        assert_eq!(mode_from(Some("1 2")), 0);
+    }
 }
