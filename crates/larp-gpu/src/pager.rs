@@ -1223,6 +1223,38 @@ fn refusals_line(
     )
 }
 
+/// Refusals for the title's budget in one line's period (at least
+/// [`REFUSALS_EVERY`]) from which a budget asked for at launch is said to
+/// keep the pool full; start-up blips are a few.
+const STARVED_REFUSALS: u64 = 10_000;
+
+/// Whether the refusals `r` of one line show the budget asked for at launch
+/// ([`BUDGET_ASKED`]) keeping the pool full. Not from the use: a period of
+/// millions had more than a MB free. A budget the user did not set never is.
+fn starved_by_asked_budget(r: Refused, from: u8) -> bool {
+    from == BUDGET_ASKED && r.budget >= STARVED_REFUSALS
+}
+
+/// The WARN line, said once, of the refusals `r` said `since` the last under
+/// a `budget` (bytes) asked for at launch ([`starved_by_asked_budget`]).
+fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> String {
+    let since = since.map_or_else(
+        || "since the start".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \
+         refused for it {since}; the title asks for them again, so streamed models and textures stay \
+         lower-detail or missing. If the card has the memory, raise the Streaming budget (stream_budget \
+         in the settings menu, or --stream-budget) or leave it at default",
+        budget >> 20,
+        r.budget,
+    )
+}
+
+/// Whether [`starved_line`] was said.
+static STARVED_SAID: AtomicBool = AtomicBool::new(false);
+
 static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 /// [`Refusals::held`] as of the last report, so a report with nothing
 /// refused and nothing held skips the lock.
@@ -1390,8 +1422,12 @@ pub(crate) fn line(frames: f64) {
     };
     if let Some((r, since)) = said {
         let (used, budget) = title_use();
-        let from = budget_from(BUDGET_FROM.load(Relaxed));
-        tracing::info!("{}", refusals_line(r, since, used, budget, from));
+        let from = BUDGET_FROM.load(Relaxed);
+        let words = budget_from(from);
+        tracing::info!("{}", refusals_line(r, since, used, budget, words));
+        if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
+            tracing::warn!("{}", starved_line(r, since, budget));
+        }
     }
     // Content the pool gave back to the system while refusing nothing: the
     // case the refusal line above (#631) cannot cover, and the common one once
