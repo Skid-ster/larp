@@ -4937,6 +4937,97 @@ pub mod mips {
 }
 
 #[cfg(test)]
+mod view_age_tests {
+    use super::ViewNote::{Made, NoView};
+    use super::{VIEW_AGE_COUNTED, VIEW_AGE_HELD, VIEW_AGE_UNWATCHED, note_view, view_age_mode_of, view_young_at, views_old_at};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_view_is_old_once_every_submission_started_before_it_has_finished() {
+        let (a, b) = ([1u32; 10], [2u32; 10]);
+        // No view noted: none of them keeps the texture's holds from
+        // being tried again (`due`; a slot's own view is judged apart).
+        assert!(views_old_at(&[], 0));
+        // Made with 5 submissions started: young until the fifth finishes.
+        assert!(!views_old_at(&[(a, Made(5))], 4));
+        assert!(views_old_at(&[(a, Made(5))], 5));
+        // Every view of the texture counts: the youngest decides.
+        assert!(!views_old_at(&[(a, Made(5)), (b, Made(9))], 8));
+        assert!(views_old_at(&[(a, Made(5)), (b, Made(9))], 9));
+        // Words no view is made of have no view to be young.
+        assert!(views_old_at(&[(a, NoView), (b, Made(9))], 9));
+        assert!(!views_old_at(&[(a, NoView), (b, Made(9))], 8));
+    }
+
+    #[test]
+    fn a_slot_waits_for_a_view_that_is_young_or_was_not_made_ahead() {
+        // Not made ahead (the making failed, or the registry changed
+        // after it): the slot's write would make it, so the slot waits,
+        // however many submissions have finished.
+        assert!(view_young_at(None, 0));
+        assert!(view_young_at(None, u64::MAX));
+        // Made with 5 submissions started: waits until the fifth finishes.
+        assert!(view_young_at(Some(Made(5)), 4));
+        assert!(!view_young_at(Some(Made(5)), 5));
+        // Made before any submission: old at once, and not the note of
+        // words no view is made of.
+        assert!(!view_young_at(Some(Made(0)), 0));
+        assert_ne!(Made(0), NoView);
+        // Words no view is made of (the slot reads null): nothing to wait for.
+        assert!(!view_young_at(Some(NoView), 0));
+    }
+
+    #[test]
+    fn a_view_made_after_a_note_of_none_counts_from_its_making() {
+        let (a, b) = ([1u32; 10], [2u32; 10]);
+        let note = |viewed: &Vec<([u32; 10], super::ViewNote)>, w: &[u32; 10]| {
+            viewed.iter().find(|(x, _)| x == w).map(|&(_, n)| n)
+        };
+        let mut viewed = Vec::new();
+        // No texture yet for these words: nothing to wait for.
+        note_view(&mut viewed, &a, NoView);
+        assert_eq!(note(&viewed, &a), Some(NoView));
+        assert!(!view_young_at(note(&viewed, &a), 0));
+        // Then a view of them is made after all, with 7 submissions
+        // started: it is young until the seventh finishes, never old by
+        // the earlier note.
+        note_view(&mut viewed, &a, Made(7));
+        assert_eq!(note(&viewed, &a), Some(Made(7)));
+        assert!(view_young_at(note(&viewed, &a), 6));
+        assert!(!views_old_at(&viewed, 6));
+        assert!(!view_young_at(note(&viewed, &a), 7));
+        // The first making is kept: a later one, or a note of none, does
+        // not move it.
+        note_view(&mut viewed, &a, Made(12));
+        note_view(&mut viewed, &a, NoView);
+        assert_eq!(note(&viewed, &a), Some(Made(7)));
+        // One entry per view words.
+        note_view(&mut viewed, &b, NoView);
+        note_view(&mut viewed, &b, NoView);
+        assert_eq!(viewed.len(), 2);
+    }
+
+    #[test]
+    fn held_under_wine_unwatched_on_windows_and_the_switch_decides_either_way() {
+        let mode = |v: Option<&str>, wine| view_age_mode_of(v.map(OsStr::new), wine);
+        assert_eq!(mode(None, true), VIEW_AGE_HELD);
+        assert_eq!(mode(None, false), VIEW_AGE_UNWATCHED);
+        assert_eq!(mode(Some("0"), true), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some("0"), false), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some("1"), false), VIEW_AGE_HELD);
+        // The switch words, as cmd leaves them (`set LARP_VIEW_AGE=0 && ...`).
+        assert_eq!(mode(Some("0 "), true), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some("OFF"), true), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some(" on"), false), VIEW_AGE_HELD);
+        // Empty or no switch word: the platform's default.
+        assert_eq!(mode(Some(""), true), VIEW_AGE_HELD);
+        assert_eq!(mode(Some(""), false), VIEW_AGE_UNWATCHED);
+        assert_eq!(mode(Some("maybe"), true), VIEW_AGE_HELD);
+        assert_eq!(mode(Some("maybe"), false), VIEW_AGE_UNWATCHED);
+    }
+}
+
+#[cfg(test)]
 mod slots_showing_batch_tests {
     use std::collections::BTreeMap;
 
