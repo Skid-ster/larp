@@ -5477,8 +5477,8 @@ enum Late {
     /// bytes, and the value of the flight's host queue fence from which the
     /// card has run everything before the write ([`Sent`]'s `writes`).
     Write(usize, crate::queue::Written, usize, u64),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it.
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -5517,16 +5517,34 @@ struct Line {
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
-static LINE: Mutex<Line> = Mutex::new(Line {
-    line: Vec::new(),
-    written: Vec::new(),
-    by_copy: Vec::new(),
-    lists: 0,
-    settling: false,
-    poke: false,
-    landed: Vec::new(),
-    in_hand: Vec::new(),
-});
+impl Line {
+    const fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+        }
+    }
+
+    fn push_signal(&mut self, fence: crate::object::This, value: u64) -> bool {
+        if self.line.is_empty() && !self.settling {
+            return false;
+        }
+        self.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
+        true
+    }
+}
+
+fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
+    crate::fence::set(fence.as_this(), value);
+}
+
+static LINE: Mutex<Line> = Mutex::new(Line::new());
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -6631,15 +6649,14 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     if !late() {
         return false;
     }
     let mut line = line();
-    if line.line.is_empty() && !line.settling {
+    if !line.push_signal(fence, value) {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -9851,7 +9868,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Signal(fence, value) => settle_late_signal(fence, value),
             }
         }
         if last > 0 {
@@ -18698,10 +18715,21 @@ mod reuse_c_relay_tests {
 
     #[test]
     fn flight_fences_maps_the_line_and_reuses_its_buffer() {
+        let mut raw: crate::object::This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut raw,
+            ),
+            crate::object::S_OK
+        );
         let line = vec![
             flight(0, 10),
             Late::Write(0x1000, crate::queue::Written::Value(3), 8, 0),
-            Late::Signal(0x2000, 5),
+            Late::Signal(crate::fence::FenceRef::retain(raw), 5),
             flight(1, 7),
         ];
         let mut fences: Vec<Option<(usize, u64)>> = vec![Some((9, 9)); 8];
@@ -18722,6 +18750,11 @@ mod reuse_c_relay_tests {
         flight_fences(&[], &mut fences);
         assert!(fences.is_empty());
         assert_eq!(fences.as_ptr(), ptr);
+
+        drop(line);
+        let rel: extern "system" fn(crate::object::This) -> u32 =
+            unsafe { std::mem::transmute(*(*raw).table().add(2)) };
+        assert_eq!(rel(raw), 0);
     }
 }
 
