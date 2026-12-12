@@ -393,6 +393,88 @@ mod tests {
         assert_eq!(distinct.len(), TITLE.len());
     }
 
+    /// A blob written by larp 1.2.2 to 1.2.6-rc.1 was named by
+    /// `"sampler places"` and the places alone. With the [`GENERATION`] after
+    /// the tag, the same root signature names another blob, so those are
+    /// never read; a blob with no static samplers keeps its name. (The old
+    /// bytes cannot come back either: under one root signature the sampler
+    /// count is the same, so the new bytes are 4 longer for every stage with
+    /// samplers than old ones without a run's number, and those with one were
+    /// never read.)
+    #[test]
+    fn generation_passes_over_earlier_blobs() {
+        let root = b"a serialized root signature".as_slice();
+        let named = |places: &[u8]| super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "");
+        for place in [0u32, 1, 7, 24] {
+            let before = [b"sampler places".as_slice(), &place.to_le_bytes()].concat();
+            let now = encode(&[(place, None)]);
+            assert_eq!(now, [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &place.to_le_bytes()].concat());
+            assert_ne!(now, before);
+            assert_ne!(named(&now), named(&before));
+        }
+        let two = encode(&[(3, None), (5, None)]);
+        assert_ne!(two, [b"sampler places".as_slice(), &3u32.to_le_bytes(), &5u32.to_le_bytes()].concat());
+        assert_eq!(encode(&[(3, Some(9))]).len(), 14 + 4 + 4 + 16);
+        assert!(encode(&[]).is_empty());
+        assert_eq!(named(&encode(&[])), super::super::blobs::name("compute", root, &[b"code"], ""));
+    }
+
+    /// [`places`] without a device, on the list [`prime`] makes: every
+    /// listed sampler gets its index after the [`GENERATION`], so its blob
+    /// is named apart from 1.2.2 to 1.2.6-rc.1; one not listed is made once,
+    /// appended, and named with this run's number; no samplers, no bytes.
+    #[test]
+    fn places_lookup_encodes_title_and_unlisted_with_generation() {
+        use std::cell::Cell;
+        let root = b"a serialized root signature".as_slice();
+        let named = |places: &[u8]| super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "");
+        let tag = |places: &[u32]| {
+            let mut bytes = b"sampler places".to_vec();
+            bytes.extend(GENERATION.to_le_bytes());
+            places.iter().for_each(|p| bytes.extend(p.to_le_bytes()));
+            bytes
+        };
+        let run_id = 0x0123_4567_89ab_cdef_0011_2233_4455_6677u128;
+        let runs = Cell::new(0);
+        let run = || {
+            runs.set(runs.get() + 1);
+            run_id
+        };
+        let made_now = Cell::new(0);
+        let mut list = List::primed(TITLE.len());
+
+        for (i, w) in TITLE.iter().enumerate() {
+            let now = places_in(&mut list, &[sampler(w)], run, |_| made_now.set(made_now.get() + 1));
+            let before = [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat();
+            assert_eq!(now, tag(&[i as u32]));
+            assert_ne!(now, before);
+            assert_ne!(named(&now), named(&before));
+        }
+        let two = places_in(&mut list, &[sampler(&TITLE[3]), sampler(&TITLE[5])], run, |_| unreachable!());
+        assert_eq!(two, tag(&[3, 5]));
+        assert_ne!(named(&two), named(&[b"sampler places".as_slice(), &3u32.to_le_bytes(), &5u32.to_le_bytes()].concat()));
+        assert_eq!((runs.get(), made_now.get(), list.samplers.len()), (0, 0, TITLE.len()));
+
+        let mut other = TITLE[0];
+        other[4] = 0.25f32.to_bits();
+        let first = places_in(&mut list, &[sampler(&TITLE[2]), sampler(&other)], run, |w| {
+            assert_eq!(*w, other);
+            made_now.set(made_now.get() + 1);
+        });
+        let mut own = tag(&[2, TITLE.len() as u32]);
+        own.extend(run_id.to_le_bytes());
+        assert_eq!(first, own);
+        assert_eq!((runs.get(), made_now.get(), list.samplers.len(), list.samplers[TITLE.len()]), (1, 1, TITLE.len() + 1, other));
+        let again = places_in(&mut list, &[sampler(&TITLE[2]), sampler(&other)], run, |_| unreachable!());
+        assert_eq!(again, first);
+        assert_eq!((runs.get(), list.samplers.len()), (2, TITLE.len() + 1));
+
+        let none = places_in(&mut list, &[], run, |_| unreachable!());
+        assert!(none.is_empty());
+        assert_eq!(runs.get(), 2);
+        assert_eq!(named(&none), super::super::blobs::name("compute", root, &[b"code"], ""));
+    }
+
     const RUN: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
 
     /// The bytes [`places_in`] gives for one sampler at `place`, with this
@@ -577,13 +659,16 @@ mod tests {
         let _ = take_run_own();
         for (i, w) in TITLE.iter().enumerate() {
             let name = places(device, &[sampler(w)]);
-            assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
+            assert_eq!(
+                name,
+                [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &(i as u32).to_le_bytes()].concat()
+            );
             assert!(!take_run_own(), "a listed sampler's place is every run's");
         }
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
         let name = places(device, &[sampler(&other)]);
-        assert_eq!(name.len(), 14 + 4 + 16);
+        assert_eq!(name.len(), 14 + 4 + 4 + 16);
         assert!(take_run_own(), "one not listed has this run's own");
         assert!(!take_run_own(), "taken");
         assert_eq!(name, places(device, &[sampler(&other)]));
