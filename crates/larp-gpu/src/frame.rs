@@ -330,7 +330,7 @@ pub(crate) extern "system" fn wait(
     hr
 }
 
-/// Device method: no statistics are kept, so none are returned.
+/// Device method: no statistics are kept. The GDK reports unavailable records with S_FALSE.
 pub(crate) extern "system" fn statistics(
     _: This,
     _token: u64,
@@ -342,7 +342,7 @@ pub(crate) extern "system" fn statistics(
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
     }
-    S_OK
+    S_FALSE
 }
 
 #[cfg(test)]
