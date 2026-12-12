@@ -315,6 +315,42 @@ mod tests {
     }
 
     #[test]
+    fn selected_interval_applies_setting_and_env_rates_above_sixty() {
+        // The one test touching the process-wide env var and SETTING_RATE:
+        // save and restore both so parallel tests see neither.
+        let saved_env = std::env::var("LARP_FRAME_RATE").ok();
+        let saved_setting = SETTING_RATE.load(Ordering::Relaxed);
+        // SAFETY: only this test in this binary reads LARP_FRAME_RATE.
+        unsafe { std::env::remove_var("LARP_FRAME_RATE") };
+        // A 60 Hz title request with a 120 (240) setting runs at 1/120 (1/240)s.
+        SETTING_RATE.store(120, Ordering::Relaxed);
+        assert_eq!(selected_interval(SIXTIETH), Duration::from_secs(1) / 120);
+        SETTING_RATE.store(240, Ordering::Relaxed);
+        assert_eq!(selected_interval(SIXTIETH), Duration::from_secs(1) / 240);
+        // LARP_FRAME_RATE fixes the rate, overriding the setting.
+        SETTING_RATE.store(120, Ordering::Relaxed);
+        // SAFETY: as above.
+        unsafe { std::env::set_var("LARP_FRAME_RATE", "144") };
+        assert_eq!(selected_interval(SIXTIETH), Duration::from_secs(1) / 144);
+        // A request faster than the cap is not slowed: a 240 Hz request
+        // with a 120 setting stays at 1/240s.
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("LARP_FRAME_RATE") };
+        assert_eq!(
+            selected_interval(Duration::from_secs(1) / 240),
+            Duration::from_secs(1) / 240
+        );
+        // A request for a longer interval (a 30 Hz sequence) is kept.
+        SETTING_RATE.store(240, Ordering::Relaxed);
+        assert_eq!(selected_interval(Duration::from_millis(33)), Duration::from_millis(33));
+        SETTING_RATE.store(saved_setting, Ordering::Relaxed);
+        if let Some(v) = saved_env {
+            // SAFETY: as above.
+            unsafe { std::env::set_var("LARP_FRAME_RATE", v) };
+        }
+    }
+
+    #[test]
     fn even_pacing_next_begin_is_never_sooner_than_last_begin_plus_interval() {
         let interval = Duration::from_millis(33);
         let now = Instant::now();
