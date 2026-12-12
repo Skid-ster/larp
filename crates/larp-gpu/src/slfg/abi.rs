@@ -804,3 +804,55 @@ mod tests {
         assert_eq!(result_name(-1), "unknown result");
     }
 }
+
+#[cfg(test)]
+mod reflex2_abi_tests {
+    use super::{
+        FEATURE_LATEWARP, REFLEX_CAMERA_DATA, REFLEX_PREDICTED_CAMERA_DATA,
+        ReflexCameraData, ReflexPredictedCameraData, StructType,
+    };
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn latewarp_uses_the_streamline_sdk_feature_id() {
+        assert_eq!(FEATURE_LATEWARP, 6);
+        assert_eq!(
+            REFLEX_CAMERA_DATA,
+            StructType {
+                data1: 0xc83c_bb02,
+                data2: 0xb4e2,
+                data3: 0x4260,
+                data4: [0x9c, 0xa2, 0xd0, 0xc3, 0xde, 0x3a, 0x96, 0x84],
+            }
+        );
+        assert_eq!(
+            REFLEX_PREDICTED_CAMERA_DATA,
+            StructType {
+                data1: 0x8b96_0090,
+                data2: 0xa807,
+                data3: 0x4c85,
+                data4: [0xb0, 0x2f, 0x10, 0x69, 0x95, 0x0d, 0x06, 0x6c],
+            }
+        );
+    }
+
+    #[test]
+    fn reflex_camera_structs_match_the_streamline_abi() {
+        assert_eq!(size_of::<ReflexCameraData>(), 32 + 4 * 64);
+        assert_eq!(offset_of!(ReflexCameraData, world_to_view), 32);
+        assert_eq!(offset_of!(ReflexCameraData, prev_rendered_view_to_clip), 32 + 3 * 64);
+        assert_eq!(size_of::<ReflexPredictedCameraData>(), 32 + 2 * 64);
+        assert_eq!(offset_of!(ReflexPredictedCameraData, predicted_world_to_view), 32);
+    }
+
+    #[test]
+    fn reflex_camera_data_has_the_expected_structure_versions() {
+        let identity = [[1.0, 0.0, 0.0, 0.0]; 4];
+        let data = ReflexCameraData::new(identity, identity, identity, identity);
+        let predicted = ReflexPredictedCameraData::default();
+        assert_eq!(data.base.kind, REFLEX_CAMERA_DATA);
+        assert_eq!(data.base.version, 1);
+        assert_eq!(predicted.base.kind, REFLEX_PREDICTED_CAMERA_DATA);
+        assert_eq!(predicted.base.version, 1);
+    }
+}
