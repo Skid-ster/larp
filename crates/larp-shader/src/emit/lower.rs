@@ -17028,6 +17028,28 @@ mod int_image_load_tests {
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
 
+    #[test]
+    fn v_mov_b32_abs_neg_uses_bitwise_mask_without_float_unary_abs() {
+        // VOP3 `v_mov_b32_e64 v0, -|v5|` (op 0x181, abs bit 0 = 1, neg bit 0 = 1).
+        let w0 = (0x35u32 << 26) | (0x181u32 << 16) | (1u32 << 8) | 0u32;
+        let w1 = (1u32 << 29) | (256 + 5);
+        let names = dxil_names(&emit_image_load_cs(&[w0, w1]));
+        assert!(
+            !names.iter().any(|n| n == "dx.op.unary.f32"),
+            "bitwise abs/neg on v_mov_b32 must not emit float Fabs: {names:?}"
+        );
+    }
+
+    #[test]
+    fn v_cvt_rpi_i32_f32_lowers_cleanly_with_floor_and_frac_compare() {
+        // VOP1 `v_cvt_rpi_i32_f32 v0, v5` (VOP1 opcode 0x0c).
+        let names = dxil_names(&emit_image_load_cs(&[vop1(0x0c, 0, 256 + 5)]));
+        assert!(
+            names.iter().any(|n| n == "dx.op.unary.f32"),
+            "v_cvt_rpi_i32_f32 should emit floor (dx.op.unary.f32): {names:?}"
+        );
+    }
+
     /// A compute program that takes its lane's number in the console's wave (the
     /// pair of `v_mbcnt` of an all-ones mask, low half then high) and stores it,
     /// as a console wave of 32 or of 64 lanes in a group of `threads` threads.
