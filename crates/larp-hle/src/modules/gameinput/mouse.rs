@@ -2169,6 +2169,7 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || is_move_vk(cfg, vk)
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
             || [
@@ -2857,6 +2858,16 @@ fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
     vks.iter().any(|&vk| bound_vk_held(keys, mb, vk))
 }
 
+fn held_f32(keys: &[KeyState], mb: u32, vks: &[u8]) -> f32 {
+    if any_bound_vk_held(keys, mb, vks) { 1.0 } else { 0.0 }
+}
+
+/// Whether `vk` is one of the four movement keys, so a mouse button bound
+/// there does only that and not its default pad button.
+fn is_move_vk(cfg: &Bindings, vk: u8) -> bool {
+    [&cfg.move_up, &cfg.move_down, &cfg.move_left, &cfg.move_right].iter().any(|v| v.contains(&vk))
+}
+
 /// Whether `vk` names a mouse button (Mouse1..Mouse5), not a keyboard key.
 fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
@@ -2950,6 +2961,7 @@ fn eval_buttons(
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || is_move_vk(cfg, vk)
             || [
                 &cfg.right_stick_up,
                 &cfg.right_stick_down,
@@ -2993,13 +3005,6 @@ fn apply_driving_overrides(
             0.0
         }
     };
-    let on_any = |vks: &[u8]| -> f32 {
-        if any_bound_vk_held(keys, mb, vks) {
-            1.0
-        } else {
-            0.0
-        }
-    };
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
@@ -3009,11 +3014,11 @@ fn apply_driving_overrides(
     // latch the triggers or LMB fire RB.
     if !radial_wheel_active {
         if cinematic {
-            *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
-            *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
+            *left_trigger = (*left_trigger).max(held_f32(keys, mb, &cfg.move_down));
+            *right_trigger = (*right_trigger).max(held_f32(keys, mb, &cfg.move_up));
         } else {
-            *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-            *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+            *left_trigger = on(cfg.left_trigger_vk).max(held_f32(keys, mb, &cfg.move_down));
+            *right_trigger = on(cfg.right_trigger_vk).max(held_f32(keys, mb, &cfg.move_up));
             if (mb & MB_LEFT) != 0 {
                 *buttons |= RIGHT_SHOULDER;
             }
@@ -3122,7 +3127,7 @@ fn apply_flight_overrides(
     left_y: &mut f32,
 ) {
     let f = &cfg.flight;
-    let held = |vks: &[u8]| -> f32 { if any_bound_vk_held(keys, mb, vks) { 1.0 } else { 0.0 } };
+    let held = |vks: &[u8]| held_f32(keys, mb, vks);
     let free = |vks: &[u8]| -> f32 {
         if vks.iter().any(|&vk| !f.claims(vk) && bound_vk_held(keys, mb, vk)) { 1.0 } else { 0.0 }
     };
@@ -3206,14 +3211,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         0
     };
-    let on_any = |vks: &[u8]| -> f32 {
-        if any_bound_vk_held(keys, mb, vks) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
     let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
@@ -3271,8 +3268,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
     let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
-    let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
-    let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
+    let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
+    let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
     if driving {
         apply_driving_overrides(
             &cfg,
