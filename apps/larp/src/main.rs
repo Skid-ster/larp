@@ -41,6 +41,7 @@ mod nvprofile;
 mod pieces;
 mod recommend;
 mod run;
+mod safe_mode;
 mod shader;
 mod subrender;
 #[cfg(windows)]
