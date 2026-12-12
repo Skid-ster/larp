@@ -454,6 +454,20 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
     v
 }
 
+/// Whether the phi `p` and its would-be replacement `v` are used as heap
+/// indexes of disjoint kinds (one uniform, the other non-uniform), so
+/// replacing `p` by `v` would collapse that distinction. A value with no
+/// heap-index use (kind 0) is apart from nothing, and a shared kind is
+/// not apart.
+fn kinds_apart(index_kinds: &[u8], p: u32, v: V) -> bool {
+    let p_kind = index_kinds[p as usize];
+    let v_kind = match v {
+        V::Inst(i) => index_kinds[i as usize],
+        _ => 0,
+    };
+    p_kind != 0 && v_kind != 0 && p_kind & v_kind == 0
+}
+
 /// Replaces every value `op` reads by `f` of it.
 fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
@@ -1520,6 +1534,28 @@ impl Module {
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
+        // Heap-index kinds: bit 1 for a uniform `createHandleFromHeap`
+        // index, bit 2 for a non-uniform one. FOLD below keeps equal
+        // phis apart when their kinds are disjoint (see `kinds_apart`).
+        let mut index_kinds = vec![0u8; self.insts.len()];
+        if passes & FOLD != 0
+            && let Some(heap) =
+                self.funcs.iter().position(|f| f.name == "dx.op.createHandleFromHeap")
+        {
+            let heap = heap as u32;
+            for blk in &self.blocks {
+                for &i in &blk.body {
+                    if let Op::Call(f, args) = &self.insts[i as usize].op
+                        && *f == heap
+                        && args.len() >= 4
+                        && let V::Inst(idx) = args[1]
+                        && let Some((_, k)) = self.int_k(args[3])
+                    {
+                        index_kinds[idx as usize] |= if k == 0 { 1 } else { 2 };
+                    }
+                }
+            }
+        }
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
         if passes & FOLD != 0 {
@@ -1548,6 +1584,14 @@ impl Module {
                             }
                         }
                         if let (true, Some(v)) = (same, one) {
+                            // FOLD must preserve the same uniform/non-uniform distinction as REUSE.
+                            if kinds_apart(&index_kinds, p, v) {
+                                continue;
+                            }
+                            if let V::Inst(i) = v {
+                                // The phi may be the only source of this kind.
+                                index_kinds[i as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
