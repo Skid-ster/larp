@@ -54,12 +54,30 @@ fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
         }
         None => "larp.exe",
     };
-    let text = larp_core::i18n::text("advisor.nv_heap_fix");
-    if text.contains("larp.exe") {
-        text.replace("larp.exe", exe)
-    } else {
-        format!("{text} {exe} nv-profile --mb 2048")
+    larp_core::i18n::format("advisor.nv_heap_fix", &[&nv_heap_command(exe)])
+}
+
+/// `nv-profile --mb 2048` for `exe`: the bare path when it needs no quoting,
+/// which runs in cmd.exe and PowerShell alike; otherwise a PowerShell call
+/// with the path as a literal single-quoted string (quotes doubled), so `$`
+/// and backticks in a folder name are not expanded.
+#[cfg(any(windows, test))]
+fn nv_heap_command(exe: &str) -> String {
+    let bare = exe
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
+    if bare {
+        return format!("{exe} nv-profile --mb 2048");
     }
+    let mut quoted = String::with_capacity(exe.len() + 2);
+    for c in exe.chars() {
+        // PowerShell also reads the typographic single quotes as quotes.
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    format!("& '{quoted}' nv-profile --mb 2048")
 }
 
 #[cfg(not(windows))]
