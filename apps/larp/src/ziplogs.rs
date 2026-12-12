@@ -463,14 +463,61 @@ fn is_priority_log_name(zip_name: &str) -> bool {
     })
 }
 
-/// Every `*.log` in `logs/` and `bin/logs/`, under those names in the zip.
+/// Whether a file in a logs folder goes into the zip: the logs, and the
+/// text files diagnostics leave there (`*.txt`).
+fn is_log_text(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("log") || e.eq_ignore_ascii_case("txt"))
+}
+
+/// The text files the layer keeps beside its compiled pipelines, which a
+/// report on pipelines compiled again or drawn wrong needs and which are in
+/// no logs folder: the static samplers' order (Wine) and the pipelines
+/// lists.
+const PIPELINE_NOTES: [&str; 3] = ["static-samplers.txt", "quad-pipelines.txt", "drawn-pipelines.txt"];
+/// The largest of them taken: they are lists of names, a few hundred KB.
+const PIPELINE_NOTE_MAX: u64 = 8 << 20;
+
+/// The pipelines folders to look in, the one in use first:
+/// `LARP_PIPELINE_CACHE_DIR` (`explicit`), `pipelines` under the cache
+/// larp uses (`cache`), and under the `cache` folder beside larp, which the
+/// launchers name.
+fn pipeline_dirs(explicit: Option<&str>, cache: Option<&Path>, root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let explicit = explicit.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+    for dir in explicit
+        .into_iter()
+        .chain(cache.map(|c| c.join("pipelines")))
+        .chain([root.join("cache").join("pipelines")])
+    {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Adds each of [`PIPELINE_NOTES`] from the first of `dirs` that has it,
+/// as `cache/pipelines/<name>`.
+fn add_pipeline_notes(entries: &mut Vec<(String, Vec<u8>)>, dirs: &[PathBuf]) {
+    for name in PIPELINE_NOTES {
+        let found = dirs.iter().map(|dir| dir.join(name)).find(|p| p.is_file());
+        if let Some(path) = found
+            && fs::metadata(&path).is_ok_and(|m| m.len() <= PIPELINE_NOTE_MAX)
+        {
+            add_text_file(entries, format!("cache/pipelines/{name}"), &path);
+        }
+    }
+}
+
+/// Every `*.log` and `*.txt` in `logs/` and `bin/logs/`, under those names
+/// in the zip.
 fn collect_logs(root: &Path, bin_dir: &Path) -> Vec<LogFile> {
     let mut logs = Vec::new();
     for (dir, prefix) in [(root.join("logs"), "logs"), (bin_dir.join("logs"), "bin/logs")] {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for ent in rd.flatten() {
             let path = ent.path();
-            if !path.is_file() || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log")) {
+            if !path.is_file() || !is_log_text(&path) {
                 continue;
             }
             let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else {
@@ -512,10 +559,12 @@ pub fn run() -> Result<()> {
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
-    // 1. logs: logs\*.log, bin\logs\*.log, and each title's crashes.log.
+    // 1. logs: logs\*.log/*.txt, bin\logs\*.log/*.txt, and each title's crashes.log.
     let mut logs = collect_logs(root, bin_dir);
     let mut data_entries = Vec::new();
-    let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
+    let config = larp_core::Config::load().ok();
+    let configured = config.as_ref().map(|c| c.data_dir.clone());
+    let cache = config.as_ref().map(|c| c.cache_dir.clone());
     let env_set = larp_core::config::env_path("LARP_DATA_DIR").is_some();
     let settings_dir = configured.as_ref().map(|d| d.join("7952987A"));
     for (prefix, data_dir) in data_dirs(configured, env_set, root) {
@@ -543,10 +592,12 @@ pub fn run() -> Result<()> {
         add_text_file(&mut entries, zip_name, &path);
     }
 
-    // 2. options.ini & controls.ini
-    let options = root.join("options.ini");
-    if options.is_file() {
-        add_text_file(&mut entries, "options.ini".to_owned(), &options);
+    // 2. options.ini & controls.ini, and the package's build note
+    for name in ["options.ini", "BUILD.txt"] {
+        let path = root.join(name);
+        if path.is_file() {
+            add_text_file(&mut entries, name.to_owned(), &path);
+        }
     }
     let explicit = std::env::var("LARP_CONTROLS_INI").ok();
     if let Some(controls) =
@@ -557,6 +608,10 @@ pub fn run() -> Result<()> {
 
     // 3. data\*\settings.ini (each title's crashes.log joined the logs above)
     entries.extend(data_entries);
+
+    // 4. the text files beside the compiled pipelines
+    let explicit = std::env::var("LARP_PIPELINE_CACHE_DIR").ok();
+    add_pipeline_notes(&mut entries, &pipeline_dirs(explicit.as_deref(), cache.as_deref(), root));
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
