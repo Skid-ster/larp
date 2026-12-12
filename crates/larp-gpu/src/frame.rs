@@ -270,4 +270,26 @@ mod tests {
         sleep_precise(target);
         assert!(t1.elapsed() >= target);
     }
+
+    #[test]
+    fn even_pacing_next_begin_is_never_sooner_than_last_begin_plus_interval() {
+        let interval = Duration::from_millis(33);
+        let now = Instant::now();
+        // No frame has begun: the first begins at once.
+        assert_eq!(even_wait(None, interval, now), Duration::ZERO);
+        // A frame just began: the next waits the whole interval, never sooner.
+        assert_eq!(even_wait(Some(now), interval, now), interval);
+        // Part-way through the interval: what is left of it, no sooner.
+        assert_eq!(even_wait(Some(now - Duration::from_millis(10)), interval, now), Duration::from_millis(23));
+        // A late frame (45 ms at a 33 ms cap): the next begins at once, not
+        // early on a catch-up burst.
+        assert_eq!(even_wait(Some(now - Duration::from_millis(45)), interval, now), Duration::ZERO);
+        assert_eq!(even_begin(None, interval, now), now);
+        // On time, the even schedule is kept; late by more than the slack,
+        // the begin moves to now.
+        assert_eq!(even_begin(Some(now - Duration::from_millis(33)), interval, now), now);
+        assert_eq!(even_begin(Some(now - Duration::from_millis(45)), interval, now), now);
+        let on_time = now - Duration::from_millis(32);
+        assert_eq!(even_begin(Some(on_time), interval, now), on_time + interval);
+    }
 }
