@@ -1415,3 +1415,107 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod resident_tests {
+    use super::*;
+
+    /// 16 pages reserved, the first 8 committed read-write and touched: a
+    /// resident run that ends at `base + 8 pages` whatever other test threads
+    /// do to the heap.
+    #[cfg(windows)]
+    struct Fixed(u64);
+
+    #[cfg(windows)]
+    impl Fixed {
+        fn new() -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+            // SAFETY: fresh reservation of our own, released in `drop`.
+            let base = unsafe {
+                let size = 16 * PAGE as usize;
+                let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS);
+                assert!(!base.is_null());
+                let committed = VirtualAlloc(base, 8 * PAGE as usize, MEM_COMMIT, PAGE_READWRITE);
+                assert!(!committed.is_null());
+                std::ptr::write_bytes(base.cast::<u8>(), 1, 8 * PAGE as usize);
+                base as u64
+            };
+            Fixed(base)
+        }
+
+        fn end(&self) -> u64 {
+            self.0 + 8 * PAGE
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Fixed {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: made by `new`, released once.
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn resident_writable_reads_valid_and_protection() {
+        let page = |valid: u64, protect: u64| valid | protect << 4;
+        assert!(resident_writable(page(1, 0x04)));
+        assert!(resident_writable(page(1, 0x40)));
+        assert!(
+            resident_writable(page(1, 0x04 | 0x400)),
+            "write-combined read-write"
+        );
+        assert!(!resident_writable(page(0, 0x04)), "not in the working set");
+        assert!(
+            !resident_writable(page(1, 0x02)),
+            "read-only (a guarded block)"
+        );
+        assert!(!resident_writable(page(1, 0x04 | 0x100)), "a guard page");
+        assert!(!resident_writable(page(1, 0x08)), "copy-on-write");
+        // Share count, shared and node bits around the protection change nothing.
+        assert!(resident_writable(
+            page(1, 0x04) | 0b1110 | 1 << 15 | 0x3f << 16
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resident_writable_end_takes_touched_heap_pages_only() {
+        let fixed = Fixed::new();
+        let at = fixed.0 + 100;
+        let end = resident_writable_end(at);
+        assert_eq!(end, Some(fixed.end()), "the 8 touched pages, not the reserved rest");
+        assert!(resident_writable_end(0x10).is_none(), "the null page");
+        let code = resident_writable_end as *const () as usize as u64;
+        assert!(
+            resident_writable_end(code).is_none(),
+            "code is not writable"
+        );
+    }
+
+    /// A resident run answers from the thread's one run entry, not from a
+    /// region slot: walking many runs leaves the remembered regions alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_resident_run_takes_no_region_slot() {
+        let fixed = Fixed::new();
+        let (at, end) = (fixed.0, fixed.end());
+        REGIONS.with(|r| r.set(Regions::EMPTY));
+        RUN.with(|r| r.set((0, 0, 0)));
+        assert_eq!(writable_end(at), Some(end), "the 8 touched pages");
+        let (start, run_end, uses) = RUN.with(|r| r.get());
+        assert_eq!((start, run_end, uses), (at, end, REGION_USES));
+        assert!(
+            REGIONS.with(|r| r.get().slots.iter().all(|s| s.2 == 0)),
+            "no region slot taken"
+        );
+        // Asked again inside the run, the answer is the run's own, one use spent.
+        assert_eq!(writable_end(at + 64), Some(end));
+        assert_eq!(RUN.with(|r| r.get().2), REGION_USES - 1);
+        // Spent, it is asked again rather than trusted.
+        RUN.with(|r| r.set((start, end, 0)));
+        assert_eq!(writable_end(at), Some(end));
+        assert_eq!(RUN.with(|r| r.get().2), REGION_USES, "a fresh answer");
+    }
+}
