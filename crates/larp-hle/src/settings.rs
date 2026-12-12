@@ -169,6 +169,9 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static QUEUED: AtomicBool = AtomicBool::new(false);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// [`load`] found no settings file and wrote one: the first start of a new
+/// install ([`recommend::offer`] asks then).
+static FRESH: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
@@ -679,6 +682,7 @@ pub fn load(path: PathBuf) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
+            FRESH.store(true, Ordering::Relaxed);
             match save(&path, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",

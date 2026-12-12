@@ -19,6 +19,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod recommend;
 mod run;
 mod shader;
 mod subrender;
@@ -170,6 +171,16 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Show the settings that work best on this PC (card, memory, processor,
+    /// display) beside what is set now, each with its reason. Changes nothing
+    /// unless `--apply` is given.
+    Recommend {
+        /// The title's executable or folder (default: `LARP_GAME_DIR`).
+        exe: Option<PathBuf>,
+        /// Write the recommended lines to `settings.ini` and the menu's file.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
@@ -314,6 +325,13 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
+        }
+        Command::Recommend { exe, apply } => {
+            #[cfg(windows)]
+            let heap = nvprofile::query_heap_mb(&nvprofile::own_name());
+            #[cfg(not(windows))]
+            let heap = None;
+            recommend::run(exe.as_deref(), apply, heap)
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
