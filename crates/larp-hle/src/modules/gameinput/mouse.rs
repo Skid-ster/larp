@@ -780,6 +780,103 @@ fn vk_name(vk: u8) -> String {
     }
 }
 
+/// The character a US layout prints on each punctuation key [`vk_name`]
+/// names: its names describe these characters.
+const US_KEY_CHARS: &[(u8, char)] = &[
+    (0xBA, ';'),
+    (0xBB, '='),
+    (0xBC, ','),
+    (0xBD, '-'),
+    (0xBE, '.'),
+    (0xBF, '/'),
+    (0xC0, '`'),
+    (0xDB, '['),
+    (0xDC, '\\'),
+    (0xDD, ']'),
+    (0xDE, '\''),
+];
+
+/// The extra key beside left Shift on ISO keyboards (`<` on a German one).
+const VK_OEM_102: u8 = 0xE2;
+
+/// A key's name as the F10 menu shows it: [`vk_name`], except for a
+/// punctuation key whose character on the active layout (`layout_char`) is
+/// not the one the name describes (`Ö` for `Grave` on a German layout).
+/// The files keep [`vk_name`]'s name, whatever the layout.
+fn key_label(vk: u8, layout_char: Option<char>) -> String {
+    let us_char = US_KEY_CHARS
+        .iter()
+        .find(|&&(k, _)| k == vk)
+        .map(|&(_, c)| c);
+    match layout_char {
+        Some(c)
+            if (us_char.is_some() || vk == VK_OEM_102)
+                && Some(c) != us_char
+                && !c.is_whitespace()
+                && !c.is_control() =>
+        {
+            // As key caps print letters (`Ö`); `ß` has no one-letter capital.
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) => u.to_string(),
+                _ => c.to_string(),
+            }
+        }
+        _ => vk_name(vk),
+    }
+}
+
+/// The character the foreground window's keyboard layout puts on a
+/// punctuation key, if it has one. Layouts are per thread, and the one the
+/// player switches is the game window's, not this thread's.
+#[cfg(windows)]
+fn layout_char(vk: u8) -> Option<char> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    if vk != VK_OEM_102 && !US_KEY_CHARS.iter().any(|&(k, _)| k == vk) {
+        return None;
+    }
+    // SAFETY: plain queries. No foreground window gives thread 0, which
+    // GetKeyboardLayout reads as this thread. The top bit of the result
+    // marks a dead key (`´`, `^`); the character is in the low word.
+    let mapped = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+        MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_CHAR, GetKeyboardLayout(thread))
+    };
+    char::from_u32(mapped & 0xFFFF).filter(|&c| c != '\0')
+}
+
+#[cfg(not(windows))]
+fn layout_char(_vk: u8) -> Option<char> {
+    None
+}
+
+/// [`key_label`] on this machine's layout.
+fn shown_name(vk: u8) -> String {
+    #[cfg(test)]
+    if let Some(layout) = TEST_LAYOUT.with(std::cell::Cell::get) {
+        return key_label(vk, layout(vk));
+    }
+    key_label(vk, layout_char(vk))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A keyboard layout for tests, in place of this machine's.
+    static TEST_LAYOUT: std::cell::Cell<Option<fn(u8) -> Option<char>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A key name from `controls.ini` (`Grave`) as the F10 menu shows it on
+/// this machine's layout (`Ö`).
+pub(crate) fn shown_key(name: &str) -> String {
+    parse_vk(name).map_or_else(|| name.to_owned(), shown_name)
+}
+
 fn normalize_rebind_vk(vk: u8) -> u8 {
     match vk {
         0xA0 | 0xA1 => 0x10, // LShift / RShift -> Shift
@@ -1519,7 +1616,14 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     })
 }
 
+/// A control's keys as the F10 Controls tab shows them, on this machine's
+/// keyboard layout.
 pub(crate) fn format_binding(control_key: &str) -> String {
+    binding_names(control_key, shown_name)
+}
+
+/// A control's keys named by `name`, joined by `, `.
+fn binding_names(control_key: &str, name: fn(u8) -> String) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
@@ -1535,7 +1639,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             } else {
                 let names: Vec<String> = trimmed
                     .split(',')
-                    .filter_map(|p| parse_vk(p.trim()).map(vk_name))
+                    .filter_map(|p| parse_vk(p.trim()).map(name))
                     .collect();
                 if names.is_empty() {
                     meta.default_text.to_owned()
@@ -1545,7 +1649,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             }
         }
         None if meta.key == "walk" => {
-            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
+            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| name(vk)).collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
@@ -1589,7 +1693,8 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
 /// The key text of a control as the F10 Controls tab has it now, for the
 /// settings export: key names joined by `, `, or `none` when unbound.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
-    let shown = format_binding(control_key);
+    // The file's names, not the layout's: an export is read on other machines.
+    let shown = binding_names(control_key, vk_name);
     match shown.as_str() {
         "(unknown)" => None,
         "(unbound)" => Some("none".to_owned()),
