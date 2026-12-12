@@ -767,12 +767,19 @@ fn budgeted_wait(
 fn quad_variant_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        let on = parse_quad_variant_wait(std::env::var("LARP_QUAD_VARIANT_WAIT").ok().as_deref());
         if on {
             tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
         }
         on
     })
+}
+
+/// The value of `LARP_QUAD_VARIANT_WAIT`: on only for `1`, the spaces around
+/// it gone (cmd keeps the space after `set LARP_QUAD_VARIANT_WAIT=1 && ...`,
+/// which kept it off). Unset, or not text, is off, as before.
+fn parse_quad_variant_wait(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
